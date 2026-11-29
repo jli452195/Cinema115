@@ -64,7 +64,7 @@ func TestDownloadRecognitionReusedFileTagsKeepInheritanceOrder(t *testing.T) {
 		{"标题补平台不覆盖组名", "[LoliHouse] Show [01].mkv", "[喵萌奶茶屋] Show [01][iQIYI WEB-DL][繁体][1080p]", "LoliHouse", "IQ", "zh-TW", "", "1080p"},
 		{"未映射组名保留命中原文", "[lOLIHOUSE] Show [01].mkv", "[喵萌奶茶屋] Show [01][NF WEB-DL][简体][1080p]", "lOLIHOUSE", "NF", "zh-CN", "", "1080p"},
 		{"文件多平台不能漏出旧平台结果", "[LoliHouse] Show [01][NF IQ WEB-DL].mkv", "Show [01][简体][1080p]", "LoliHouse", "", "zh-CN", "", "1080p"},
-		{"文件多平台允许标题补唯一平台", "[LoliHouse] Show [01][NF IQ WEB-DL].mkv", "Show [01][NF WEB-DL][繁体][1080p]", "LoliHouse", "NF", "zh-TW", "", "1080p"},
+		{"文件平台冲突不由标题覆盖", "[LoliHouse] Show [01][NF IQ WEB-DL].mkv", "Show [01][NF WEB-DL][繁体][1080p]", "LoliHouse", "", "zh-TW", "", "1080p"},
 		{"无匹配维持空发布信息", "Show [01].mkv", "Show [01][简体][1080p]", "", "", "zh-CN", "", "1080p"},
 	}
 	for _, tc := range cases {
