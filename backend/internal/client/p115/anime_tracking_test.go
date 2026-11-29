@@ -54,19 +54,23 @@ func TestAnimeStatusExactNormalization(t *testing.T) {
 
 func TestAnimeStatusSubscriptionFinishedDisplayProgress(t *testing.T) {
 	hash := strings.Repeat("a", 40)
+	const completedProgress = `"percentDone":99,"display_percent":100`
 	for _, tc := range []struct {
-		name, fields string
-		completed    bool
+		name, fields, progress string
+		completed              bool
 	}{
-		{"实测已完成", `"status":1,"display_status":"finished","file_id":"300"`, true},
-		{"运行中", `"status":1,"display_status":"running","file_id":"300"`, false},
-		{"列表状态码", `"status":2,"display_status":"finished","file_id":"300"`, false},
-		{"无结果标识", `"status":1,"display_status":"finished","file_id":""`, false},
-		{"其他进度冲突", `"status":1,"display_status":"finished","file_id":"300","progress":99`, false},
-		{"携带错误", `"status":1,"display_status":"finished","file_id":"300","error":"failed"`, false},
+		{"已完成且原始进度为零", `"status":1,"display_status":"finished","file_id":"300"`, `"percentDone":0,"display_percent":100`, true},
+		{"已完成且原始进度为99", `"status":1,"display_status":"finished","file_id":"300"`, completedProgress, true},
+		{"缺少显示进度", `"status":1,"display_status":"finished","file_id":"300"`, `"percentDone":99`, false},
+		{"原始进度为98", `"status":1,"display_status":"finished","file_id":"300"`, `"percentDone":98,"display_percent":100`, false},
+		{"运行中", `"status":1,"display_status":"running","file_id":"300"`, completedProgress, false},
+		{"列表状态码", `"status":2,"display_status":"finished","file_id":"300"`, completedProgress, false},
+		{"无结果标识", `"status":1,"display_status":"finished","file_id":""`, completedProgress, false},
+		{"其他进度冲突", `"status":1,"display_status":"finished","file_id":"300","progress":99`, completedProgress, false},
+		{"携带错误", `"status":1,"display_status":"finished","file_id":"300","error":"failed"`, completedProgress, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := []byte(`{"state":true,"errcode":0,"info_hash":"` + hash + `","percentDone":0,"display_percent":100,` + tc.fields + `}`)
+			raw := []byte(`{"state":true,"errcode":0,"info_hash":"` + hash + `",` + tc.fields + `,` + tc.progress + `}`)
 			got, err := parseAnimeTaskStatus(raw, hash, true)
 			if err != nil || !got.Valid() || (got.State == "completed") != tc.completed {
 				t.Fatal(got, err)

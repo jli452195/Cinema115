@@ -68,8 +68,8 @@ func parseAnimeTaskStatus(raw []byte, hash string, allowFinishedDisplayProgress 
 			continue
 		}
 		if out.Progress != nil && *out.Progress != progress {
-			// 115 的已完成任务仍可能返回 percentDone=0，此处只兼容实测的 0/100 组合。
-			if !finishedWithResult || key != "display_percent" || *out.Progress != 0 || progress != 100 {
+			// 115 已完成任务的 percentDone 可能停在 0 或 99，此时采用明确的 display_percent=100。
+			if !finishedWithResult || key != "display_percent" || progress != 100 || (*out.Progress != 0 && *out.Progress != 99) {
 				out.Malformed = true
 				continue
 			}
