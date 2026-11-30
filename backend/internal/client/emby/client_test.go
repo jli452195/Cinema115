@@ -41,3 +41,57 @@ func TestEmbyResponsePreservesIDsAndStripsPrivateMediaFields(t *testing.T) {
 		t.Fatal("媒体版本响应泄露私人路径或请求头")
 	}
 }
+
+func TestEmbySourceKeepsOnlyLocalFileNameForBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"本地盘", `"Path":"D:\\private-dir\\Video.2160p.mkv","Protocol":"File"`, "Video.2160p.mkv"},
+		{"本地 STRM", `"Path":"/private-dir/Video.strm"`, "Video.strm"},
+		{"网络链接", `"Path":"https://private-dir/Video.mkv?token=private-secret"`, ""},
+		{"签名路径", `"Path":"/private-dir/Video.mkv?token=private-secret"`, ""},
+		{"其他协议", `"Path":"/private-dir/Video.mkv","Protocol":"Http"`, ""},
+		{"协议格式未知", `"Path":"/private-dir/Video.mkv","Protocol":1`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var source Source
+			input := `{"Id":"media-source","Name":"公开名称","Size":172,` + tc.path + `}`
+			if err := json.Unmarshal([]byte(input), &source); err != nil {
+				t.Fatal(err)
+			}
+			if source.ID != "media-source" || source.Size != 172 || source.FileName != tc.want {
+				t.Fatalf("媒体源投影错误: %+v", source)
+			}
+			output, err := json.Marshal(source)
+			if err != nil || strings.Contains(string(output), "Video") || strings.Contains(string(output), "private-") || strings.Contains(string(output), `"Path"`) {
+				t.Fatalf("公共响应包含内部路径证据: %s, %v", output, err)
+			}
+		})
+	}
+}
+
+func TestEmbySourceReadsOptionalRuntimeForBackend(t *testing.T) {
+	for _, tc := range []struct {
+		runtime string
+		want    int64
+	}{
+		{`15340000000`, 15340000000},
+		{`null`, 0},
+		{`"unknown"`, 0},
+	} {
+		var source Source
+		input := `{"Id":"media-source","Size":172,"RunTimeTicks":` + tc.runtime + `}`
+		if err := json.Unmarshal([]byte(input), &source); err != nil {
+			t.Fatalf("可选片长不应影响读取媒体源: %v", err)
+		}
+		if source.Size != 172 || source.RunTimeTicks != tc.want {
+			t.Fatalf("读取媒体源片长失败: %+v", source)
+		}
+		encoded, err := json.Marshal(source)
+		if err != nil || strings.Contains(string(encoded), `"RunTimeTicks"`) {
+			t.Fatalf("公共媒体源应保留原响应结构: %s, %v", encoded, err)
+		}
+	}
+}

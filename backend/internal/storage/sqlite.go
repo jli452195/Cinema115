@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 74
+const schemaVersion = 75
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -603,6 +603,11 @@ UPDATE ed2k_strm_resources SET record=json_remove(record,'$.settings','$.resourc
 	if version < 74 {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS emby_proxy_config(id INTEGER PRIMARY KEY CHECK(id=1),record TEXT NOT NULL)`); err != nil {
 			return fmt.Errorf("创建 Emby 反代配置存储: %w", err)
+		}
+	}
+	if version < 75 {
+		if _, err := tx.ExecContext(ctx, mediaQualityPolicySchema); err != nil {
+			return fmt.Errorf("创建媒体评分配置存储: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

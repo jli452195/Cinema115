@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"strm115/backend/internal/model"
 	"strm115/backend/internal/netproxy"
@@ -43,6 +45,8 @@ type Stream struct {
 	Width                           int
 	Height                          int
 	VideoRange                      string
+	VideoRangeType                  string `json:"VideoRangeType,omitempty"`
+	DvProfile                       *int   `json:"DvProfile,omitempty"`
 	DisplayTitle                    string
 	Title                           string
 	Language                        string
@@ -66,6 +70,10 @@ type Stream struct {
 	Channels                        *int
 	SampleRate                      *int
 	IsDefault                       *bool
+	IsAttachedPic                   *bool `json:"IsAttachedPic,omitempty"`
+	IsExternal                      *bool `json:"IsExternal,omitempty"`
+	IsForced                        *bool `json:"IsForced,omitempty"`
+	IsHearingImpaired               *bool `json:"IsHearingImpaired,omitempty"`
 	Index                           int
 }
 type Source struct {
@@ -74,7 +82,57 @@ type Source struct {
 	Container    string
 	Size         int64
 	MediaStreams []Stream
+	FileName     string `json:"-"`
+	RunTimeTicks int64  `json:"-"`
 }
+
+func (s *Source) UnmarshalJSON(data []byte) error {
+	type sourceFields Source
+	var input struct {
+		sourceFields
+		Path         json.RawMessage
+		Protocol     json.RawMessage
+		RunTimeTicks json.RawMessage
+	}
+	if err := json.Unmarshal(data, &input); err != nil {
+		return err
+	}
+	*s = Source(input.sourceFields)
+	// 片长是可选事实，格式不兼容时仍保留同一媒体源的其他信息。
+	if len(input.RunTimeTicks) > 0 {
+		_ = json.Unmarshal(input.RunTimeTicks, &s.RunTimeTicks)
+	}
+	var rawPath, protocol string
+	if len(input.Path) == 0 || json.Unmarshal(input.Path, &rawPath) != nil ||
+		len(input.Protocol) > 0 && json.Unmarshal(input.Protocol, &protocol) != nil {
+		return nil
+	}
+	s.FileName = sourceFileName(rawPath, protocol)
+	return nil
+}
+
+// 只保留文件协议下的名称。完整路径、URL 和查询参数均不进入公共媒体源数据。
+func sourceFileName(rawPath, protocol string) string {
+	if protocol != "" && !strings.EqualFold(protocol, "file") {
+		return ""
+	}
+	value := strings.ReplaceAll(rawPath, `\`, "/")
+	if value == "" || strings.ContainsAny(value, "?#") || strings.Contains(value, "://") || strings.ContainsFunc(value, unicode.IsControl) || strings.HasSuffix(value, "/") {
+		return ""
+	}
+	if strings.HasPrefix(value, "//") && protocol == "" {
+		return ""
+	}
+	if !strings.HasPrefix(value, "/") && !(len(value) > 3 && value[1:3] == ":/" && (value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z')) {
+		return ""
+	}
+	base := path.Base(value)
+	if base == "." || base == ".." || strings.Contains(base, ":") {
+		return ""
+	}
+	return base
+}
+
 type Item struct {
 	ID                                             string `json:"Id"`
 	Name, Type, SeriesID, ParentID, LocationType   string

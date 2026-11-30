@@ -904,15 +904,17 @@ func (s *EmbyService) Matches(ctx context.Context, requests []model.EmbyMatch, d
 }
 
 type EmbyVersion struct {
-	ItemID  string        `json:"itemId"`
-	Name    string        `json:"name"`
-	URL     string        `json:"url"`
-	Sources []emby.Source `json:"sources"`
+	ItemID           string        `json:"itemId"`
+	Name             string        `json:"name"`
+	URL              string        `json:"url"`
+	Sources          []emby.Source `json:"sources"`
+	MultipleEpisodes bool          `json:"-"`
 }
 
 type EmbyVersionQuery struct {
 	Season, Episode *int
 	Offset          int
+	ExpectedScope   string
 }
 type EmbyVersionPage struct {
 	Versions   []EmbyVersion `json:"versions"`
@@ -927,6 +929,9 @@ func (s *EmbyService) Versions(ctx context.Context, kind, tmdb string, query Emb
 		return page, fmt.Errorf("剧集媒体版本需要有效的季号、集号及分页位置")
 	}
 	c := s.snapshot()
+	if query.ExpectedScope != "" && query.ExpectedScope != embyScope(c) {
+		return page, fmt.Errorf("Emby 媒体库已更改，请重新读取媒体版本")
+	}
 	results, err := s.Matches(ctx, []model.EmbyMatch{{Kind: kind, TMDB: tmdb}}, true)
 	if err != nil {
 		return page, err
@@ -980,7 +985,11 @@ func (s *EmbyService) Versions(ctx context.Context, kind, tmdb string, query Emb
 				continue
 			}
 		}
-		page.Versions = append(page.Versions, EmbyVersion{ItemID: record.ID, Name: item.Name, URL: c.URL + "/web/index.html#!/item?id=" + url.QueryEscape(item.ID) + "&serverId=" + url.QueryEscape(c.ServerID), Sources: item.MediaSources})
+		page.Versions = append(page.Versions, EmbyVersion{
+			ItemID: record.ID, Name: item.Name,
+			URL:     c.URL + "/web/index.html#!/item?id=" + url.QueryEscape(item.ID) + "&serverId=" + url.QueryEscape(c.ServerID),
+			Sources: item.MediaSources, MultipleEpisodes: kind == "tv" && fresh.EndEpisode > fresh.Episode,
+		})
 	}
 	return page, nil
 }

@@ -12,6 +12,7 @@ const sections = [
   { name: 'naming-settings', label: '命名模板' },
   { name: 'classification-settings', label: '分类规则' },
   { name: 'recognition-settings', label: '识别词表' },
+  { name: 'media-quality-settings', label: '版本评分' },
 ]
 
 const route = useRoute()
@@ -28,7 +29,7 @@ watch(() => route.fullPath, value => {
 </script>
 
 <template>
-  <TabbedWorkspace title="自动整理" description="管理目录监控、整理记录、命名模板、分类规则与识别词表。" label="整理功能" :tabs="tabs" @logout="$emit('logout')">
+  <TabbedWorkspace title="自动整理" description="管理目录监控、整理记录、命名模板、分类规则、识别词表与版本评分。" label="整理功能" :tabs="tabs" @logout="$emit('logout')">
     <template #icon="{ tab }">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
         <template v-if="tab.name === 'media-organize'">
@@ -52,6 +53,12 @@ watch(() => route.fullPath, value => {
         </template>
         <template v-else-if="tab.name === 'recognition-settings'">
           <path d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h8m-8 4h10m-10 4h6" />
+        </template>
+        <template v-else-if="tab.name === 'media-quality-settings'">
+          <path d="M4 6h16M4 12h16M4 18h16" />
+          <circle cx="9" cy="6" r="2" fill="currentColor" />
+          <circle cx="15" cy="12" r="2" fill="currentColor" />
+          <circle cx="11" cy="18" r="2" fill="currentColor" />
         </template>
       </svg>
     </template>

@@ -283,6 +283,7 @@ func main() {
 	}
 	embyService.Posters = embyImages
 	httpapi.RegisterEmby(r, admin, embyService)
+	httpapi.RegisterMediaQuality(admin, service.MediaQuality{Store: database, Library: embyService})
 	httpapi.RegisterWebsiteCatalog(catalog, embyService)
 	recentUpdates := &service.RecentUpdatesService{Source: embyService, Metadata: tmdbService}
 	httpapi.RegisterRecentUpdates(admin, recentUpdates)

@@ -74,6 +74,7 @@ export const router = createRouter({
       { path: 'naming', name: 'naming-settings', component: () => import('./views/NamingSettingsView.vue') },
       { path: 'classification', name: 'classification-settings', component: () => import('./views/ClassificationSettingsView.vue') },
       { path: 'recognition', name: 'recognition-settings', component: () => import('./views/RecognitionSettingsView.vue') },
+      { path: 'quality', name: 'media-quality-settings', component: () => import('./views/MediaQualitySettingsView.vue') },
     ] },
     { path: '/', name: 'home', component: DashboardView, props: { kind: 'tv' }, meta: { defaultSidebarCollapsed: true } },
     { path: '/tv', name: 'tv', component: DashboardView, props: { kind: 'tv' }, meta: { defaultSidebarCollapsed: true } },

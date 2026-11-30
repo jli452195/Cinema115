@@ -18,6 +18,7 @@
     "test:classification": "node --test tests/classification-document.test.mjs",
     "test:classification-ui": "node scripts/classification-settings-ui.cjs",
     "test:recognition-ui": "node scripts/recognition-settings-ui.cjs",
+    "test:media-quality": "node --test tests/media-quality.test.mjs",
     "test:organize-workspace-ui": "node scripts/organize-workspace-ui.cjs",
     "test:media-organize-ui": "node scripts/media-organize-ui.cjs",
     "test:media-local-directories-ui": "node scripts/media-local-directories-ui.cjs",
