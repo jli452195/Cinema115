@@ -402,6 +402,7 @@ func main() {
 	}
 	shareCookie := func() string { return primaryCookie(automation.Value().AccountID) }
 	shareAPI.Cookie = shareCookie
+	shareAPI.PlaybackAccount = func() (service.P115Account, error) { return accounts.Primary("") }
 	shareTransfers := &service.ShareLinkTransferService{Accounts: accounts, Settings: shareTransferSettings, Client: shareAPI.Client}
 	httpapi.RegisterShareLinkTransfer(admin, shareTransferSettings, shareTransfers)
 	generator := &service.STRMGenerator{Client: shareAPI.Client, Cookie: shareCookie, Root: shareAPI.OutputRoot}
@@ -410,6 +411,8 @@ func main() {
 	loggedGenerator := &service.LoggedGenerator{Generator: workflow, Logs: generationLogs, Root: shareAPI.OutputRoot}
 	shareTasks := &service.ShareTasks{Generator: loggedGenerator, Store: database, Settings: automation, Cookie: shareCookie, AccountCookie: primaryCookie}
 	shareTasks.OwnClient = shareAPI.Client
+	ed2kShares := service.NewED2KShareService(database, accounts, shareAPI.Client, cloudClient, cloudDownloads, shareTasks, generationLogs)
+	httpapi.RegisterED2KShare(admin, ed2kShares)
 	downloadOrganize.Shares = shareTasks
 	folderMonitors := service.NewFolderMonitorService(database, accounts, shareAPI.Client, shareAPI.OutputRoot, generationLogs)
 	folderMonitors.SetSharedSettings(automation.Value)
@@ -675,6 +678,11 @@ func main() {
 			case <-ctx.Done():
 			}
 		}
+	}()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		ed2kShares.Run(ctx)
 	}()
 	workers.Add(1)
 	go func() {

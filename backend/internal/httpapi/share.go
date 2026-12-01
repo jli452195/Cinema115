@@ -1,12 +1,15 @@
 package httpapi
 
 import (
-	"fmt"
+	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/p115"
@@ -15,16 +18,20 @@ import (
 )
 
 type ShareAPI struct {
-	Runs       *service.ShareRuns
-	Workflow   service.MediaGenerator
-	OutputRoot string
-	Client     *p115.ShareClient
-	Cookie     func() string
-	BaseURL    func() string
-	MediaHTTP  *http.Client
-	Logs       *service.GenerationLogs
-	ED2K       ED2KSourceResolver
+	Runs            *service.ShareRuns
+	Workflow        service.MediaGenerator
+	OutputRoot      string
+	Client          *p115.ShareClient
+	Cookie          func() string
+	PlaybackAccount func() (service.P115Account, error)
+	BaseURL         func() string
+	MediaHTTP       *http.Client
+	Logs            *service.GenerationLogs
+	ED2K            ED2KSourceResolver
+	playbackLinks   service.DirectLinkCache
 }
+
+const sharePlaybackLinkTTL = time.Minute
 
 func NewShareAPI(cookie func() string) *ShareAPI {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -32,7 +39,7 @@ func NewShareAPI(cookie func() string) *ShareAPI {
 	transport.ResponseHeaderTimeout = 25 * time.Second
 	return &ShareAPI{OutputRoot: "../data/media", Client: p115.NewShareClient(), Cookie: cookie, MediaHTTP: &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || !p115.AllowedMediaURL(req.URL.String()) {
-			return fmt.Errorf("下载跳转地址无效")
+			return errMediaRedirect
 		}
 		return nil
 	}}}
@@ -123,8 +130,7 @@ func (a *ShareAPI) strm(c *gin.Context) {
 		share.Password = input.Password
 	}
 	name := path.Base(strings.ReplaceAll(input.Name, "\\", "/"))
-	claim := sharePlaybackParams{Code: share.Code, Password: share.Password, FileID: input.FileID, Name: name, SHA1: input.SHA1}
-	relative, err := strm.SharePath(strm.Share{Code: claim.Code, SHA1: claim.SHA1, Password: claim.Password, FileID: claim.FileID})
+	relative, err := strm.SharePath(strm.Share{Code: share.Code, SHA1: input.SHA1, Password: share.Password, FileID: input.FileID})
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -158,7 +164,7 @@ func (a *ShareAPI) streamShare(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	a.play(c, &sharePlaybackParams{Code: value.Code, SHA1: value.SHA1, Password: value.Password, FileID: value.FileID, Name: value.FileID})
+	a.play(c, value)
 }
 
 // streamQuery preserves existing STRM URLs without generating new legacy URLs.
@@ -173,38 +179,78 @@ func (a *ShareAPI) streamQuery(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	a.play(c, &sharePlaybackParams{Code: value.Code, Password: value.Password, FileID: value.FileID, Name: value.FileID})
+	a.play(c, value)
 }
 
-func (a *ShareAPI) play(c *gin.Context, claim *sharePlaybackParams) {
+func (a *ShareAPI) play(c *gin.Context, claim strm.Share) {
 	entry := strmPlaybackLog{started: time.Now(), phase: "分享账号检查"}
 	defer entry.write(c, a.Logs, "分享播放")
-	cookie := a.Cookie()
-	if cookie == "" {
+	ctx := c.Request.Context()
+	var account service.P115Account
+	var accountErr error
+	if a.PlaybackAccount != nil {
+		account, accountErr = a.PlaybackAccount()
+	} else {
+		account.Cookie = a.Cookie()
+	}
+	if accountErr != nil || account.Cookie == "" {
 		entry.failure = "分享使用的 115 账号未配置或未登录"
 		c.JSON(503, gin.H{"error": "分享使用的 115 账号未选择、已删除或未登录，请管理员检查分享基础设置"})
 		return
 	}
-	entry.phase = "分享取链"
-	link, err := a.Client.DownloadURL(c.Request.Context(), &p115.ShareInfo{Code: claim.Code, Password: claim.Password}, claim.FileID, cookie)
-	if err != nil {
-		if c.Request.Context().Err() != nil {
-			entry.phase = "客户端结束读取"
-			return
+	key := service.DirectLinkKey(account.ID, strconv.FormatUint(account.Revision, 10), account.Cookie,
+		claim.Code, claim.Password, claim.FileID, p115.PlaybackUserAgent)
+	fetch := func(ctx context.Context) (service.DirectLinkValue, error) {
+		info, err := a.Client.DownloadInfoWithUA(ctx, &p115.ShareInfo{Code: claim.Code, Password: claim.Password}, claim.FileID, account.Cookie, p115.PlaybackUserAgent)
+		if err != nil {
+			return service.DirectLinkValue{}, err
 		}
-		entry.failure = p115.SharePlaybackFailureReason(err)
-		c.JSON(502, gin.H{"error": err.Error()})
-		return
+		name := info.Name
+		if strings.TrimSpace(name) == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.ContainsFunc(name, unicode.IsControl) {
+			name = claim.FileID
+		}
+		return service.DirectLinkValue{URL: info.URL, Name: name}, nil
 	}
-	entry.phase = "原文件传输"
-	if err = streamMedia(c, a.MediaHTTP, link, claim.Name, func() { entry.write(c, a.Logs, "分享播放") }); err != nil {
-		if c.Request.Context().Err() != nil {
+	for attempt := 0; ; attempt++ {
+		entry.phase = "分享取链"
+		value, hit, expires, err := a.playbackLinks.Get(ctx, key, sharePlaybackLinkTTL, service.DirectLinkCacheEntry{}, fetch)
+		entry.cacheHit = &hit
+		if ctx.Err() != nil {
 			entry.phase = "客户端结束读取"
 			return
 		}
-		entry.failure = "读取 115 原文件失败"
-		if !c.Writer.Written() {
-			c.JSON(502, gin.H{"error": "读取 115 媒体失败"})
+		if err != nil {
+			// 合并取链的发起者可能先断开，仍在等待的播放器可继续取链。
+			if attempt == 0 && hit && errors.Is(err, context.Canceled) {
+				continue
+			}
+			entry.failure = p115.SharePlaybackFailureReason(err)
+			c.JSON(502, gin.H{"error": err.Error()})
+			return
 		}
+		entry.phase = "原文件传输"
+		err = streamMedia(c, a.MediaHTTP, value.URL, value.Name, func() { entry.write(c, a.Logs, "分享播放") })
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			entry.phase = "客户端结束读取"
+			return
+		}
+		var status mediaStreamStatusError
+		if errors.As(err, &status) {
+			switch int(status) {
+			case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+				a.playbackLinks.RemoveIfCurrent(key, expires)
+				if attempt == 0 && hit {
+					continue
+				}
+			}
+		}
+		entry.failure = "读取 115 原文件失败：" + mediaStreamFailureReason(err)
+		if !c.Writer.Written() {
+			c.JSON(502, gin.H{"error": entry.failure})
+		}
+		return
 	}
 }

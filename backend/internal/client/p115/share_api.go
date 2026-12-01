@@ -80,10 +80,6 @@ func (c *ShareClient) request(ctx context.Context, method, endpoint, cookie stri
 
 // requestEnvelope 保留目录等接口位于顶层的返回字段，避免丢失大整数 ID。
 func (c *ShareClient) requestEnvelope(ctx context.Context, method, endpoint, cookie string, form url.Values) (json.RawMessage, error) {
-	// 播放直链查询不与目录扫描排队，避免影响已生成 STRM 的播放启动。
-	if strings.HasPrefix(endpoint, c.AppURL+sharePlaybackPath+"?") {
-		return c.requestEnvelopeOnce(ctx, method, endpoint, cookie, form)
-	}
 	return c.metadataRequest(ctx, method, func() ([]byte, error) { return c.requestEnvelopeOnce(ctx, method, endpoint, cookie, form) })
 }
 
@@ -278,6 +274,7 @@ func (c *ShareClient) DownloadInfoWithUA(ctx context.Context, share *ShareInfo, 
 	if len(userAgent) > 2048 || strings.ContainsAny(userAgent, "\r\n") {
 		return nil, fmt.Errorf("播放器 User-Agent 无效")
 	}
+	// 播放取链直接执行，避免等待目录请求队列。
 	raw, err := c.requestEnvelopeWithUA(ctx, http.MethodGet, c.AppURL+sharePlaybackPath+"?"+query.Encode(), cookie, nil, userAgent)
 	if err != nil {
 		return nil, err

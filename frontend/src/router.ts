@@ -95,6 +95,7 @@ export const router = createRouter({
     { path: '/115/folder-monitor', name: 'folder-monitor', component: FolderMonitorView, meta: { defaultSidebarCollapsed: false } },
     { path: '/115/drive-strm', name: 'drive-strm', component: () => import('./views/DriveSTRMView.vue'), meta: { defaultSidebarCollapsed: false } },
     { path: '/115/ed2k-strm', name: 'ed2k-strm', component: () => import('./views/ED2KSTRMView.vue'), meta: { defaultSidebarCollapsed: false } },
+    { path: '/115/ed2k-share', name: 'ed2k-share', component: () => import('./views/ED2KShareView.vue'), meta: { defaultSidebarCollapsed: false } },
     { path: '/115/download-organize', name: 'download-organize', component: DownloadOrganizeView, meta: { defaultSidebarCollapsed: false } },
     { path: '/telegram', component: () => import('./views/TelegramWorkspaceView.vue'), meta: { managementSection: '/telegram', defaultSidebarCollapsed: false, workspacePanelMotion: true }, children: [
       { path: 'user', alias: '', name: 'telegram-user', component: TelegramUserView },

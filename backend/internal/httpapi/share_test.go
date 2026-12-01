@@ -1,11 +1,16 @@
 package httpapi
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -154,5 +159,96 @@ func TestMediaRangeAndHEAD(t *testing.T) {
 		if method == "HEAD" && recorder.Body.Len() != 0 {
 			t.Fatal("HEAD 返回了响应体")
 		}
+	}
+}
+
+func TestSharePlaybackFilenameUses115Receipt(t *testing.T) {
+	for _, tc := range []struct {
+		path, upstreamName, wantName string
+	}{
+		{"/api/share115/abc/" + strings.Repeat("A", 40) + "/pass/123", "奥德赛.mkv", "奥德赛.mkv"},
+		{"/api/?share_code=abc&id=123&receive_code=pass", "奥德赛.mkv", "奥德赛.mkv"},
+		{"/api/?share_code=abc&id=123&receive_code=pass", "", "123"},
+		{"/api/?share_code=abc&id=123&receive_code=pass", "../video.mkv", "123"},
+	} {
+		a := NewShareAPI(func() string { return "selected-cookie" })
+		takeLinkCalls := 0
+		a.Client.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			takeLinkCalls++
+			if r.URL.Query().Get("file_id") != "123" || r.Header.Get("Cookie") != "selected-cookie" {
+				t.Error("取链使用的文件或账号不正确")
+			}
+			body, err := json.Marshal(map[string]any{"state": true, "data": map[string]string{
+				"fn": tc.upstreamName, "url": "https://cdn.115cdn.com/video",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		})}
+		a.MediaHTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/video" || r.Header.Get("Cookie") != "" {
+				t.Error("媒体请求地址不正确或携带了账号 Cookie")
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("video"))}, nil
+		})}
+		r := gin.New()
+		a.Register(r, r.Group("/api/admin"))
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		disposition, params, err := mime.ParseMediaType(recorder.Header().Get("Content-Disposition"))
+		if recorder.Code != http.StatusOK || err != nil || disposition != "inline" || params["filename"] != tc.wantName || takeLinkCalls != 1 {
+			t.Fatalf("HTTP %d, disposition %q, filename %q, takeLinkCalls %d", recorder.Code, disposition, params["filename"], takeLinkCalls)
+		}
+	}
+}
+
+func TestMediaRetriesTLSResetOnce(t *testing.T) {
+	var reset error = syscall.ECONNRESET
+	if runtime.GOOS == "windows" {
+		reset = syscall.Errno(10054)
+	}
+	for _, tc := range []struct {
+		name            string
+		duringHandshake bool
+		failAttempts    int
+		wantAttempts    int
+		wantReason      string
+	}{
+		{"一次握手重置后恢复", true, 1, 2, ""},
+		{"持续握手重置", true, 2, 2, "媒体 TLS 握手时连接被重置"},
+		{"握手后的连接重置", false, 1, 1, "媒体连接被重置"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Header.Get("Range") != "bytes=4-7" || r.URL.Query().Get("signature") != "original" {
+					t.Error("重试改变了 Range 或原始签名")
+				}
+				if calls <= tc.failAttempts {
+					if tc.duringHandshake {
+						httptrace.ContextClientTrace(r.Context()).TLSHandshakeDone(tls.ConnectionState{}, reset)
+					}
+					return nil, reset
+				}
+				return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(strings.NewReader("4567"))}, nil
+			})}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			c.Request.Header.Set("Range", "bytes=4-7")
+			err := streamMedia(c, client, "https://cdn.115cdn.com/video?signature=original", "video.mkv", nil)
+			if calls != tc.wantAttempts {
+				t.Fatalf("请求次数 %d，预期 %d", calls, tc.wantAttempts)
+			}
+			if tc.wantReason == "" {
+				if err != nil || recorder.Code != http.StatusPartialContent || recorder.Body.String() != "4567" {
+					t.Fatalf("重试后响应不正确：HTTP %d, %v", recorder.Code, err)
+				}
+			} else if c.Writer.Written() || mediaStreamFailureReason(err) != tc.wantReason {
+				t.Fatalf("错误诊断或响应状态不正确：%q", mediaStreamFailureReason(err))
+			}
+		})
 	}
 }

@@ -1,0 +1,333 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"strm115/backend/internal/client/p115"
+	"strm115/backend/internal/model"
+	"strm115/backend/internal/storage"
+)
+
+const MaxED2KShareLinks = 100
+
+var ErrED2KShareConflict = errors.New("ED2K 分享任务状态已变化")
+var ErrED2KShareNotReady = errors.New("ED2K 分享配置未就绪")
+
+type ed2kShareSetupError string
+
+func (e ed2kShareSetupError) Error() string { return string(e) }
+func (e ed2kShareSetupError) Unwrap() error { return ErrED2KShareNotReady }
+
+type ED2KShareStore interface {
+	CreateED2KShareBatch(context.Context, model.ED2KShareBatch) (model.ED2KShareBatch, bool, error)
+	SaveED2KShareBatch(context.Context, model.ED2KShareBatch) (int64, error)
+	GetED2KShareBatch(context.Context, string) (model.ED2KShareBatch, error)
+	GetED2KShareBatchByRequest(context.Context, string) (model.ED2KShareBatch, error)
+	ListED2KShareBatches(context.Context, int, int) ([]model.ED2KShareBatch, error)
+	DueED2KShareBatches(context.Context, time.Time, int) ([]model.ED2KShareBatch, error)
+}
+
+type ED2KShareInput struct {
+	RequestID string   `json:"requestId"`
+	Links     []string `json:"links"`
+	OutputDir string   `json:"outputDir,omitempty"`
+}
+
+type ED2KShareTask struct {
+	ID              string                `json:"id"`
+	Revision        int64                 `json:"revision"`
+	Status          string                `json:"status"`
+	Message         string                `json:"message,omitempty"`
+	ShareURL        string                `json:"shareUrl,omitempty"`
+	OutputDir       string                `json:"outputDir"`
+	CreatedAt       time.Time             `json:"createdAt"`
+	UpdatedAt       time.Time             `json:"updatedAt"`
+	Total           int                   `json:"total"`
+	ReadyCount      int                   `json:"readyCount"`
+	FailedCount     int                   `json:"failedCount"`
+	ExcludedCount   int                   `json:"excludedCount"`
+	Written         int                   `json:"written"`
+	CanRetry        bool                  `json:"canRetry"`
+	CanPublishReady bool                  `json:"canPublishReady"`
+	Items           []model.ED2KShareItem `json:"items,omitempty"`
+}
+
+type ED2KShareState struct {
+	Ready            bool            `json:"ready"`
+	SetupMessage     string          `json:"setupMessage,omitempty"`
+	DefaultOutputDir string          `json:"defaultOutputDir"`
+	MaxLinks         int             `json:"maxLinks"`
+	Tasks            []ED2KShareTask `json:"tasks"`
+	HasMore          bool            `json:"hasMore"`
+}
+
+type ED2KShareService struct {
+	store     ED2KShareStore
+	accounts  *P115Accounts
+	drive     ed2kShareFileDrive
+	cloud     ED2KTaskReader
+	downloads *CloudDownloadService
+	shares    *ShareTasks
+	logs      *GenerationLogs
+	wake      chan struct{}
+	mu        sync.Mutex
+	busy      map[string]bool
+}
+
+func NewED2KShareService(store ED2KShareStore, accounts *P115Accounts, drive *p115.ShareClient, cloud *p115.CloudClient, downloads *CloudDownloadService, shares *ShareTasks, logs *GenerationLogs) *ED2KShareService {
+	return &ED2KShareService{store: store, accounts: accounts, drive: drive, cloud: cloud, downloads: downloads, shares: shares, logs: logs, wake: make(chan struct{}, 1), busy: make(map[string]bool)}
+}
+
+func (s *ED2KShareService) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *ED2KShareService) claim(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy[id] {
+		return false
+	}
+	s.busy[id] = true
+	return true
+}
+
+func (s *ED2KShareService) release(id string) {
+	s.mu.Lock()
+	delete(s.busy, id)
+	s.mu.Unlock()
+}
+
+func (s *ED2KShareService) settings(outputDir string) (P115Account, AutomationSettings, error) {
+	account, err := s.accounts.CloudDownloadPrimary("")
+	settings := s.shares.Settings.ShareValue()
+	if err != nil {
+		return account, settings, ed2kShareSetupError("请先登录 115 主账号")
+	}
+	if settings.AccountID != account.ID {
+		return account, settings, ed2kShareSetupError("请先为当前主账号保存 115 分享 STRM 设置")
+	}
+	if outputDir != "" {
+		settings.Generation.OutputDir = outputDir
+	}
+	if _, err := ResolveOutputDirectory(s.shares.Settings.root, settings.Generation.OutputDir); err != nil && outputDir != "" {
+		return account, settings, generationInputError("STRM 输出目录无效，请填写应用 STRM 根目录下的相对路径")
+	}
+	if err := ValidateGenerationOptions(s.shares.Settings.root, settings.Generation); err != nil {
+		return account, settings, ed2kShareSetupError("请完善 115 分享 STRM 的生成设置：" + err.Error())
+	}
+	return account, settings, nil
+}
+
+func (s *ED2KShareService) State(ctx context.Context, limit, offset int) (ED2KShareState, error) {
+	_, settings, readiness := s.settings("")
+	state := ED2KShareState{Ready: readiness == nil, DefaultOutputDir: settings.Generation.OutputDir, MaxLinks: MaxED2KShareLinks, Tasks: make([]ED2KShareTask, 0, limit)}
+	if readiness != nil {
+		state.SetupMessage = readiness.Error()
+	}
+	batches, err := s.store.ListED2KShareBatches(ctx, limit+1, offset)
+	if err != nil {
+		return state, err
+	}
+	state.HasMore = len(batches) > limit
+	for _, batch := range batches[:min(limit, len(batches))] {
+		state.Tasks = append(state.Tasks, ed2kShareTaskView(batch, false))
+	}
+	return state, nil
+}
+
+func (s *ED2KShareService) Task(ctx context.Context, id string) (ED2KShareTask, error) {
+	batch, err := s.store.GetED2KShareBatch(ctx, id)
+	return ed2kShareTaskView(batch, true), err
+}
+
+func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED2KShareTask, error) {
+	if !validED2KShareRequestID(input.RequestID) || len(input.Links) == 0 || len(input.Links) > MaxED2KShareLinks {
+		return ED2KShareTask{}, generationInputError(fmt.Sprintf("请提交 1 至 %d 条完整 ED2K 链接及有效请求编号", MaxED2KShareLinks))
+	}
+	input.OutputDir = strings.TrimSpace(input.OutputDir)
+	items := make([]model.ED2KShareItem, 0, len(input.Links))
+	sizes := make(map[string]int64, len(input.Links))
+	fingerprint := sha256.New()
+	fmt.Fprintf(fingerprint, "%q\n", input.OutputDir)
+	for i, raw := range input.Links {
+		raw = strings.TrimSpace(raw)
+		if len(raw) > 4096 {
+			return ED2KShareTask{}, generationInputError(fmt.Sprintf("第 %d 条 ED2K 链接过长", i+1))
+		}
+		link, err := parseED2KImport(raw)
+		if err != nil {
+			return ED2KShareTask{}, generationInputError(fmt.Sprintf("第 %d 条：%s", i+1, err))
+		}
+		fmt.Fprintf(fingerprint, "%q\n", raw)
+		if size, ok := sizes[link.Hash]; ok {
+			if size != link.Size {
+				return ED2KShareTask{}, generationInputError("相同 ED2K 哈希的文件大小不一致")
+			}
+			continue
+		}
+		sizes[link.Hash] = link.Size
+		items = append(items, model.ED2KShareItem{ID: link.Hash, Name: link.Name, Link: raw, Size: link.Size, Status: "queued"})
+	}
+	digest := hex.EncodeToString(fingerprint.Sum(nil))
+	existing, err := s.store.GetED2KShareBatchByRequest(ctx, input.RequestID)
+	if err == nil {
+		if existing.Fingerprint != digest {
+			return ED2KShareTask{}, storage.ErrED2KShareRequestConflict
+		}
+		return ed2kShareTaskView(existing, true), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return ED2KShareTask{}, err
+	}
+	account, settings, err := s.settings(input.OutputDir)
+	if err != nil {
+		return ED2KShareTask{}, err
+	}
+	settings.Generation.OutputDir = path.Clean(strings.ReplaceAll(settings.Generation.OutputDir, "\\", "/"))
+	settings.Generation.URL, settings.Generation.Password, settings.Generation.SharePath = "", "", ""
+	settings.Generation.Mode, settings.Generation.CID = "direct", "0"
+	for i, item := range items {
+		if !ed2kShareVideoAllowed(settings.Generation, item.Name, item.Size) {
+			return ED2KShareTask{}, generationInputError(fmt.Sprintf("第 %d 个不同视频不满足当前分享 STRM 的视频后缀或最小大小设置", i+1))
+		}
+	}
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return ED2KShareTask{}, fmt.Errorf("保存 ED2K 分享输出设置: %w", err)
+	}
+	var private json.RawMessage
+	if err := writeED2KSharePrivate(&private, ed2kShareBatchState{CredentialScope: ed2kShareCredentialScope(account)}); err != nil {
+		return ED2KShareTask{}, err
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return ED2KShareTask{}, fmt.Errorf("生成 ED2K 分享任务号: %w", err)
+	}
+	now := time.Now().UTC()
+	batch, created, err := s.store.CreateED2KShareBatch(ctx, model.ED2KShareBatch{
+		ID: hex.EncodeToString(nonce[:]), RequestID: input.RequestID, Fingerprint: digest,
+		AccountID: account.ID, UID: account.UID, AccountRevision: account.Revision,
+		Status: "queued", OutputDir: settings.Generation.OutputDir, CreatedAt: now, UpdatedAt: now,
+		NextRunAt: now, Items: items, Settings: data, Private: private,
+	})
+	if created {
+		s.notify()
+	}
+	return ed2kShareTaskView(batch, true), err
+}
+
+func validED2KShareRequestID(id string) bool {
+	if len(id) < 8 || len(id) > 128 {
+		return false
+	}
+	for _, c := range id {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ED2KShareService) Retry(ctx context.Context, id string, revision int64) (ED2KShareTask, error) {
+	return s.change(ctx, id, revision, false)
+}
+
+func (s *ED2KShareService) PublishReady(ctx context.Context, id string, revision int64) (ED2KShareTask, error) {
+	return s.change(ctx, id, revision, true)
+}
+
+func (s *ED2KShareService) change(ctx context.Context, id string, revision int64, publishReady bool) (ED2KShareTask, error) {
+	if !s.claim(id) {
+		return ED2KShareTask{}, ErrED2KShareConflict
+	}
+	defer s.release(id)
+	batch, err := s.store.GetED2KShareBatch(ctx, id)
+	if err != nil {
+		return ED2KShareTask{}, err
+	}
+	view := ed2kShareTaskView(batch, true)
+	if batch.Revision != revision || publishReady && !view.CanPublishReady || !publishReady && !view.CanRetry {
+		return ED2KShareTask{}, ErrED2KShareConflict
+	}
+	var private ed2kShareBatchState
+	if err := readED2KSharePrivate(batch.Private, &private); err != nil {
+		return ED2KShareTask{}, err
+	}
+	if _, err := s.batchAccount(batch, private.CredentialScope); err != nil {
+		return ED2KShareTask{}, fmt.Errorf("%w：%s", ErrED2KShareConflict, err)
+	}
+	if publishReady {
+		for i := range batch.Items {
+			if batch.Items[i].Status != "ready" {
+				batch.Items[i].Status = "excluded"
+				batch.Items[i].Message = "本次分享已排除此文件"
+			}
+		}
+		batch.Stage, batch.Status = "publish", "publishing"
+	} else if batch.Stage == "publish" {
+		batch.Status = "publishing"
+	} else {
+		batch.Status = "preparing"
+		for i := range batch.Items {
+			item := &batch.Items[i]
+			if item.Status != "failed" {
+				continue
+			}
+			var state ed2kShareItemState
+			if err := readED2KSharePrivate(item.Private, &state); err != nil {
+				return ED2KShareTask{}, err
+			}
+			state.Next, state.Deadline = time.Time{}, time.Time{}
+			if state.File.Stage == ed2kShareFileFailed {
+				state.File.Stage = ed2kShareFileRetry
+			}
+			if err := writeED2KSharePrivate(&item.Private, state); err != nil {
+				return ED2KShareTask{}, err
+			}
+			item.Status, item.Message = "queued", ""
+		}
+	}
+	private.Deadline = time.Time{}
+	batch.NextRunAt, batch.Finished, batch.Message = time.Now().UTC(), false, ""
+	if err := s.saveED2KShareBatch(ctx, &batch, private); err != nil {
+		return ED2KShareTask{}, err
+	}
+	s.notify()
+	return ed2kShareTaskView(batch, true), nil
+}
+
+func ed2kShareTaskView(batch model.ED2KShareBatch, detail bool) ED2KShareTask {
+	view := ED2KShareTask{ID: batch.ID, Revision: batch.Revision, Status: batch.Status, Message: batch.Message, ShareURL: batch.ShareURL,
+		OutputDir: batch.OutputDir, CreatedAt: batch.CreatedAt, UpdatedAt: batch.UpdatedAt, Total: len(batch.Items), Written: batch.Written}
+	for _, item := range batch.Items {
+		switch item.Status {
+		case "ready":
+			view.ReadyCount++
+		case "failed":
+			view.FailedCount++
+		case "excluded":
+			view.ExcludedCount++
+		}
+	}
+	view.CanRetry = batch.Status == "attention" && batch.Stage != "share-uncertain" && batch.Stage != "account-changed"
+	view.CanPublishReady = batch.Stage == "prepare" && (batch.Status == "attention" || batch.Status == "preparing") && view.ReadyCount > 0 && view.ReadyCount < view.Total
+	if detail {
+		view.Items = batch.Items
+	}
+	return view
+}

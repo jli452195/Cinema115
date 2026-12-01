@@ -14,6 +14,7 @@ import (
 
 type DirectLinkValue struct {
 	URL    string
+	Name   string
 	Report PlaybackResolution
 }
 type DirectLinkCacheEntry struct {
@@ -95,6 +96,19 @@ func (c *DirectLinkCache) Remove(key string) {
 	delete(c.flights, key)
 	delete(c.entries, key)
 }
+
+// RemoveIfCurrent 只使本次使用的缓存记录失效，保留其他请求正在获取的直链。
+func (c *DirectLinkCache) RemoveIfCurrent(key string, expiresAt time.Time) {
+	if expiresAt.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok && entry.view.ExpiresAt.Equal(expiresAt) {
+		delete(c.entries, key)
+	}
+}
+
 func (c *DirectLinkCache) Get(ctx context.Context, key string, ttl time.Duration, view DirectLinkCacheEntry, fetch func(context.Context) (DirectLinkValue, error)) (DirectLinkValue, bool, time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return DirectLinkValue{}, false, time.Time{}, err
