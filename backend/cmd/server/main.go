@@ -412,6 +412,7 @@ func main() {
 	shareTasks := &service.ShareTasks{Generator: loggedGenerator, Store: database, Settings: automation, Cookie: shareCookie, AccountCookie: primaryCookie}
 	shareTasks.OwnClient = shareAPI.Client
 	ed2kShares := service.NewED2KShareService(database, accounts, shareAPI.Client, cloudClient, cloudDownloads, shareTasks, generationLogs)
+	ed2kShares.DownloadSettings = cloudDownloadSettings
 	httpapi.RegisterED2KShare(admin, ed2kShares)
 	downloadOrganize.Shares = shareTasks
 	folderMonitors := service.NewFolderMonitorService(database, accounts, shareAPI.Client, shareAPI.OutputRoot, generationLogs)

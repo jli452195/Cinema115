@@ -235,7 +235,7 @@ const publishDialogSubmitting = computed(() =>
           <strong class="text-emerald-700 dark:text-emerald-400">{{ publishDialogTask.readyCount }}</strong> 条合并发布为单个 115 分享并生成对应 <code>.strm</code>。
         </p>
         <p class="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-          其余 <strong>{{ publishDialogExcludedCount }}</strong> 条未就绪条目将被标记为<strong>已排除</strong>，不会包含在本次分享中；发布后如再次触发批次重试，将继续复用原分享链接。
+          其余 <strong>{{ publishDialogExcludedCount }}</strong> 条未就绪条目将被排除。STRM 写入成功后回收分享目录；离线暂存目录会等剩余任务结束后回收。
         </p>
         <p class="break-all text-[11px] text-slate-500 dark:text-slate-400">
           输出目录：{{ publishDialogTask.outputDir || '默认目录' }}

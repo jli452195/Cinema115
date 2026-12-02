@@ -258,6 +258,15 @@ func (s *Store) DueED2KShareBatches(ctx context.Context, now time.Time, limit in
 AND next_run_at<=? ORDER BY next_run_at, created_at, id LIMIT ?`, now.UTC().Format(databaseTime), limit)
 }
 
+// CompletedED2KShareOfflineOwners 按主账号和精确离线回执查找可能的旧批次。
+func (s *Store) CompletedED2KShareOfflineOwners(ctx context.Context, accountID, uid, currentID, hash, resultID string) ([]model.ED2KShareBatch, error) {
+	return s.listED2KShareBatches(ctx, 2, `WHERE account_id=? AND uid=? AND id<>? AND finished=1 AND status='completed' AND stage='completed'
+AND EXISTS (SELECT 1 FROM json_each(items_json) AS item
+ WHERE json_extract(item.value,'$.id')=? AND json_extract(item.value,'$.status')='ready'
+ AND json_extract(item.value,'$.private.file.resultId')=?)
+LIMIT 2`, accountID, uid, currentID, hash, resultID)
+}
+
 func (s *Store) listED2KShareBatches(ctx context.Context, capacity int, clause string, args ...any) ([]model.ED2KShareBatch, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+ed2kShareBatchColumns+` FROM ed2k_share_batches `+clause, args...)
 	if err != nil {

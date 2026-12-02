@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,19 +28,24 @@ type ED2KSharePublishMember struct {
 }
 
 type ED2KSharePublishInput struct {
-	Account       P115Account `json:"-"`
-	DirectoryID   string
-	DirectoryName string
-	Members       []ED2KSharePublishMember
-	Settings      AutomationSettings
+	Account          P115Account `json:"-"`
+	DirectoryID      string
+	DirectoryName    string
+	BatchDirectories map[string]string
+	Members          []ED2KSharePublishMember
+	Settings         AutomationSettings
+	FlatWorkspace    bool
+	RootSnapshot     *ed2kSharePublishRootSnapshot
 }
 
 // ED2KSharePublishState 记录一次分享的写入意图、回执和已确认的公开提取码。
 type ED2KSharePublishState struct {
-	Attempted  bool   `json:"attempted,omitempty"`
-	Code       string `json:"code,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Configured bool   `json:"configured,omitempty"`
+	Attempted           bool   `json:"attempted,omitempty"`
+	Code                string `json:"code,omitempty"`
+	Password            string `json:"password,omitempty"`
+	Configured          bool   `json:"configured,omitempty"`
+	Flat                bool   `json:"flat,omitempty"`
+	RecycleRootVerified bool   `json:"-"`
 }
 
 func (s ED2KSharePublishState) URL() string {
@@ -84,7 +90,7 @@ func (s *ShareTasks) PublishED2KShare(ctx context.Context, in ED2KSharePublishIn
 	if err := ValidateGenerationOptions(s.Settings.root, input); err != nil {
 		return nil, err
 	}
-	if err := validateED2KShareMembers(in.DirectoryID, in.Members, input); err != nil {
+	if err := validateED2KShareMembers(in.DirectoryID, in.Members, input, in.FlatWorkspace); err != nil {
 		return nil, err
 	}
 	if state.Code == "" {
@@ -114,18 +120,14 @@ func (s *ShareTasks) PublishED2KShare(ctx context.Context, in ED2KSharePublishIn
 		return nil, err
 	}
 	share.URL = state.URL()
-	_, snapshot, err := captureShareSnapshot(ctx, s.OwnClient, share, "0", cookie)
-	if err != nil {
-		return nil, err
-	}
-	files, err := exactED2KShareSnapshot(snapshot, in.Members, uid)
+	files, err := s.readED2KShareFiles(ctx, share, cookie, uid, in.Members, state.Flat)
 	if err != nil {
 		return nil, err
 	}
 	// 使用已核验的分享条目，并按原提交顺序生成，重试时同名文件仍分配到原路径。
 	rootPage := &p115.SharePage{Files: files, Count: len(files)}
-	snapshot.Roots, snapshot.Files = files, files
-	snapshot.Pages = map[generationSnapshotPageKey]*p115.SharePage{{CID: "0"}: rootPage}
+	snapshot := generationSnapshot{ShareCode: share.Code, RootCID: "0", Roots: files, Files: files,
+		Pages: map[generationSnapshotPageKey]*p115.SharePage{{CID: "0"}: rootPage}}
 	ctx = context.WithValue(ctx, generationSnapshotKey{}, snapshot)
 	if err := checkGenerationAccount(ctx); err != nil {
 		return nil, err
@@ -144,24 +146,37 @@ func (s *ShareTasks) PublishED2KShare(ctx context.Context, in ED2KSharePublishIn
 	return result, nil
 }
 
-func validateED2KShareMembers(cid string, members []ED2KSharePublishMember, input GenerateInput) error {
+func validateED2KShareMembers(cid string, members []ED2KSharePublishMember, input GenerateInput, flatWorkspace bool) error {
 	if !organizeID(cid) || cid == "0" || len(members) == 0 || len(members) > MaxED2KShareLinks {
 		return generationInputError(fmt.Sprintf("ED2K 分享须包含有效的任务目录，以及 1 至 %d 个视频", MaxED2KShareLinks))
 	}
+	if err := validateED2KShareFileIdentities(members); err != nil {
+		return err
+	}
 	directories := make(map[string]bool, len(members))
 	directoryNames := make(map[string]bool, len(members))
-	files := make(map[string]bool, len(members))
 	for _, member := range members {
 		file := member.File
-		if !organizeID(member.DirectoryID) || member.DirectoryID == "0" || member.DirectoryID == cid || member.DirectoryName == "" || directories[member.DirectoryID] || directoryNames[member.DirectoryName] ||
-			!organizeID(file.ID) || file.ID == "0" || files[file.ID] || file.Directory || file.Name == "" || file.Size <= 0 || !validMaterialHash(file.SHA1) {
-			return generationInputError("ED2K 分享清单的目录或视频身份无效")
+		if !flatWorkspace && (!organizeID(member.DirectoryID) || member.DirectoryID == "0" || member.DirectoryID == cid || member.DirectoryName == "" || directories[member.DirectoryID] || directoryNames[member.DirectoryName]) {
+			return generationInputError("ED2K 分享清单的目录身份无效")
 		}
 		if !ed2kShareVideoAllowed(input, file.Name, file.Size) {
 			return generationInputError("ED2K 视频不符合分享 STRM 的后缀或最小文件大小设置：" + safeSTRMName(file.Name))
 		}
-		directories[member.DirectoryID], files[file.ID] = true, true
+		directories[member.DirectoryID] = true
 		directoryNames[member.DirectoryName] = true
+	}
+	return nil
+}
+
+func validateED2KShareFileIdentities(members []ED2KSharePublishMember) error {
+	files := make(map[string]bool, len(members))
+	for _, member := range members {
+		file := member.File
+		if !organizeID(file.ID) || file.ID == "0" || files[file.ID] || file.Directory || file.Name == "" || file.Size <= 0 || !validMaterialHash(file.SHA1) {
+			return generationInputError("ED2K 分享清单的视频身份无效")
+		}
+		files[file.ID] = true
 	}
 	return nil
 }
@@ -191,27 +206,36 @@ func (s *ShareTasks) createED2KShare(ctx context.Context, in ED2KSharePublishInp
 	if in.DirectoryName == "" {
 		return generationInputError("缺少本批次的 115 工作目录名称")
 	}
-	reader, ok := s.OwnClient.(ed2kSharePublishRootReader)
-	if !ok {
-		return fmt.Errorf("%w：分享服务未提供完整目录读取", errED2KSharePublishRootRead)
-	}
 	// 以同一个目录快照核对根身份与待分享条目。
-	directory, entries, err := reader.ReadDirectoryFiles(ctx, in.DirectoryID, in.Account.Cookie)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errED2KSharePublishRootRead, ed2kShareDirectoryReadError("核对批次工作目录", err))
-	}
-	if err := verifyED2KShareDirectory(directory, in.DirectoryID, "0", in.DirectoryName); err != nil {
+	root := in.RootSnapshot
+	if root == nil {
+		reader, ok := s.OwnClient.(ed2kSharePublishRootReader)
+		if !ok {
+			return fmt.Errorf("%w：分享服务未提供完整目录读取", errED2KSharePublishRootRead)
+		}
+		var err error
+		root, err = readED2KSharePublishRoot(ctx, reader, in.Account.Cookie, in.DirectoryID, in.DirectoryName)
+		if err != nil {
+			return err
+		}
+	} else if err := verifyED2KShareDirectory(root.directory, in.DirectoryID, "0", in.DirectoryName); err != nil {
 		return err
 	}
-	if !matchesED2KShareDirectories(entries, in.Members) {
+	if in.FlatWorkspace {
+		if !matchesED2KShareFlatWorkspace(root.entries, in.Members) {
+			return generationInputError("ED2K 分享工作目录与选定文件不一致，未创建分享")
+		}
+	} else if !matchesED2KShareDirectories(root.entries, in.Members) {
 		return generationInputError("ED2K 分享的选定子目录已变化，未创建分享")
 	}
 	ids := make([]string, 0, len(in.Members))
 	for _, member := range in.Members {
-		if err := verifyED2KShareMember(ctx, s.OwnClient, in.Account.Cookie, member); err != nil {
-			return err
+		if !in.FlatWorkspace {
+			if err := verifyED2KShareMember(ctx, s.OwnClient, in.Account.Cookie, member); err != nil {
+				return err
+			}
 		}
-		ids = append(ids, member.DirectoryID)
+		ids = append(ids, member.File.ID)
 	}
 	password, err := newSharePassword(in.Settings.FixedSharePassword)
 	if err != nil {
@@ -223,7 +247,10 @@ func (s *ShareTasks) createED2KShare(ctx context.Context, in ED2KSharePublishInp
 	if err := checkGenerationAccount(ctx); err != nil {
 		return err
 	}
-	next := ED2KSharePublishState{Attempted: true, Password: password}
+	next := ED2KSharePublishState{
+		Attempted: true, Password: password, Flat: true,
+		RecycleRootVerified: !in.FlatWorkspace && matchesED2KShareRecycleRoot(root.entries, in.BatchDirectories),
+	}
 	if err := checkpoint(ctx, next); err != nil {
 		return fmt.Errorf("保存 ED2K 分享创建意图: %w", err)
 	}
@@ -237,7 +264,7 @@ func (s *ShareTasks) createED2KShare(ctx context.Context, in ED2KSharePublishInp
 		return err
 	}
 	reportGeneration(ctx, "sharing", "正在创建本批唯一的 115 分享")
-	// 分享只选择同一工作目录下已核验的成员目录。排除项和未完成项留在工作目录。
+	// 公开分享只包含已核验的视频文件，离线目录只用于核对与回收。
 	share, err := s.OwnClient.SendShare(ctx, ids, in.Account.Cookie)
 	if err != nil {
 		var deferred *p115.CloudRequestDeferredError
@@ -294,6 +321,22 @@ func matchesED2KShareDirectories(entries []p115.ShareFile, members []ED2KSharePu
 	return len(seen) == len(want)
 }
 
+// matchesED2KShareRecycleRoot 核对工作目录中的全部直接条目，允许已登记的排除目录缺失。
+func matchesED2KShareRecycleRoot(entries []p115.ShareFile, known map[string]string) bool {
+	if len(known) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		name := known[entry.ID]
+		if !entry.Directory || !organizeID(entry.ID) || entry.ID == "0" || name == "" || name != entry.Name || seen[entry.ID] {
+			return false
+		}
+		seen[entry.ID] = true
+	}
+	return true
+}
+
 func verifyED2KShareMember(ctx context.Context, client drivePageLister, cookie string, member ED2KSharePublishMember) error {
 	file, err := readSingleED2KShareFile(member.DirectoryID, func(cid string) (*p115.SharePage, error) {
 		return client.DriveFiles(ctx, cid, 0, cookie)
@@ -337,7 +380,59 @@ func ed2kShareIdentity(file p115.ShareFile) ed2kShareFileIdentity {
 	return ed2kShareFileIdentity{name: file.Name, sha1: strings.ToUpper(file.SHA1), size: file.Size}
 }
 
-func exactED2KShareSnapshot(snapshot generationSnapshot, members []ED2KSharePublishMember, uid string) ([]p115.ShareFile, error) {
+func (s *ShareTasks) readED2KShareFiles(ctx context.Context, share *p115.ShareInfo, cookie, uid string, members []ED2KSharePublishMember, flat bool) ([]p115.ShareFile, error) {
+	if !flat {
+		// 已有目录型分享沿用原链接，旧批次恢复时不会重新创建分享。
+		_, snapshot, err := captureShareSnapshot(ctx, s.OwnClient, share, "0", cookie)
+		if err != nil {
+			return nil, err
+		}
+		return exactWrappedED2KShareSnapshot(snapshot, members, uid)
+	}
+	entries := make([]p115.ShareFile, 0, len(members))
+	for len(entries) < len(members) {
+		page, err := s.OwnClient.List(ctx, share, "0", len(entries), cookie)
+		if err != nil {
+			return nil, err
+		}
+		if page == nil || page.Count != len(members) || page.Offset != len(entries) || len(page.Files) == 0 || len(entries)+len(page.Files) > len(members) {
+			return nil, p115.ErrShareSnapshotPending
+		}
+		if page.OwnerID != "" && page.OwnerID != uid {
+			return nil, generationInputError("115 返回的 ED2K 分享不属于原主账号")
+		}
+		entries = append(entries, page.Files...)
+	}
+	return matchFlatED2KShareFiles(entries, members)
+}
+
+func matchFlatED2KShareFiles(entries []p115.ShareFile, members []ED2KSharePublishMember) ([]p115.ShareFile, error) {
+	byIdentity := make(map[ed2kShareFileIdentity][]p115.ShareFile, len(members))
+	seen := make(map[string]bool, len(members))
+	// 115 可能重排同名、同内容的文件，按分享文件 ID 稳定分配。
+	slices.SortFunc(entries, func(a, b p115.ShareFile) int { return strings.Compare(a.ID, b.ID) })
+	for _, file := range entries {
+		if file.Directory || file.ID == "0" || !organizeID(file.ID) || seen[file.ID] {
+			return nil, p115.ErrShareSnapshotPending
+		}
+		id := ed2kShareIdentity(file)
+		byIdentity[id] = append(byIdentity[id], file)
+		seen[file.ID] = true
+	}
+	files := make([]p115.ShareFile, 0, len(members))
+	for _, member := range members {
+		id := ed2kShareIdentity(member.File)
+		matches := byIdentity[id]
+		if len(matches) == 0 {
+			return nil, p115.ErrShareSnapshotPending
+		}
+		files = append(files, matches[0])
+		byIdentity[id] = matches[1:]
+	}
+	return files, nil
+}
+
+func exactWrappedED2KShareSnapshot(snapshot generationSnapshot, members []ED2KSharePublishMember, uid string) ([]p115.ShareFile, error) {
 	if len(snapshot.Roots) != len(members) || len(snapshot.Files) != len(members) {
 		return nil, p115.ErrShareSnapshotPending
 	}

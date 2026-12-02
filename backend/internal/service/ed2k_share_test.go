@@ -23,6 +23,7 @@ func TestED2KShareSubmissionAndPartialSelection(t *testing.T) {
 		Generation: GenerateInput{BaseURL: "https://example.test", OutputDir: "strm/分享", MinSizeMB: 1},
 	}}
 	svc := NewED2KShareService(store, accounts, nil, nil, nil, &ShareTasks{Settings: settings}, nil)
+	svc.DownloadSettings = &CloudDownloadSettings{value: cloudDownloadDocument{CloudDownloadConfig: cfg}}
 	links := []string{
 		"ed2k://|file|first.mkv|2097152|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|/",
 		"ed2k://|file|second.mkv|2097152|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|/",
@@ -49,6 +50,10 @@ func TestED2KShareSubmissionAndPartialSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var layout ed2kShareBatchState
+	if err := readED2KSharePrivate(batch.Private, &layout); err != nil || layout.Layout != ed2kShareFlatLayout || layout.StagingParentCID != cfg.TargetCID {
+		t.Fatalf("多条应固定提交时的暂存设置：%+v，%v", layout, err)
+	}
 	batch.Status, batch.Stage = "preparing", "prepare"
 	batch.Items[0].Status, batch.Items[1].Status = "ready", "failed"
 	revision, err := store.SaveED2KShareBatch(ctx, batch)
@@ -71,5 +76,42 @@ func TestED2KShareSubmissionAndPartialSelection(t *testing.T) {
 	}
 	if _, err := svc.PublishReady(ctx, task.ID, selected.Revision); !errors.Is(err, ErrED2KShareConflict) {
 		t.Fatalf("批次已封存，不能重复选择: %v", err)
+	}
+}
+
+func TestED2KShareOnlyMultipleFilesRequireStaging(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := storage.Open(ctx, filepath.Join(root, "cinema115.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	accounts, cfg := cloudWorkflowAccounts(t)
+	settings := &AutomationStore{root: root, value: AutomationSettings{
+		AccountID: cfg.AccountID, Generation: GenerateInput{BaseURL: "https://example.test", OutputDir: "strm"},
+	}}
+	svc := NewED2KShareService(store, accounts, nil, nil, nil, &ShareTasks{Settings: settings}, nil)
+	first := "ed2k://|file|episode.mkv|2097152|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|/"
+	second := "ed2k://|file|next.mkv|2097152|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|/"
+	task, err := svc.Submit(ctx, ED2KShareInput{RequestID: "request-single", Links: []string{first, first}})
+	if err != nil || task.Total != 1 {
+		t.Fatalf("去重后单条应可直接提交：%+v，%v", task, err)
+	}
+	batch, err := store.GetED2KShareBatch(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state ed2kShareBatchState
+	if err := readED2KSharePrivate(batch.Private, &state); err != nil || state.Layout != ed2kShareFlatLayout || state.StagingParentCID != "" {
+		t.Fatalf("单条应固定直接离线布局：%+v，%v", state, err)
+	}
+	if _, err := svc.Submit(ctx, ED2KShareInput{RequestID: "request-multiple", Links: []string{first, second}}); !errors.Is(err, ErrED2KShareNotReady) {
+		t.Fatalf("多条缺少配置时必须停止：%v", err)
+	}
+	svc.DownloadSettings = &CloudDownloadSettings{value: cloudDownloadDocument{CloudDownloadConfig: cfg}}
+	collision := "ed2k://|file|EPISODE.MKV|2097153|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|/"
+	if _, err := svc.Submit(ctx, ED2KShareInput{RequestID: "request-collision", Links: []string{first, collision}}); !errors.Is(err, ErrGenerationInput) {
+		t.Fatalf("同名不同哈希需要在入队前拦截：%v", err)
 	}
 }

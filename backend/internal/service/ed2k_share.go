@@ -73,16 +73,17 @@ type ED2KShareState struct {
 }
 
 type ED2KShareService struct {
-	store     ED2KShareStore
-	accounts  *P115Accounts
-	drive     ed2kShareFileDrive
-	cloud     ED2KTaskReader
-	downloads *CloudDownloadService
-	shares    *ShareTasks
-	logs      *GenerationLogs
-	wake      chan struct{}
-	mu        sync.Mutex
-	busy      map[string]bool
+	DownloadSettings *CloudDownloadSettings
+	store            ED2KShareStore
+	accounts         *P115Accounts
+	drive            ed2kShareFileDrive
+	cloud            ED2KTaskReader
+	downloads        *CloudDownloadService
+	shares           *ShareTasks
+	logs             *GenerationLogs
+	wake             chan struct{}
+	mu               sync.Mutex
+	busy             map[string]bool
 }
 
 func NewED2KShareService(store ED2KShareStore, accounts *P115Accounts, drive *p115.ShareClient, cloud *p115.CloudClient, downloads *CloudDownloadService, shares *ShareTasks, logs *GenerationLogs) *ED2KShareService {
@@ -198,6 +199,10 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 	if err != nil {
 		return ED2KShareTask{}, err
 	}
+	parentCID, err := s.ed2kShareStagingParent(account.ID, items)
+	if err != nil {
+		return ED2KShareTask{}, err
+	}
 	settings.Generation.OutputDir = path.Clean(strings.ReplaceAll(settings.Generation.OutputDir, "\\", "/"))
 	settings.Generation.URL, settings.Generation.Password, settings.Generation.SharePath = "", "", ""
 	settings.Generation.Mode, settings.Generation.CID = "direct", "0"
@@ -211,7 +216,9 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 		return ED2KShareTask{}, fmt.Errorf("保存 ED2K 分享输出设置: %w", err)
 	}
 	var private json.RawMessage
-	if err := writeED2KSharePrivate(&private, ed2kShareBatchState{CredentialScope: ed2kShareCredentialScope(account)}); err != nil {
+	if err := writeED2KSharePrivate(&private, ed2kShareBatchState{
+		CredentialScope: ed2kShareCredentialScope(account), Layout: ed2kShareFlatLayout, StagingParentCID: parentCID,
+	}); err != nil {
 		return ED2KShareTask{}, err
 	}
 	var nonce [16]byte
@@ -229,6 +236,27 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 		s.notify()
 	}
 	return ed2kShareTaskView(batch, true), err
+}
+
+func (s *ED2KShareService) ed2kShareStagingParent(accountID string, items []model.ED2KShareItem) (string, error) {
+	if len(items) == 1 {
+		return "", nil
+	}
+	names := make(map[string]bool, len(items))
+	for _, item := range items {
+		name := strings.ToLower(item.Name)
+		if names[name] {
+			return "", generationInputError("同一批次包含同名的不同 ED2K 文件，请分批提交")
+		}
+		names[name] = true
+	}
+	if s.DownloadSettings != nil {
+		cfg := s.DownloadSettings.View()
+		if cfg.AccountID == accountID && validateP115TargetDirectory(cfg.TargetCID, cfg.TargetPath) == nil {
+			return cfg.TargetCID, nil
+		}
+	}
+	return "", ed2kShareSetupError("批量 ED2K 分享需要配置当前主账号的整理下载暂存目录")
 }
 
 func validED2KShareRequestID(id string) bool {
@@ -279,8 +307,10 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 			}
 		}
 		batch.Stage, batch.Status = "publish", "publishing"
-	} else if batch.Stage == "publish" {
+	} else if batch.Stage == "publish" || batch.Stage == "cleanup" {
 		batch.Status = "publishing"
+	} else if batch.Stage == "upgrade-uncertain" {
+		batch.Stage, batch.Status = "upgrade", "preparing"
 	} else {
 		batch.Status = "preparing"
 		for i := range batch.Items {
@@ -300,6 +330,14 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 				return ED2KShareTask{}, err
 			}
 			item.Status, item.Message = "queued", ""
+		}
+		if batch.Stage == "prepare" && canUpgradeED2KShareWorkspace(batch, private) {
+			parentCID, err := s.ed2kShareStagingParent(batch.AccountID, batch.Items)
+			if err != nil {
+				return ED2KShareTask{}, err
+			}
+			private.Layout, private.StagingParentCID = ed2kShareFlatLayout, parentCID
+			batch.Stage = "upgrade"
 		}
 	}
 	private.Deadline = time.Time{}
@@ -324,7 +362,7 @@ func ed2kShareTaskView(batch model.ED2KShareBatch, detail bool) ED2KShareTask {
 			view.ExcludedCount++
 		}
 	}
-	view.CanRetry = batch.Status == "attention" && batch.Stage != "share-uncertain" && batch.Stage != "account-changed"
+	view.CanRetry = batch.Status == "attention" && batch.Stage != "share-uncertain" && batch.Stage != "cleanup-uncertain" && batch.Stage != "account-changed"
 	view.CanPublishReady = batch.Stage == "prepare" && (batch.Status == "attention" || batch.Status == "preparing") && view.ReadyCount > 0 && view.ReadyCount < view.Total
 	if detail {
 		view.Items = batch.Items
