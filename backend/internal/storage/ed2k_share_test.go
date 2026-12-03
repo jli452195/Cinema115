@@ -116,6 +116,66 @@ func TestED2KShareBatchDueFilterAndHistoryPage(t *testing.T) {
 	}
 }
 
+func TestED2KShareTerminalMessageIsAtomicAndScoped(t *testing.T) {
+	store, _ := testStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	batch := newED2KShareStoreBatch("telegram-original", now)
+	batch.Private = json.RawMessage(`{"telegram":{"botId":"101","chatId":42,"messageId":55,"threadId":8}}`)
+	batch, _, err := store.CreateED2KShareBatch(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.Status, batch.Stage = "attention", "prepare"
+	batch.Message = "暂未就绪"
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER fail_ed2k_terminal_notice BEFORE INSERT ON telegram_notifications
+WHEN NEW.task_id GLOB 'ed2k-share:*' BEGIN SELECT RAISE(ABORT, 'fail notification'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveED2KShareBatch(ctx, batch); err == nil {
+		t.Fatal("结果通知写入失败时应回滚批次检查点")
+	}
+	checkpoint, err := store.GetED2KShareBatch(ctx, batch.ID)
+	if err != nil || checkpoint.Revision != batch.Revision || checkpoint.Status != "queued" {
+		t.Fatalf("任务终态与通知没有一起回滚: %+v, %v", checkpoint, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_ed2k_terminal_notice`); err != nil {
+		t.Fatal(err)
+	}
+	batch.Revision, err = store.SaveED2KShareBatch(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dueAt := now.Add(time.Minute)
+	if got, err := store.DueTelegramNotifications(ctx, "101", 42, dueAt); err != nil || len(got) != 0 {
+		t.Fatalf("ED2K 原消息不能从通用通知队列取出: %+v, %v", got, err)
+	}
+	if got, err := store.DueED2KShareNotifications(ctx, "101", []int64{6, 7}, dueAt); err != nil || len(got) != 0 {
+		t.Fatalf("不能向其他会话发送: %+v, %v", got, err)
+	}
+	if got, err := store.DueED2KShareNotifications(ctx, "102", []int64{42}, dueAt); err != nil || len(got) != 0 {
+		t.Fatalf("不能由其他 Bot 发送: %+v, %v", got, err)
+	}
+	got, err := store.DueED2KShareNotifications(ctx, "101", []int64{6, 42}, dueAt)
+	if err != nil || len(got) != 1 || got[0].MessageID != 55 || got[0].ThreadID != 8 || !strings.Contains(got[0].Text, batch.ID) {
+		t.Fatalf("应取得原消息的待处理通知: %+v, %v", got, err)
+	}
+	if valid, err := store.ValidateTelegramNotification(ctx, got[0]); err != nil || !valid {
+		t.Fatalf("当前消息无法核对: %v, %v", valid, err)
+	}
+	batch.Status, batch.Stage, batch.ShareURL, batch.Written, batch.Finished = "completed", "completed", "https://115cdn.com/s/sample", 1, true
+	if _, err := store.SaveED2KShareBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if valid, err := store.ValidateTelegramNotification(ctx, got[0]); err != nil || valid {
+		t.Fatalf("成功恢复后曾经排队的失败消息必须停发: %v, %v", valid, err)
+	}
+	got, err = store.DueED2KShareNotifications(ctx, "101", []int64{42}, dueAt)
+	if err != nil || len(got) != 1 || !strings.Contains(got[0].Text, batch.ShareURL) {
+		t.Fatalf("恢复后须保留正确信息: %+v, %v", got, err)
+	}
+}
+
 func TestED2KShareMigrationFromVersion76(t *testing.T) {
 	for _, earlySchema := range []bool{true, false} {
 		name := "完整结构"
@@ -159,7 +219,7 @@ func TestED2KShareMigrationFromVersion76(t *testing.T) {
 			}
 
 			var version, dueIndex int
-			if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 77 {
+			if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 				t.Fatalf("数据库版本=%d, err=%v", version, err)
 			}
 			if err := store.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_ed2k_share_due'`).Scan(&dueIndex); err != nil || dueIndex != 1 {

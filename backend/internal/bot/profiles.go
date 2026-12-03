@@ -47,6 +47,7 @@ type BotProfileView struct {
 type botProfileDocument struct {
 	Version         int          `json:"version"`
 	LegacyBindingID string       `json:"legacyBindingId,omitempty"`
+	ED2KShareBotID  string       `json:"ed2kShareBotId,omitempty"`
 	Profiles        []BotProfile `json:"profiles"`
 }
 
@@ -104,6 +105,9 @@ func validateBotProfileDocument(value botProfileDocument) error {
 	}
 	if value.LegacyBindingID != "" && !seen[value.LegacyBindingID] {
 		return errors.New("Telegram Bot 旧配置迁移目标缺失")
+	}
+	if value.ED2KShareBotID != "" && !seen[value.ED2KShareBotID] {
+		return errors.New("ED2K 分享的 Bot 配置缺失")
 	}
 	return nil
 }
@@ -208,9 +212,43 @@ func (p *BotProfiles) Delete(id string, revision uint64) error {
 		if value.LegacyBindingID == id {
 			value.LegacyBindingID = ""
 		}
+		if value.ED2KShareBotID == id {
+			value.ED2KShareBotID = ""
+		}
 		return p.commit(value)
 	}
 	return ErrBotMissing
+}
+
+func (p *BotProfiles) ed2kShareBotID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.value.ED2KShareBotID
+}
+
+func (p *BotProfiles) bindED2KShareBot(expected, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.value.ED2KShareBotID != expected {
+		return ErrModuleChanged
+	}
+	value := p.value
+	value.ED2KShareBotID = id
+	return p.commit(value)
+}
+
+func (p *BotProfiles) ed2kShareActive(profile BotProfile) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.value.ED2KShareBotID != profile.ID {
+		return false
+	}
+	for _, current := range p.value.Profiles {
+		if current.ID == profile.ID {
+			return current.Enabled && current.Revision == profile.Revision
+		}
+	}
+	return false
 }
 
 func (p *BotProfiles) PendingLegacyBinding() string {

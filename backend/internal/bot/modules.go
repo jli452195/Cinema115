@@ -30,6 +30,13 @@ var telegramModules = []TelegramModuleView{
 
 func (h *Hub) Modules(ctx context.Context) ([]TelegramModuleView, error) {
 	modules := append([]TelegramModuleView(nil), telegramModules...)
+	if h.ED2KShare != nil {
+		module := TelegramModuleView{ID: ed2kShareMode, Name: "ED2K 转 115 分享", Description: "私聊接收 ED2K，按批次生成 115 分享及 STRM。", AssignedBotID: h.profiles.ed2kShareBotID()}
+		if _, err := h.ED2KShare.BotTarget(); err != nil {
+			module.SetupHint = err.Error()
+		}
+		modules = append(modules, module)
+	}
 	if h.Anime != nil && h.Anime.Store != nil {
 		settings, err := h.Anime.Store.GetAnimeNotificationSettings(ctx)
 		if err != nil {
@@ -161,6 +168,8 @@ func (h *Hub) setModuleLocked(ctx context.Context, moduleID, expectedBotID, botI
 
 	var bindErr error
 	switch moduleID {
+	case ed2kShareMode:
+		bindErr = h.profiles.bindED2KShareBot(expectedBotID, botID)
 	case "share_notifications":
 		if h.settings == nil {
 			return false, fmt.Errorf("%w：分享设置尚未初始化", ErrConfig)

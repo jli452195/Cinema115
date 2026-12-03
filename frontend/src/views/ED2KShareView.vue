@@ -189,6 +189,7 @@ const publishDialogSubmitting = computed(() =>
         <ED2KShareSubmitCard
           v-model:links-text="linksText"
           v-model:output-dir="outputDirDraft"
+          :token="token"
           :default-output-dir="defaultOutputDir"
           :parsed-count="parsedLinks.length"
           :max-links="maxLinks"

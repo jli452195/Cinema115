@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,9 +40,18 @@ type ED2KShareStore interface {
 }
 
 type ED2KShareInput struct {
-	RequestID string   `json:"requestId"`
-	Links     []string `json:"links"`
-	OutputDir string   `json:"outputDir,omitempty"`
+	RequestID string                   `json:"requestId"`
+	Links     []string                 `json:"links"`
+	OutputDir string                   `json:"outputDir,omitempty"`
+	BotTarget *ED2KShareBotTarget      `json:"-"`
+	Telegram  *model.ED2KShareTelegram `json:"-"`
+}
+
+type ED2KShareBotTarget struct {
+	AccountID   string
+	OutputDir   string
+	StagingCID  string
+	StagingPath string
 }
 
 type ED2KShareTask struct {
@@ -156,15 +166,56 @@ func (s *ED2KShareService) Task(ctx context.Context, id string) (ED2KShareTask, 
 	return ed2kShareTaskView(batch, true), err
 }
 
+// BotTarget 读取提交确认所需的可见设置，未配置暂存目录仍可提交单文件。
+func (s *ED2KShareService) BotTarget() (ED2KShareBotTarget, error) {
+	if s == nil || s.accounts == nil || s.shares == nil || s.shares.Settings == nil {
+		return ED2KShareBotTarget{}, ed2kShareSetupError("请先完成 ED2K 分享设置")
+	}
+	account, settings, err := s.settings("")
+	if err != nil {
+		return ED2KShareBotTarget{}, err
+	}
+	return s.ed2kShareBotTarget(account.ID, settings.Generation.OutputDir), nil
+}
+
+func (s *ED2KShareService) ed2kShareBotTarget(accountID, outputDir string) ED2KShareBotTarget {
+	target := ED2KShareBotTarget{AccountID: accountID, OutputDir: cleanED2KShareOutputDir(outputDir)}
+	if s.DownloadSettings != nil {
+		cfg := s.DownloadSettings.View()
+		if cfg.AccountID == accountID && validateP115TargetDirectory(cfg.TargetCID, cfg.TargetPath) == nil {
+			target.StagingCID, target.StagingPath = cfg.TargetCID, cfg.TargetPath
+		}
+	}
+	return target
+}
+
+func cleanED2KShareOutputDir(value string) string {
+	return path.Clean(strings.ReplaceAll(value, "\\", "/"))
+}
+
+func validED2KShareTelegram(origin model.ED2KShareTelegram) bool {
+	botID, err := strconv.ParseInt(origin.BotID, 10, 64)
+	return err == nil && botID > 0 && strconv.FormatInt(botID, 10) == origin.BotID &&
+		origin.ChatID > 0 && origin.MessageID > 0 && origin.ThreadID >= 0
+}
+
 func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED2KShareTask, error) {
 	if !validED2KShareRequestID(input.RequestID) || len(input.Links) == 0 || len(input.Links) > MaxED2KShareLinks {
 		return ED2KShareTask{}, generationInputError(fmt.Sprintf("请提交 1 至 %d 条完整 ED2K 链接及有效请求编号", MaxED2KShareLinks))
 	}
 	input.OutputDir = strings.TrimSpace(input.OutputDir)
+	if (input.BotTarget == nil) != (input.Telegram == nil) ||
+		(input.Telegram != nil && (!validED2KShareTelegram(*input.Telegram) || input.OutputDir != "")) {
+		return ED2KShareTask{}, generationInputError("Telegram 提交的确认设置或原消息无效")
+	}
 	items := make([]model.ED2KShareItem, 0, len(input.Links))
 	sizes := make(map[string]int64, len(input.Links))
 	fingerprint := sha256.New()
 	fmt.Fprintf(fingerprint, "%q\n", input.OutputDir)
+	if origin := input.Telegram; origin != nil {
+		// 同编号重试仅复用来自同 Bot、同话题、同消息的批次。
+		fmt.Fprintf(fingerprint, "telegram:%s:%d:%d:%d\n", origin.BotID, origin.ChatID, origin.MessageID, origin.ThreadID)
+	}
 	for i, raw := range input.Links {
 		raw = strings.TrimSpace(raw)
 		if len(raw) > 4096 {
@@ -199,11 +250,15 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 	if err != nil {
 		return ED2KShareTask{}, err
 	}
-	parentCID, err := s.ed2kShareStagingParent(account.ID, items)
+	target := s.ed2kShareBotTarget(account.ID, settings.Generation.OutputDir)
+	if input.BotTarget != nil && *input.BotTarget != target {
+		return ED2KShareTask{}, ed2kShareSetupError("ED2K 分享设置已变化，请重新确认提交")
+	}
+	parentCID, err := ed2kShareStagingParent(target.StagingCID, items)
 	if err != nil {
 		return ED2KShareTask{}, err
 	}
-	settings.Generation.OutputDir = path.Clean(strings.ReplaceAll(settings.Generation.OutputDir, "\\", "/"))
+	settings.Generation.OutputDir = target.OutputDir
 	settings.Generation.URL, settings.Generation.Password, settings.Generation.SharePath = "", "", ""
 	settings.Generation.Mode, settings.Generation.CID = "direct", "0"
 	for i, item := range items {
@@ -218,6 +273,7 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 	var private json.RawMessage
 	if err := writeED2KSharePrivate(&private, ed2kShareBatchState{
 		CredentialScope: ed2kShareCredentialScope(account), Layout: ed2kShareFlatLayout, StagingParentCID: parentCID,
+		Telegram: input.Telegram,
 	}); err != nil {
 		return ED2KShareTask{}, err
 	}
@@ -238,7 +294,7 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 	return ed2kShareTaskView(batch, true), err
 }
 
-func (s *ED2KShareService) ed2kShareStagingParent(accountID string, items []model.ED2KShareItem) (string, error) {
+func ed2kShareStagingParent(stagingCID string, items []model.ED2KShareItem) (string, error) {
 	if len(items) == 1 {
 		return "", nil
 	}
@@ -250,11 +306,8 @@ func (s *ED2KShareService) ed2kShareStagingParent(accountID string, items []mode
 		}
 		names[name] = true
 	}
-	if s.DownloadSettings != nil {
-		cfg := s.DownloadSettings.View()
-		if cfg.AccountID == accountID && validateP115TargetDirectory(cfg.TargetCID, cfg.TargetPath) == nil {
-			return cfg.TargetCID, nil
-		}
+	if stagingCID != "" {
+		return stagingCID, nil
 	}
 	return "", ed2kShareSetupError("批量 ED2K 分享需要配置当前主账号的整理下载暂存目录")
 }
@@ -332,7 +385,8 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 			item.Status, item.Message = "queued", ""
 		}
 		if batch.Stage == "prepare" && canUpgradeED2KShareWorkspace(batch, private) {
-			parentCID, err := s.ed2kShareStagingParent(batch.AccountID, batch.Items)
+			target := s.ed2kShareBotTarget(batch.AccountID, batch.OutputDir)
+			parentCID, err := ed2kShareStagingParent(target.StagingCID, batch.Items)
 			if err != nil {
 				return ED2KShareTask{}, err
 			}

@@ -20,6 +20,7 @@ type messageBatch struct {
 	TextDocument      bool                        `json:"textDocument,omitempty"`
 	TextResult        *textBatchResult            `json:"textResult,omitempty"`
 	ED2KSTRMTarget    model.ED2KSTRMTarget        `json:"ed2kSTRMTarget,omitempty"`
+	ED2KShareTarget   *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
 	ED2KRequestID     string                      `json:"ed2kRequestID,omitempty"`
 	CloudTargetID     string                      `json:"cloudTargetID,omitempty"`
 	CloudTargetName   string                      `json:"cloudTargetName,omitempty"`
@@ -39,6 +40,9 @@ func (b *Telegram) processBatchLink(ctx context.Context, state *telegramState) e
 	batch := state.Batch
 	if batch.Mode == "ed2k_strm" {
 		return b.processED2KSTRM(ctx, state)
+	}
+	if batch.Mode == ed2kShareMode {
+		return b.processED2KShare(ctx, state)
 	}
 	if batch.Mode == "cloud" {
 		return b.processCloudDownload(ctx, state)

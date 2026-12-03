@@ -56,6 +56,7 @@ type Manager struct {
 	store              *service.SessionStore
 	wake               chan struct{}
 	newWorker          func(BotConfig) (*Telegram, error)
+	ed2kShareChats     func() []int64
 	Logs               *service.GenerationLogs // 启动 Run 前注入，运行期间不替换。
 	Notifications      NotificationStore       // 启动后台任务前注入。
 }
@@ -80,6 +81,18 @@ func NewManager(dataDir, secret string, generator ShareGenerator, settings *serv
 
 func normalizeChats(raw string) string {
 	return strings.Join(strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == ';' || unicode.IsSpace(r) }), ",")
+}
+
+func parseAllowedChats(chats string) (map[int64]bool, error) {
+	allowed := make(map[int64]bool)
+	for _, raw := range strings.Split(chats, ",") {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("请在 Telegram 配置页面填写允许的数字聊天 ID，以逗号分隔")
+		}
+		allowed[id] = true
+	}
+	return allowed, nil
 }
 
 func (m *Manager) View() ConfigView {

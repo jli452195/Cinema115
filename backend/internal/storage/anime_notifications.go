@@ -20,6 +20,8 @@ func initializeAnimeNotificationSchema(ctx context.Context, tx *sql.Tx) error {
 		{"telegram_notifications", "parse_mode", "TEXT NOT NULL DEFAULT '' CHECK(parse_mode IN ('','HTML'))"},
 		{"telegram_notifications", "photo_url", "TEXT NOT NULL DEFAULT ''"},
 		{"telegram_notifications", "photo_sent", "INTEGER NOT NULL DEFAULT 0 CHECK(photo_sent IN (0,1))"},
+		{"telegram_notifications", "message_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"telegram_notifications", "thread_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"anime_notification_settings", "image_mode", "TEXT NOT NULL DEFAULT 'cover' CHECK(image_mode IN ('none','cover','custom'))"},
 		{"anime_notification_settings", "image_url", "TEXT NOT NULL DEFAULT ''"},
 		{"anime_notification_events", "image_mode", "TEXT NOT NULL DEFAULT 'cover' CHECK(image_mode IN ('none','cover','custom'))"},

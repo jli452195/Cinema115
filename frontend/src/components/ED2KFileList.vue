@@ -8,13 +8,15 @@ import { applyRangeSelection } from '../utils/organizeSelection'
 import { filterTelegramFiles, groupTelegramFiles, type TelegramFile, type TelegramFileGroup } from '../utils/telegramFiles'
 import { defaultTelegramFileFilters, resolveTelegramFileFilters, type TelegramFileFilterField } from '../utils/telegramFileFilters'
 import { useTelegramFileActions } from '../composables/useTelegramFileActions'
+import type { TelegramED2KShareController } from '../composables/useTelegramED2KShare'
 import { copyText } from '../utils/clipboard'
 import { useToast } from '../composables/useToast'
 import { useHorizontalScrollTrack } from '../composables/useHorizontalScrollTrack'
 
-const props = defineProps<{ files: TelegramFile[]; query: string; token: string; signal: AbortSignal }>()
+const props = defineProps<{ files: TelegramFile[]; query: string; token: string; signal: AbortSignal; share: TelegramED2KShareController }>()
 const emit = defineEmits<{ settings: [] }>()
 const actions = useTelegramFileActions(props.token, props.signal), toast = useToast()
+const anyBusy = computed(() => actions.busy.value || props.share.busy.value)
 const filterValues = ref(defaultTelegramFileFilters())
 const sort = ref<'episode' | 'size' | 'latest'>('episode'), view = ref<'files' | 'versions'>('files')
 const selected = ref(new Set<string>())
@@ -44,6 +46,10 @@ const selectedVisibleCount = computed(() => visible.value.reduce((count, file) =
 const hiddenCount = computed(() => chosen.value.length - selectedVisibleCount.value)
 const allSelected = computed(() => !!visible.value.length && selectedVisibleCount.value === visible.value.length)
 const partiallySelected = computed(() => selectedVisibleCount.value > 0 && !allSelected.value)
+const shareRetryFile = computed(() => {
+  const fileId = props.share.notice.value?.retryFileId
+  if (fileId && !renderedRows.value.some(file => file.id === fileId)) return props.files.find(file => file.id === fileId)
+})
 let requestedTargets = false
 watch(() => filtering.value.values, values => {
   if (filtering.value.facets.some(facet => filterValues.value[facet.key] !== facet.value)) filterValues.value = values
@@ -74,7 +80,7 @@ function toggleGroupExpanded(id: string) {
   anchor.value = ''
 }
 function toggleGroupSelection(group: TelegramFileGroup) {
-  if (actions.busy.value || !group.files.length) return
+  if (anyBusy.value || !group.files.length) return
   // 部分选中时先补全整组，再点击取消；只作用当前筛选下属于该版本的成员。
   const nextSelected = !groupChecked(group)
   for (const file of group.files) {
@@ -84,7 +90,7 @@ function toggleGroupSelection(group: TelegramFileGroup) {
   anchor.value = ''
 }
 function toggle(file: TelegramFile, shiftKey = false) {
-  if (actions.busy.value) return
+  if (anyBusy.value) return
   const nextSelected = !selected.value.has(file.id)
   if (shiftKey) {
     applyRangeSelection(renderedRows.value, anchor.value, file.id, item => {
@@ -99,7 +105,7 @@ function toggle(file: TelegramFile, shiftKey = false) {
   anchor.value = file.id
 }
 function selectVisible(checked: boolean) {
-  if (actions.busy.value) return
+  if (anyBusy.value) return
   for (const file of visible.value) {
     if (checked) selected.value.add(file.id)
     else selected.value.delete(file.id)
@@ -134,16 +140,19 @@ const batchBar = computed(() => ({
   visible: chosen.value.length > 0 || actions.cloudBatchRunning.value,
   chosenCount: chosen.value.length,
   hiddenCount: hiddenCount.value,
-  busy: actions.busy.value,
+  busy: anyBusy.value,
+  actionsBusy: actions.busy.value,
   cloudBatchRunning: actions.cloudBatchRunning.value,
-  canCloud: cloudReady.value && chosen.value.some(actions.cloudEligible) && !actions.busy.value,
-  canStrm: chosen.value.some(actions.strmEligible) && !actions.busy.value,
+  canCloud: cloudReady.value && chosen.value.some(actions.cloudEligible) && !anyBusy.value,
+  canShare: chosen.value.length > 0 && !anyBusy.value,
+  canStrm: chosen.value.some(actions.strmEligible) && !anyBusy.value,
   cloudTargetName: cloudTargetLabel.value || '',
   strmTargetName: outputLabel.value || '',
-  clear: () => { if (!actions.busy.value) { selected.value.clear(); anchor.value = '' } },
+  clear: () => { if (!anyBusy.value) { selected.value.clear(); anchor.value = '' } },
   stop: () => actions.stop(),
   copySelected: () => { if (chosen.value.length) void copy(chosen.value) },
   downloadSelected: () => { if (chosen.value.length) void actions.download(chosen.value) },
+  shareSelected: () => { if (chosen.value.length) props.share.openBatchConfirm(chosen.value, hiddenCount.value) },
   generateSelected: () => { if (chosen.value.length) void actions.generate(chosen.value) },
 }))
 defineExpose({ batchBar })
@@ -172,10 +181,10 @@ defineExpose({ batchBar })
       <button v-if="filterCount" type="button" class="ed-reset" @click="reset">重置</button>
     </div>
     <div class="ed-selection">
-      <label :title="`全选当前筛选的 ${visible.length} 个文件`"><input type="checkbox" :checked="allSelected" :indeterminate.prop="partiallySelected" :disabled="actions.busy.value || !visible.length" aria-label="选择当前筛选文件" @change="selectVisible(($event.target as HTMLInputElement).checked)" /><span>全选</span><span>显示 {{ visible.length }} / {{ files.length }} 个文件</span></label>
+      <label :title="`全选当前筛选的 ${visible.length} 个文件`"><input type="checkbox" :checked="allSelected" :indeterminate.prop="partiallySelected" :disabled="anyBusy || !visible.length" aria-label="选择当前筛选文件" @change="selectVisible(($event.target as HTMLInputElement).checked)" /><span>全选</span><span>显示 {{ visible.length }} / {{ files.length }} 个文件</span></label>
       <div class="ed-target-controls">
         <span v-if="actions.cloudTarget.loading.value && !actions.cloudTarget.loaded.value" class="ed-target-static"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载</span><span>读取中…</span></span>
-        <button v-else-if="actions.cloudTarget.error.value" type="button" class="ed-target-action is-error" :disabled="actions.busy.value || actions.cloudTarget.loading.value" :title="actions.cloudTarget.error.value" @click="actions.cloudTarget.load()"><IconCloudDownload :size="15" aria-hidden="true" /><span>云下载目录重试</span></button>
+        <button v-else-if="actions.cloudTarget.error.value" type="button" class="ed-target-action is-error" :disabled="anyBusy || actions.cloudTarget.loading.value" :title="actions.cloudTarget.error.value" @click="actions.cloudTarget.load()"><IconCloudDownload :size="15" aria-hidden="true" /><span>云下载目录重试</span></button>
         <span v-else-if="cloudSingleLocked" class="ed-target-static" :title="actions.cloudTarget.target.value?.targetPath"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载到</span><span class="ed-target-value">{{ cloudTargetLabel }}</span></span>
         <SelectMenu
           v-else-if="actions.cloudTarget.targets.value.length"
@@ -187,7 +196,7 @@ defineExpose({ batchBar })
           label="云下载目标目录"
           density="compact"
           :menu-min-width="196"
-          :disabled="actions.busy.value || actions.cloudTarget.loading.value"
+          :disabled="anyBusy || actions.cloudTarget.loading.value"
           :title="actions.cloudTarget.target.value?.targetPath || '选择云下载目录'"
           @update:model-value="actions.cloudTarget.select"
         >
@@ -195,9 +204,9 @@ defineExpose({ batchBar })
         </SelectMenu>
         <RouterLink v-else to="/115/cloud-download" class="ed-target-action" @click="emit('settings')"><IconCloudDownload :size="15" aria-hidden="true" /><span>配置云下载目录</span></RouterLink>
 
-        <span v-if="actions.loading.value && !actions.targets.value.length" class="ed-target-static"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">STRM</span><span>读取中…</span></span>
-        <button v-else-if="actions.setupError.value" type="button" class="ed-target-action is-error" :disabled="actions.busy.value" :title="actions.setupError.value" @click="actions.loadTargets()"><IconFile :size="15" aria-hidden="true" /><span>STRM 目录重试</span></button>
-        <span v-else-if="strmSingleLocked" class="ed-target-static" :title="outputLabel"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">STRM 输出到</span><span class="ed-target-value">{{ outputLabel }}</span></span>
+        <span v-if="actions.loading.value && !actions.targets.value.length" class="ed-target-static"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM</span><span>读取中…</span></span>
+        <button v-else-if="actions.setupError.value" type="button" class="ed-target-action is-error" :disabled="anyBusy" :title="actions.setupError.value" @click="actions.loadTargets()"><IconFile :size="15" aria-hidden="true" /><span>ED2K STRM 重试</span></button>
+        <span v-else-if="strmSingleLocked" class="ed-target-static" :title="outputLabel"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel }}</span></span>
         <SelectMenu
           v-else-if="actions.targets.value.length"
           v-model="actions.targetID.value"
@@ -207,32 +216,37 @@ defineExpose({ batchBar })
           label="ED2K STRM 输出目录"
           density="compact"
           :menu-min-width="196"
-          :disabled="actions.busy.value || actions.loading.value"
-          :title="outputLabel || '选择 STRM 输出目录'"
+          :disabled="anyBusy || actions.loading.value"
+          :title="outputLabel || '选择 ED2K STRM 输出目录'"
         >
-          <template #trigger><span class="ed-target-trigger"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">STRM 输出到</span><span class="ed-target-value">{{ outputLabel || '请选择' }}</span></span></template>
+          <template #trigger><span class="ed-target-trigger"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel || '请选择' }}</span></span></template>
         </SelectMenu>
-        <RouterLink v-else to="/115/ed2k-strm" class="ed-target-action" @click="emit('settings')"><IconFile :size="15" aria-hidden="true" /><span>配置 STRM 目录</span></RouterLink>
+        <RouterLink v-else to="/115/ed2k-strm" class="ed-target-action" @click="emit('settings')"><IconFile :size="15" aria-hidden="true" /><span>配置 ED2K STRM</span></RouterLink>
       </div>
     </div>
     <p v-if="actions.cloudTarget.reconfirmMessage.value" role="status" class="ed-target-hint is-warning">{{ actions.cloudTarget.reconfirmMessage.value }}</p>
     <p v-if="actions.cloudTarget.error.value" role="alert" class="ed-target-hint is-error">{{ actions.cloudTarget.error.value }}</p>
     <p v-if="actions.setupError.value" role="status" class="ed-target-hint is-error">{{ actions.setupError.value }}</p>
-    <p v-if="actions.notice.value" role="status" class="ed-notice">{{ actions.notice.value }}<button v-if="actions.pendingSTRM.value" type="button" :disabled="actions.busy.value" @click="actions.retrySTRM()">重试原 STRM 批次（{{ actions.pendingSTRM.value.files.length }} 个文件）</button><RouterLink to="/115/ed2k-strm" @click="emit('settings')">STRM 任务</RouterLink><RouterLink to="/115/cloud-download" @click="emit('settings')">云下载</RouterLink></p>
+    <p v-if="actions.notice.value" role="status" class="ed-notice">{{ actions.notice.value }}<button v-if="actions.pendingSTRM.value" type="button" :disabled="anyBusy" @click="actions.retrySTRM()">重试原 STRM 批次（{{ actions.pendingSTRM.value.files.length }} 个文件）</button><RouterLink to="/115/ed2k-strm" @click="emit('settings')">ED2K STRM 任务</RouterLink><RouterLink to="/115/cloud-download" @click="emit('settings')">云下载</RouterLink></p>
+    <p v-if="share.notice.value" role="status" class="ed-notice" :class="`is-${share.notice.value.tone}`">
+      <span>{{ share.notice.value.message }}</span>
+      <button v-if="shareRetryFile" type="button" class="ed-notice-action" :disabled="anyBusy" @click="share.retrySingle(shareRetryFile)">核实原批次</button>
+      <RouterLink v-if="share.notice.value.showTaskLink" to="/115/ed2k-share" @click="emit('settings')">查看分享任务</RouterLink>
+    </p>
     <div v-if="!visible.length" class="ed-empty"><p>{{ files.length ? '没有匹配的文件' : '暂未取得 ED2K 文件，可继续加载或查看下方清单。' }}</p><button v-if="files.length" type="button" @click="reset">重置规格筛选</button></div>
     <div v-for="group in groups" v-else :key="group.id" class="ed-group">
       <section v-if="view === 'versions'" class="ed-group-card" :class="{ 'is-expanded': isGroupExpanded(group.id) }">
         <div class="ed-group-header">
-          <label class="ed-group-check" @click.stop><input type="checkbox" :checked="groupChecked(group)" :indeterminate.prop="groupPartial(group)" :disabled="actions.busy.value || !group.files.length" :aria-label="`选择版本 ${group.title}`" @change="toggleGroupSelection(group)" /></label>
+          <label class="ed-group-check" @click.stop><input type="checkbox" :checked="groupChecked(group)" :indeterminate.prop="groupPartial(group)" :disabled="anyBusy || !group.files.length" :aria-label="`选择版本 ${group.title}`" @change="toggleGroupSelection(group)" /></label>
           <button type="button" class="ed-group-toggle" :aria-expanded="isGroupExpanded(group.id)" :aria-controls="groupPanelID(group.id)" @click="toggleGroupExpanded(group.id)">
             <component :is="isGroupExpanded(group.id) ? IconChevronDown : IconChevronRight" :size="15" class="ed-group-chevron" aria-hidden="true" />
             <strong class="ed-group-name">{{ group.title }}</strong>
             <span class="ed-group-count"><template v-if="groupSelectedCount(group)">已选 {{ groupSelectedCount(group) }} / </template>{{ group.files.length }} 个文件</span>
           </button>
         </div>
-        <ul v-if="isGroupExpanded(group.id)" :id="groupPanelID(group.id)" class="ed-files ed-group-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="actions.busy.value" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @generate="actions.generate([file])" /></ul>
+        <ul v-if="isGroupExpanded(group.id)" :id="groupPanelID(group.id)" class="ed-files ed-group-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="anyBusy" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :share="share.rowStatus(file)" :share-disabled="share.rowDisabled(file)" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @share="share.submitSingle(file)" @retry-share="share.retrySingle(file)" @generate="actions.generate([file])" @settings="emit('settings')" /></ul>
       </section>
-      <ul v-else class="ed-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="actions.busy.value" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @generate="actions.generate([file])" /></ul>
+      <ul v-else class="ed-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="anyBusy" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :share="share.rowStatus(file)" :share-disabled="share.rowDisabled(file)" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @share="share.submitSingle(file)" @retry-share="share.retrySingle(file)" @generate="actions.generate([file])" @settings="emit('settings')" /></ul>
     </div>
   </section>
 </template>
@@ -289,7 +303,8 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0 6px; }
 .ed-filterbar :deep(.select-menu) { max-width: 180px; }
 .ed-reset { min-height: 34px; padding-inline: 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--search-dialog-primary); }
-.ed-notice a { color: var(--search-dialog-primary); }
+.ed-notice a, .ed-notice-action { color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.ed-notice:not(.is-success):not(.is-warning):not(.is-error) a { color: var(--search-dialog-primary); text-decoration: none; }
 .ed-files { min-width: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
 .ed-group { min-width: 0; margin-top: 8px; }
 .ed-group-card { min-width: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
@@ -302,7 +317,13 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-group-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .ed-group-count { flex: none; font-size: 11px; color: var(--search-dialog-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ed-group-files { border: 0; border-radius: 0; background: transparent; }
-.ed-notice { display: flex; flex-wrap: wrap; gap: 5px 12px; padding: 10px; margin-bottom: 8px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; overflow-wrap: anywhere; }
+.ed-notice { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; padding: 10px; margin-bottom: 8px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; overflow-wrap: anywhere; }
+.ed-notice.is-success { background: #e6f2e9; color: #246044; }
+.dark .ed-notice.is-success { background: #223d31; color: #a5d8b8; }
+.ed-notice.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
+.dark .ed-notice.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
+.ed-notice.is-error { background: rgb(239 68 68 / 10%); color: #b91c1c; }
+.dark .ed-notice.is-error { background: rgb(239 68 68 / 16%); color: #fca5a5; }
 .ed-empty { text-align: center; padding: 24px 12px; color: var(--search-dialog-muted); font-size: 12px; }
 .ed-empty button { margin-top: 8px; color: var(--search-dialog-primary); }
 button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }

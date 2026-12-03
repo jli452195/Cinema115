@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 type NotificationStore interface {
 	EnqueueTelegramNotification(context.Context, model.TelegramNotification) error
 	DueTelegramNotifications(context.Context, string, int64, time.Time) ([]model.TelegramNotification, error)
+	DueED2KShareNotifications(context.Context, string, []int64, time.Time) ([]model.TelegramNotification, error)
 	ValidateTelegramNotification(context.Context, model.TelegramNotification) (bool, error)
 	CompleteTelegramNotification(context.Context, int64, bool) error
 	MarkTelegramNotificationPhotoSent(context.Context, int64) error
@@ -91,22 +93,43 @@ func (m *Manager) deliverNotification(ctx context.Context, now time.Time) error 
 	m.mu.RLock()
 	cfg := m.config
 	m.mu.RUnlock()
-	if cfg.Token == "" || cfg.NotificationChatID == "" {
+	if cfg.Token == "" {
 		return nil
 	}
 	botID := strings.SplitN(cfg.Token, ":", 2)[0]
-	chatID, err := strconv.ParseInt(cfg.NotificationChatID, 10, 64)
-	if err != nil {
-		return fmt.Errorf("通知聊天 ID 无效")
+	var n model.TelegramNotification
+	if cfg.NotificationChatID != "" {
+		chatID, err := strconv.ParseInt(cfg.NotificationChatID, 10, 64)
+		if err != nil {
+			return fmt.Errorf("通知聊天 ID 无效")
+		}
+		pending, err := m.Notifications.DueTelegramNotifications(ctx, botID, chatID, now)
+		if err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			n = pending[0]
+		}
 	}
-	// 只取当前明确配置的目标，不能把旧通知转发给其他 Bot 或聊天。
-	pending, err := m.Notifications.DueTelegramNotifications(ctx, botID, chatID, now)
-	if err != nil || len(pending) == 0 {
-		return err
+	if m.ed2kShareChats != nil {
+		if chats := m.ed2kShareChats(); len(chats) > 0 {
+			pending, err := m.Notifications.DueED2KShareNotifications(ctx, botID, chats, now)
+			if err != nil {
+				return err
+			}
+			if len(pending) > 0 && (n.ID == 0 || pending[0].ID < n.ID) {
+				n = pending[0]
+			}
+		}
 	}
-	n := pending[0]
+	if n.ID == 0 {
+		return nil
+	}
 	logKind, successMessage := notificationLabels(n.TaskID)
-	cfg.AllowedChatIDs = cfg.NotificationChatID
+	isED2KShare := strings.HasPrefix(n.TaskID, model.ED2KShareNotificationPrefix)
+	if !isED2KShare {
+		cfg.AllowedChatIDs = cfg.NotificationChatID
+	}
 	worker, err := m.newWorker(cfg)
 	if err != nil || worker == nil {
 		return fmt.Errorf("通知 Bot 配置无效")
@@ -120,8 +143,12 @@ func (m *Manager) deliverNotification(ctx context.Context, now time.Time) error 
 		m.Logs.Append("Telegram", n.TaskID, logKind, "DEBUG", "通知已失效，已取消发送")
 		return nil
 	}
+	// 分享结果仅能回复仍在白名单内的原私聊，并在发送前复核模块归属。
+	if isED2KShare && (n.BotID != botID || n.ChatID <= 0 || m.ed2kShareChats == nil || !slices.Contains(m.ed2kShareChats(), n.ChatID)) {
+		return nil
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	reply := pendingReply{ChatID: n.ChatID, Text: n.Text, PreviewURL: n.PreviewURL, ParseMode: n.ParseMode}
+	reply := pendingReply{ChatID: n.ChatID, MessageID: n.MessageID, ThreadID: n.ThreadID, Text: n.Text, PreviewURL: n.PreviewURL, ParseMode: n.ParseMode}
 	sendingPhoto := n.PhotoURL != "" && !n.PhotoSent
 	withCaption := sendingPhoto && notification.FitsPhotoCaption(n.Text, n.ParseMode)
 	if sendingPhoto {

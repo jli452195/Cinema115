@@ -6,6 +6,8 @@ type TelegramNotification struct {
 	TaskID          string
 	BotID           string
 	ChatID          int64
+	MessageID       int64
+	ThreadID        int64
 	Text            string
 	ParseMode       string
 	PhotoURL        string

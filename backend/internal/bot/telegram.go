@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +34,8 @@ type Telegram struct {
 	CloudDownloads             CloudDownloadPreparer
 	ShareTransfers             ShareLinkTransferer
 	ED2KSTRM                   ED2KSTRMImporter
+	ED2KShare                  ED2KShareSubmitter
+	ED2KShareTarget            func() (service.ED2KShareBotTarget, error)
 	ED2KSTRMTargets            []model.ED2KSTRMTarget
 	CurrentED2KSTRMTarget      func(string) (model.ED2KSTRMTarget, bool)
 	CloudDownloadTargets       []TelegramTransferTarget
@@ -65,13 +66,9 @@ func NewTelegram(token, chats, dataDir string, generator ShareGenerator, setting
 	if !regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`).MatchString(token) {
 		return nil, fmt.Errorf("Bot Token 格式无效，请在 Telegram 配置页面检查")
 	}
-	allowed := make(map[int64]bool)
-	for _, raw := range strings.Split(chats, ",") {
-		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-		if err != nil || id == 0 {
-			return nil, fmt.Errorf("请在 Telegram 配置页面填写允许的数字聊天 ID，以逗号分隔")
-		}
-		allowed[id] = true
+	allowed, err := parseAllowedChats(chats)
+	if err != nil {
+		return nil, err
 	}
 	return &Telegram{Token: token, AllowedChats: allowed, BaseURL: "https://api.telegram.org", HTTP: &http.Client{Transport: netproxy.Transport("telegram_bot"), Timeout: 40 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, StatePath: filepath.Join(dataDir, "telegram-state-"+strings.SplitN(token, ":", 2)[0]+".json"), Generator: generator, Settings: settings, ShareEnabled: true}, nil
 }

@@ -10,9 +10,68 @@ import (
 	"testing"
 	"time"
 
+	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
 	"strm115/backend/internal/storage"
 )
+
+func TestED2KShareNotificationRepliesOnlyToAllowedSource(t *testing.T) {
+	var sends int
+	m, dir := configTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			identityHandler(t, w, r)
+			return
+		}
+		sends++
+		var body struct {
+			ChatID   int64  `json:"chat_id"`
+			ThreadID int64  `json:"message_thread_id"`
+			Text     string `json:"text"`
+			Reply    struct {
+				MessageID int64 `json:"message_id"`
+			} `json:"reply_parameters"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChatID != 42 || body.ThreadID != 7 || body.Reply.MessageID != 5 || !strings.Contains(body.Text, "https://115.com/s/example") {
+			t.Errorf("分享结果未在原会话回复: %+v, %v", body, err)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+	})
+	ctx := context.Background()
+	db, err := storage.Open(ctx, filepath.Join(dir, "ed2k-notification.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m.config = BotConfig{Token: "123:valid-token", AllowedChatIDs: "42,43", NotificationChatID: "42"}
+	m.Notifications = db
+	now := time.Now().UTC()
+	batch, _, err := db.CreateED2KShareBatch(ctx, model.ED2KShareBatch{
+		ID: "batch", RequestID: "request", Fingerprint: "hash", AccountID: "main", UID: "100", AccountRevision: 1,
+		Status: "queued", CreatedAt: now, UpdatedAt: now, Items: []model.ED2KShareItem{{ID: "file"}},
+		Private: json.RawMessage(`{"telegram":{"botId":"123","chatId":42,"messageId":5,"threadId":7}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.Status, batch.Stage, batch.ShareURL, batch.Written, batch.Finished = "completed", "completed", "https://115.com/s/example", 1, true
+	if _, err := db.SaveED2KShareBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	m.ed2kShareChats = func() []int64 { return []int64{43} }
+	if err := m.deliverNotification(ctx, now.Add(time.Minute)); err != nil || sends != 0 {
+		t.Fatalf("分享结果经通知聊天绕过原会话限制：发送 %d 次，%v", sends, err)
+	}
+	m.config.NotificationChatID = ""
+	m.ed2kShareChats = func() []int64 { return []int64{42} }
+	for i := 0; i < 2; i++ {
+		if err := m.deliverNotification(ctx, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sends != 1 {
+		t.Fatalf("分享结果应只发送一次，实际发送 %d 次", sends)
+	}
+}
 
 func TestNotificationPersistsRetriesAndDoesNotBroadcast(t *testing.T) {
 	sends := 0

@@ -5,6 +5,16 @@ import (
 	"time"
 )
 
+const ED2KShareNotificationPrefix = "ed2k-share:"
+
+// ED2KShareTelegram 记录批次来源，仅保存在恢复检查点和通知队列。
+type ED2KShareTelegram struct {
+	BotID     string `json:"botId"`
+	ChatID    int64  `json:"chatId"`
+	MessageID int64  `json:"messageId"`
+	ThreadID  int64  `json:"threadId,omitempty"`
+}
+
 // ED2KShareBatch 保存批次进度，以及启动时固定的账号和输出设置。
 type ED2KShareBatch struct {
 	ID              string          `json:"id"`

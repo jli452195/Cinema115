@@ -22,17 +22,18 @@ const (
 )
 
 type ed2kShareBatchState struct {
-	CredentialScope         string                  `json:"credentialScope"`
-	Layout                  string                  `json:"layout,omitempty"`
-	Root                    ed2kShareDirectoryState `json:"root"`
-	StagingParentCID        string                  `json:"stagingParentCid,omitempty"`
-	Staging                 ed2kShareDirectoryState `json:"staging,omitempty"`
-	MovePending             []string                `json:"movePending,omitempty"`
-	Publish                 ED2KSharePublishState   `json:"publish"`
-	Deadline                time.Time               `json:"deadline,omitempty"`
-	RecycleAttempted        bool                    `json:"recycleAttempted,omitempty"`
-	RootRecycled            bool                    `json:"rootRecycled,omitempty"`
-	StagingRecycleAttempted bool                    `json:"stagingRecycleAttempted,omitempty"`
+	CredentialScope         string                   `json:"credentialScope"`
+	Layout                  string                   `json:"layout,omitempty"`
+	Root                    ed2kShareDirectoryState  `json:"root"`
+	StagingParentCID        string                   `json:"stagingParentCid,omitempty"`
+	Staging                 ed2kShareDirectoryState  `json:"staging,omitempty"`
+	MovePending             []string                 `json:"movePending,omitempty"`
+	Publish                 ED2KSharePublishState    `json:"publish"`
+	Deadline                time.Time                `json:"deadline,omitempty"`
+	RecycleAttempted        bool                     `json:"recycleAttempted,omitempty"`
+	RootRecycled            bool                     `json:"rootRecycled,omitempty"`
+	StagingRecycleAttempted bool                     `json:"stagingRecycleAttempted,omitempty"`
+	Telegram                *model.ED2KShareTelegram `json:"telegram,omitempty"`
 }
 
 func ed2kShareRootName(id string) string    { return "Cinema115-" + id }

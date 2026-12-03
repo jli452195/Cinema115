@@ -1,7 +1,12 @@
 <script setup lang="ts">
+import { IconFolder } from '@tabler/icons-vue'
+import { computed, ref } from 'vue'
+import STRMDirectoryDialog from '../STRMDirectoryDialog.vue'
 import type { ED2KSharePendingSubmission } from '../../types/ed2kShare'
+import { strmDirectoryPath } from '../../utils/strmDirectory'
 
 const props = defineProps<{
+  token: string
   linksText: string
   outputDir: string
   defaultOutputDir: string
@@ -22,12 +27,19 @@ const emit = defineEmits<{
   (e: 'discard-pending'): void
 }>()
 
+const directoryOpen = ref(false)
+const directoryLabel = computed(() => {
+  if (props.outputDir) return strmDirectoryPath(props.outputDir)
+  return props.defaultOutputDir ? `默认 · ${strmDirectoryPath(props.defaultOutputDir)}` : '沿用默认目录'
+})
+
 function onLinksInput(event: Event) {
   emit('update:linksText', (event.target as HTMLTextAreaElement).value)
 }
 
-function onOutputDirInput(event: Event) {
-  emit('update:outputDir', (event.target as HTMLInputElement).value)
+function selectOutputDirectory(path: string) {
+  emit('update:outputDir', path)
+  directoryOpen.value = false
 }
 
 function clearDraft() {
@@ -108,7 +120,7 @@ function clearDraft() {
             {{ pendingSubmission.errorMessage }}。点击「重试确认原批次」将复用同一请求编号与原始提交内容，若后端已受理会直接返回原任务，不会重复创建。
           </p>
           <p class="text-[11px] text-amber-700/90 dark:text-amber-300/80">
-            原输出目录：{{ pendingSubmission.outputDir || (defaultOutputDir ? `默认（${defaultOutputDir}）` : '沿用默认设置') }}
+            原输出目录：{{ pendingSubmission.outputDir ? strmDirectoryPath(pendingSubmission.outputDir) : '沿用默认设置' }}
             <span v-if="!draftMatchesPending" class="ml-2 font-medium">
               · 当前草稿已修改，重试仍按原提交内容确认
             </span>
@@ -206,37 +218,48 @@ function clearDraft() {
         </p>
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+      <div class="grid gap-x-3 gap-y-1 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
         <div class="min-w-0">
-          <label
-            for="ed2k-share-output-dir"
+          <span
+            id="ed2k-share-output-label"
             class="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
           >
-            本次输出相对目录（可选）
-          </label>
-          <input
-            id="ed2k-share-output-dir"
-            type="text"
-            :value="outputDir"
-            autocomplete="off"
-            spellcheck="false"
-            :placeholder="
-              defaultOutputDir
-                ? `留空沿用默认：${defaultOutputDir}`
-                : '留空沿用 115 分享 STRM 默认输出目录'
-            "
-            class="block w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-400 dark:focus:bg-slate-950"
-            :disabled="submitting"
-            @input="onOutputDirInput"
-          />
-          <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            仅影响本次批次，留空时沿用 115 分享 STRM 默认目录，相对路径由后端校验。
-          </p>
+            本次 STRM 输出目录
+          </span>
+          <div class="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-labelledby="ed2k-share-output-label ed2k-share-output-action ed2k-share-output-path"
+              aria-describedby="ed2k-share-output-hint"
+              :title="directoryLabel"
+              :disabled="submitting"
+              class="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-left text-xs text-slate-700 hover:border-blue-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-200"
+              @click="directoryOpen = true"
+            >
+              <IconFolder :size="16" class="shrink-0" aria-hidden="true" />
+              <span id="ed2k-share-output-path" class="min-w-0 flex-1 truncate">{{ directoryLabel }}</span>
+              <span id="ed2k-share-output-action" class="shrink-0 text-blue-600 dark:text-blue-400">选择目录</span>
+            </button>
+            <button
+              v-if="outputDir"
+              type="button"
+              :disabled="submitting"
+              class="shrink-0 rounded-lg px-2 py-2 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-300 dark:hover:bg-slate-800"
+              @click="emit('update:outputDir', '')"
+            >
+              恢复默认
+            </button>
+          </div>
         </div>
+
+        <p id="ed2k-share-output-hint" class="text-[11px] text-slate-500 dark:text-slate-400 sm:col-start-1 sm:row-start-2">
+          选择仅用于本次批次。
+        </p>
 
         <button
           type="submit"
-          class="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400 sm:mb-5"
+          class="mt-2 inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-400 sm:col-start-2 sm:row-start-1 sm:mt-0"
           :disabled="!ready || submitting || !!pendingSubmission || parsedCount === 0 || exceedsMaxLinks"
         >
           <!-- Tabler: loader-2 / send -->
@@ -271,5 +294,12 @@ function clearDraft() {
         </button>
       </div>
     </form>
+    <STRMDirectoryDialog
+      v-if="directoryOpen"
+      :token="token"
+      title="选择本次 STRM 输出目录"
+      @close="directoryOpen = false"
+      @select="selectOutputDirectory"
+    />
   </section>
 </template>

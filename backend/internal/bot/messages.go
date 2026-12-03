@@ -106,18 +106,21 @@ func telegramMessageText(message *telegramMessage) string {
 	return message.Caption
 }
 
-func isCloudCommand(text string) bool {
-	fields := strings.Fields(strings.TrimSpace(text))
+func resourceCommand(text string) string {
+	fields := strings.Fields(text)
 	if len(fields) == 0 {
-		return false
+		return ""
 	}
-	name := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
-	switch name {
+	name, _, _ := strings.Cut(fields[0], "@")
+	switch strings.ToLower(name) {
 	case "/cloud", "/磁力转存", "/重新转存":
-		return true
-	default:
-		return false
+		return "cloud"
+	case "/ed2k_strm", "/ed2kstrm":
+		return "ed2k_strm"
+	case "/ed2kshare":
+		return ed2kShareMode
 	}
+	return ""
 }
 
 func telegramResourceLink(link string) string {

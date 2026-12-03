@@ -524,6 +524,7 @@ func main() {
 	}
 	telegram.CloudDownloads = cloudDownloads
 	telegram.ED2KSTRM = ed2kSTRM
+	telegram.ED2KShare = ed2kShares
 	httpapi.RegisterED2KSTRM(admin, ed2kSTRM, shareAPI.BaseURL, telegram.Refresh)
 	telegram.ShareTransfers = shareTransfers
 	telegram.CloudDownloadSettings = cloudDownloadSettings

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"strm115/backend/internal/model"
@@ -211,8 +212,40 @@ func (s *Store) SaveED2KShareBatch(ctx context.Context, batch model.ED2KShareBat
 	if err != nil {
 		return 0, err
 	}
+	outcome := ed2kShareNotificationOutcome(batch.Status, batch.Stage, batch.ShareURL, batch.Written)
+	if outcome == "" {
+		return saveED2KShareBatch(ctx, s.db, batch, items)
+	}
+	origin, err := ed2kShareTelegramOrigin(batch.Private)
+	if err != nil {
+		return 0, err
+	}
+	if origin == nil {
+		return saveED2KShareBatch(ctx, s.db, batch, items)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("开启 ED2K 分享完成事务: %w", err)
+	}
+	defer tx.Rollback()
+	next, err := saveED2KShareBatch(ctx, tx, batch, items)
+	if err != nil {
+		return 0, err
+	}
+	if err := enqueueTelegramNotification(ctx, tx, ed2kShareNotification(batch, *origin, outcome, next)); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("提交 ED2K 分享完成事务: %w", err)
+	}
+	return next, nil
+}
+
+func saveED2KShareBatch(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, batch model.ED2KShareBatch, items string) (int64, error) {
 	var next int64
-	err = s.db.QueryRowContext(ctx, `UPDATE ed2k_share_batches SET revision=revision+1, status=?, stage=?, message=?, share_url=?, written=?, finished=?,
+	err := db.QueryRowContext(ctx, `UPDATE ed2k_share_batches SET revision=revision+1, status=?, stage=?, message=?, share_url=?, written=?, finished=?,
 updated_at=?, next_run_at=?, items_json=?, private_json=? WHERE id=? AND revision=? AND request_id=? AND fingerprint=? AND account_id=?
 AND uid=? AND account_revision=? AND output_dir=? AND settings_json=? RETURNING revision`,
 		batch.Status, batch.Stage, batch.Message, batch.ShareURL, batch.Written, batch.Finished, batch.UpdatedAt.UTC().Format(databaseTime),
@@ -225,6 +258,70 @@ AND uid=? AND account_revision=? AND output_dir=? AND settings_json=? RETURNING 
 		return 0, fmt.Errorf("保存 ED2K 分享检查点: %w", err)
 	}
 	return next, nil
+}
+
+func ed2kShareTelegramOrigin(data json.RawMessage) (*model.ED2KShareTelegram, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var private struct {
+		Telegram *model.ED2KShareTelegram `json:"telegram"`
+	}
+	if err := json.Unmarshal(data, &private); err != nil {
+		return nil, fmt.Errorf("读取 ED2K 分享通知来源: %w", err)
+	}
+	return private.Telegram, nil
+}
+
+func ed2kShareNotificationOutcome(status, stage, shareURL string, written int) string {
+	if status == "completed" && shareURL != "" && written > 0 {
+		return "completed"
+	}
+	if status != "attention" {
+		return ""
+	}
+	if (stage == "cleanup" || stage == "cleanup-uncertain") && shareURL != "" && written > 0 {
+		return "cleanup"
+	}
+	return "failed"
+}
+
+func ed2kShareNotification(batch model.ED2KShareBatch, origin model.ED2KShareTelegram, outcome string, revision int64) model.TelegramNotification {
+	message := "ED2K 分享未完成，请在管理页检查任务。"
+	switch outcome {
+	case "completed":
+		message = fmt.Sprintf("ED2K 分享已完成，已生成 %d 个 STRM，工作目录已回收。\n%s", batch.Written, batch.ShareURL)
+	case "cleanup":
+		message = fmt.Sprintf("115 分享和 %d 个 STRM 已生成，工作目录回收需要处理。\n%s", batch.Written, batch.ShareURL)
+	}
+	if outcome != "completed" && batch.Message != "" {
+		message += "\n" + batch.Message
+	}
+	message += "\n任务编号：" + batch.ID
+	return model.TelegramNotification{
+		TaskID: model.ED2KShareNotificationPrefix + batch.ID + ":" + strconv.FormatInt(revision, 10),
+		BotID:  origin.BotID, ChatID: origin.ChatID, MessageID: origin.MessageID, ThreadID: origin.ThreadID, Text: message,
+	}
+}
+
+func (s *Store) ed2kShareNotificationCurrent(ctx context.Context, n model.TelegramNotification, key string) (bool, error) {
+	batchID, revisionText, ok := strings.Cut(key, ":")
+	revision, err := strconv.ParseInt(revisionText, 10, 64)
+	if !ok || batchID == "" || err != nil || revision < 1 {
+		return false, nil
+	}
+	var current bool
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ed2k_share_batches b
+JOIN telegram_notifications n ON n.id=? AND n.task_id=? AND n.status='pending'
+WHERE b.id=? AND b.revision=?
+ AND n.bot_id=? AND n.chat_id=? AND n.message_id=? AND n.thread_id=?
+ AND CASE WHEN json_valid(b.private_json) THEN
+  json_extract(b.private_json,'$.telegram.botId')=n.bot_id AND
+  json_extract(b.private_json,'$.telegram.chatId')=n.chat_id AND
+  json_extract(b.private_json,'$.telegram.messageId')=n.message_id AND
+  COALESCE(json_extract(b.private_json,'$.telegram.threadId'),0)=n.thread_id
+ ELSE 0 END)`, n.ID, n.TaskID, batchID, revision, n.BotID, n.ChatID, n.MessageID, n.ThreadID).Scan(&current)
+	return current, err
 }
 
 func (s *Store) GetED2KShareBatch(ctx context.Context, id string) (model.ED2KShareBatch, error) {

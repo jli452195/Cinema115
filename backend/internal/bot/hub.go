@@ -30,6 +30,7 @@ type Hub struct {
 	CloudDownloads        *service.CloudDownloadService
 	ShareTransfers        *service.ShareLinkTransferService
 	ED2KSTRM              ED2KSTRMModule
+	ED2KShare             *service.ED2KShareService
 	Follows               *service.FollowService
 	Playback              *service.MemberPlaybackService
 	Anime                 *service.AnimeAdminService
@@ -56,8 +57,24 @@ func (h *Hub) newManager(profile BotProfile, receiveShare bool) *Manager {
 	cloudTargets := h.cloudTargets(profile.ID)
 	shareTargets := h.shareTransferTargets(profile.ID)
 	ed2kTargets := h.ed2kSTRMTargets(profile.ID)
-	cfg := BotConfig{Token: profile.Token, AllowedChatIDs: profile.AllowedChatIDs, NotificationChatID: profile.NotificationChatID, Enabled: receiveShare || len(cloudTargets) > 0 || len(shareTargets) > 0 || len(ed2kTargets) > 0, Identity: profile.Identity}
+	ed2kShareEnabled := h.ED2KShare != nil && h.profiles.ed2kShareBotID() == profile.ID
+	cfg := BotConfig{Token: profile.Token, AllowedChatIDs: profile.AllowedChatIDs, NotificationChatID: profile.NotificationChatID, Enabled: receiveShare || pollsMessages(profile, "", len(cloudTargets) > 0, len(shareTargets) > 0, len(ed2kTargets) > 0 || ed2kShareEnabled), Identity: profile.Identity}
 	m := &Manager{config: cfg, source: "web", wake: make(chan struct{}, 1)}
+	if ed2kShareEnabled {
+		allowed, _ := parseAllowedChats(profile.AllowedChatIDs)
+		privateChats := make([]int64, 0, len(allowed))
+		for id := range allowed {
+			if id > 0 {
+				privateChats = append(privateChats, id)
+			}
+		}
+		m.ed2kShareChats = func() []int64 {
+			if h.profiles.ed2kShareActive(profile) {
+				return privateChats
+			}
+			return nil
+		}
+	}
 	m.newWorker = func(value BotConfig) (*Telegram, error) {
 		worker, err := NewTelegram(value.Token, value.AllowedChatIDs, h.dataDir, h.generator, h.settings)
 		if worker != nil {
@@ -67,6 +84,15 @@ func (h *Hub) newManager(profile BotProfile, receiveShare bool) *Manager {
 			worker.ShareTransfers = h.ShareTransfers
 			if h.ED2KSTRM != nil && len(ed2kTargets) > 0 {
 				worker.ED2KSTRM = h.ED2KSTRM
+			}
+			if ed2kShareEnabled {
+				worker.ED2KShare = h.ED2KShare
+				worker.ED2KShareTarget = func() (service.ED2KShareBotTarget, error) {
+					if !h.profiles.ed2kShareActive(profile) {
+						return service.ED2KShareBotTarget{}, ErrModuleChanged
+					}
+					return h.ED2KShare.BotTarget()
+				}
 			}
 			worker.ED2KSTRMTargets = append([]model.ED2KSTRMTarget(nil), ed2kTargets...)
 			worker.CurrentED2KSTRMTarget = func(id string) (model.ED2KSTRMTarget, bool) { return h.ed2kSTRMTarget(profile.ID, id) }
@@ -321,11 +347,10 @@ func (h *Hub) runSnapshot(ctx context.Context) error {
 		h.mu.Unlock()
 	}()
 	errCh := make(chan error, max(1, len(runtimes)))
-	for id, runtime := range runtimes {
+	for _, runtime := range runtimes {
 		wg.Add(1)
 		go func(m *Manager) { defer wg.Done(); m.RunNotifications(workerCtx) }(runtime)
-		profile, _ := h.profiles.Get(id)
-		if pollsMessages(profile, receiverID, len(h.cloudTargets(id)) > 0, len(h.shareTransferTargets(id)) > 0, len(h.ed2kSTRMTargets(id)) > 0) {
+		if runtime.config.Enabled {
 			wg.Add(1)
 			go func(m *Manager) {
 				defer wg.Done()
@@ -346,8 +371,8 @@ func (h *Hub) runSnapshot(ctx context.Context) error {
 	}
 }
 
-func pollsMessages(profile BotProfile, receiverID string, cloudDownloadEnabled, shareTransferEnabled, ed2kSTRMEnabled bool) bool {
-	return profile.ID == receiverID || cloudDownloadEnabled || shareTransferEnabled || ed2kSTRMEnabled
+func pollsMessages(profile BotProfile, receiverID string, cloudDownloadEnabled, shareTransferEnabled, ed2kEnabled bool) bool {
+	return (receiverID != "" && profile.ID == receiverID) || cloudDownloadEnabled || shareTransferEnabled || ed2kEnabled
 }
 
 func (h *Hub) Run(ctx context.Context) error {

@@ -25,15 +25,6 @@ type ED2KSTRMModule interface {
 	AssignTarget(context.Context, string, string) error
 }
 
-func isED2KSTRMCommand(text string) bool {
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return false
-	}
-	command := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
-	return command == "/ed2k_strm" || command == "/ed2kstrm"
-}
-
 func (b *Telegram) currentED2KSTRMTarget(id string) (model.ED2KSTRMTarget, bool) {
 	var target model.ED2KSTRMTarget
 	ok := false

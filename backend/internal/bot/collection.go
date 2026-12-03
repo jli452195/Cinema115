@@ -38,19 +38,17 @@ func (b *Telegram) enqueueUpdates(ctx context.Context, state *telegramState, upd
 
 func (b *Telegram) enqueueResourceInput(ctx context.Context, state *telegramState, update telegramUpdate, resources telegramResources, textDocument bool, now time.Time) {
 	m := update.Message
-	command := telegramMessageText(m)
-	kind := ""
-	if isED2KSTRMCommand(command) {
-		kind = "ed2k_strm"
-	} else if isCloudCommand(command) {
-		kind = "cloud"
-	}
+	kind := resourceCommand(telegramMessageText(m))
 	if len(resources.Shares) > 0 && (len(resources.CloudLinks) > 0 || kind != "") {
 		b.queueTextReply(state, update, m, "115 分享链接与磁力、ED2K 请分开发送，本条消息尚未提交任务。")
 		return
 	}
 	if kind == "ed2k_strm" && resources.HasMagnet {
 		b.queueTextReply(state, update, m, "ED2K STRM 仅支持 ED2K 文件链接，磁力不能生成 ED2K STRM，本条消息尚未提交任务。")
+		return
+	}
+	if kind == ed2kShareMode && resources.HasMagnet {
+		b.queueTextReply(state, update, m, "ED2K 转 115 分享只支持 ED2K 文件链接，请移除磁力链接后重新发送。本条消息尚未提交任务。")
 		return
 	}
 	if resources.HasMagnet {
@@ -73,7 +71,7 @@ func (b *Telegram) enqueueResourceInput(ctx context.Context, state *telegramStat
 // 普通分享可越过尚未到期的转存批次，执行中的云端操作仍保持串行。
 func (b *Telegram) startReadyBatch(state *telegramState, now time.Time) bool {
 	// 普通分享与云下载不等待合并窗口；同一 Bot 仍串行执行云端操作。
-	for _, selectedMode := range []string{"direct", "ed2k_strm", "cloud", "share_transfer", "reshare"} {
+	for _, selectedMode := range []string{"direct", "ed2k_strm", ed2kShareMode, "cloud", "share_transfer", "reshare"} {
 		for i, batch := range state.Queue {
 			if batch.Mode != selectedMode {
 				continue
@@ -86,9 +84,9 @@ func (b *Telegram) startReadyBatch(state *telegramState, now time.Time) bool {
 				return true
 			}
 			state.Batch = batch
-			mode := map[string]string{"direct": "普通分享", "ed2k_strm": "ED2K STRM 导入", "cloud": "115 云下载", "share_transfer": "115 分享转存", "reshare": "合并转存再分享"}[batch.Mode]
+			mode := map[string]string{"direct": "普通分享", "ed2k_strm": "ED2K STRM 导入", ed2kShareMode: "ED2K 转 115 分享", "cloud": "115 云下载", "share_transfer": "115 分享转存", "reshare": "合并转存再分享"}[batch.Mode]
 			b.Logs.Append("Telegram", fmt.Sprintf("批次-%d", batch.UpdateID), "Bot", "INFO", fmt.Sprintf("开始处理批次：%d 个链接，%s", len(batch.Items), mode))
-			if batch.Mode == "cloud" || batch.Mode == "ed2k_strm" {
+			if batch.Mode == "cloud" || batch.Mode == "ed2k_strm" || batch.Mode == ed2kShareMode {
 				// 入队操作只发送最终汇总；执行前先持久保存整个批次。
 				state.Pending = nil
 				return true

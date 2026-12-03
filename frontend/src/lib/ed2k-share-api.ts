@@ -38,10 +38,12 @@ export function fetchED2KShareState(
 export function createED2KShareTask(
   token: string,
   payload: ED2KShareCreateTaskPayload,
+  signal?: AbortSignal,
 ): Promise<ED2KShareTaskResponse> {
   return ed2kShareRequest<ED2KShareTaskResponse>(token, '/tasks', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal,
   })
 }
 
@@ -99,6 +101,12 @@ export function getED2KShareErrorStatus(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const status = (error as P115RequestError).status
   return typeof status === 'number' ? status : undefined
+}
+
+export function getED2KShareErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const code = (error as P115RequestError).responseData?.code
+  return typeof code === 'string' && code ? code : undefined
 }
 
 export function getED2KShareErrorMessage(error: unknown, fallback = '请求失败，请稍后重试'): string {

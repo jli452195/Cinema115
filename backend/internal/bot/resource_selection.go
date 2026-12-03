@@ -41,11 +41,12 @@ type pendingResourceSelection struct {
 }
 
 type resourceChoice struct {
-	Kind          string                      `json:"kind"`
-	STRMTarget    *model.ED2KSTRMTarget       `json:"strmTarget,omitempty"`
-	CloudTarget   *TelegramTransferTarget     `json:"cloudTarget,omitempty"`
-	ShareTarget   *TelegramTransferTarget     `json:"shareTarget,omitempty"`
-	ShareSettings *service.AutomationSettings `json:"shareSettings,omitempty"`
+	Kind            string                      `json:"kind"`
+	STRMTarget      *model.ED2KSTRMTarget       `json:"strmTarget,omitempty"`
+	ED2KShareTarget *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
+	CloudTarget     *TelegramTransferTarget     `json:"cloudTarget,omitempty"`
+	ShareTarget     *TelegramTransferTarget     `json:"shareTarget,omitempty"`
+	ShareSettings   *service.AutomationSettings `json:"shareSettings,omitempty"`
 }
 
 type ed2kSTRMReadiness interface {
@@ -53,7 +54,7 @@ type ed2kSTRMReadiness interface {
 }
 
 func (b *Telegram) resourceChoices(kind string) []resourceChoice {
-	choices := make([]resourceChoice, 0, len(b.ED2KSTRMTargets)+len(b.CloudDownloadTargets)+len(b.ShareTransferTargets)+1)
+	choices := make([]resourceChoice, 0, len(b.ED2KSTRMTargets)+len(b.CloudDownloadTargets)+len(b.ShareTransferTargets)+2)
 	if kind == "share" {
 		if b.ShareEnabled {
 			settings, _ := b.Settings.TelegramShareSettings(b.BotID)
@@ -70,7 +71,7 @@ func (b *Telegram) resourceChoices(kind string) []resourceChoice {
 	}
 	// 不剔除暂不可用的已分配目标，避免把配置失效误判为用户只分配了另一种用途。
 	for _, assigned := range b.ED2KSTRMTargets {
-		if kind == "cloud" {
+		if kind == "cloud" || kind == ed2kShareMode {
 			break
 		}
 		target := assigned
@@ -79,8 +80,11 @@ func (b *Telegram) resourceChoices(kind string) []resourceChoice {
 		}
 		choices = append(choices, resourceChoice{Kind: "ed2k_strm", STRMTarget: &target})
 	}
+	if b.ED2KShareTarget != nil && (kind == "" || kind == ed2kShareMode) {
+		choices = append(choices, resourceChoice{Kind: ed2kShareMode})
+	}
 	for _, assigned := range b.CloudDownloadTargets {
-		if kind == "ed2k_strm" {
+		if kind == "ed2k_strm" || kind == ed2kShareMode {
 			break
 		}
 		target := assigned
@@ -141,6 +145,9 @@ func (b *Telegram) resourceChoiceHint(choice resourceChoice, strmHint string) st
 			return "输出目录或 Bot 分配已变化，请重新配置后发送"
 		}
 		return strmHint
+	case choice.Kind == ed2kShareMode && choice.ED2KShareTarget != nil:
+		_, hint := b.resolveED2KShareTarget(choice.ED2KShareTarget)
+		return hint
 	case choice.Kind == "cloud" && choice.CloudTarget != nil:
 		current, ok := b.currentCloudTarget(choice.CloudTarget.ID)
 		if !ok || current.AssignedBotID != b.BotID || !sameCloudTarget(current, *choice.CloudTarget) || current.AssignedBotID != choice.CloudTarget.AssignedBotID {
@@ -164,6 +171,11 @@ func (choice resourceChoice) label() string {
 		label = "转存到网盘 · " + choice.ShareTarget.Name
 	case choice.Kind == "ed2k_strm" && choice.STRMTarget != nil:
 		label = "生成 STRM · " + choice.STRMTarget.Name
+	case choice.Kind == ed2kShareMode:
+		label = "转为 115 分享并生成 STRM"
+		if choice.ED2KShareTarget != nil && choice.ED2KShareTarget.OutputDir != "" {
+			label += " · " + choice.ED2KShareTarget.OutputDir
+		}
 	case choice.Kind == "cloud" && choice.CloudTarget != nil:
 		label = "普通转存 · " + choice.CloudTarget.Name
 	}
@@ -186,7 +198,7 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 		text := "请直接发送 magnet 磁力或 ED2K 文件链接"
 		if kind == "share" {
 			text = "请直接发送 115 分享链接及提取码"
-		} else if kind == "ed2k_strm" {
+		} else if kind == "ed2k_strm" || kind == ed2kShareMode {
 			text = "请直接发送 ED2K 文件链接"
 		}
 		b.queueTextReply(state, update, message, fmt.Sprintf("%s，每条消息最多 %d 个，也可以上传 TXT 清单。", text, maxMessageResourceLinks))
@@ -206,13 +218,15 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 	}
 	choices := b.resourceChoices(kind)
 	if len(choices) == 0 {
-		text := "此 Bot 尚未分配 ED2K STRM 输出目录或磁力/ED2K 转存目标，请在 Telegram Bot 页面分配。"
+		text := "此 Bot 尚未分配 ED2K 处理用途，请在 Telegram Bot 页面分配。"
 		if kind == "share" {
 			text = "此 Bot 尚未分配 115 分享转存或分享 STRM，请在 Telegram Bot 页面分配。"
 		} else if kind == "cloud" {
 			text = "此 Bot 尚未分配磁力/ED2K 转存目标，磁力只能用于云下载，请在 Telegram Bot 页面分配。"
 		} else if kind == "ed2k_strm" {
 			text = "此 Bot 尚未分配 ED2K STRM 输出目录，请在 Telegram Bot 页面分配。"
+		} else if kind == ed2kShareMode {
+			text = "此 Bot 尚未分配 ED2K 转 115 分享，请在 Telegram Bot 页面分配。"
 		}
 		b.queueTextReply(state, update, message, text)
 		return
@@ -222,7 +236,7 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 		return
 	}
 	strmHint := ""
-	if kind != "cloud" && kind != "share" && len(b.ED2KSTRMTargets) > 0 {
+	if (kind == "" || kind == "ed2k_strm") && len(b.ED2KSTRMTargets) > 0 {
 		strmHint = b.ed2kSTRMSetupHint(ctx)
 	}
 	ready := 0
@@ -230,7 +244,16 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 	var unavailable strings.Builder
 	unavailableCount := 0
 	for i, choice := range choices {
-		hints[i] = b.resourceChoiceHint(choice, strmHint)
+		hints[i] = ed2kShareLinkLimitHint(choice.Kind, len(items))
+		if hints[i] == "" {
+			if choice.Kind == ed2kShareMode {
+				target, hint := b.resolveED2KShareTarget(nil)
+				choice.ED2KShareTarget = &target
+				choices[i], hints[i] = choice, hint
+			} else {
+				hints[i] = b.resourceChoiceHint(choice, strmHint)
+			}
+		}
 		if hints[i] == "" {
 			ready++
 		} else {
@@ -285,6 +308,8 @@ func (b *Telegram) enqueueResourceBatch(state *telegramState, updateID int64, me
 		b.enqueueShareTransferBatch(state, updateID, message, items, *choice.ShareTarget, textDocument, now)
 	case choice.Kind == "ed2k_strm" && choice.STRMTarget != nil:
 		b.enqueueED2KSTRMBatch(state, updateID, message, items, *choice.STRMTarget, textDocument, now)
+	case choice.Kind == ed2kShareMode && choice.ED2KShareTarget != nil:
+		b.enqueueED2KShareBatch(state, updateID, message, items, *choice.ED2KShareTarget, textDocument, now)
 	case choice.Kind == "cloud" && choice.CloudTarget != nil:
 		b.enqueueCloudBatch(state, updateID, message, items, *choice.CloudTarget, textDocument, now)
 	}
@@ -357,6 +382,10 @@ func (b *Telegram) enqueueResourceCallback(ctx context.Context, state *telegramS
 		return
 	}
 	choice := selection.Choices[choiceIndex]
+	if hint := ed2kShareLinkLimitHint(choice.Kind, len(selection.Items)); hint != "" {
+		answer(hint)
+		return
+	}
 	strmHint := ""
 	if choice.Kind == "ed2k_strm" {
 		strmHint = b.ed2kSTRMSetupHint(ctx)
