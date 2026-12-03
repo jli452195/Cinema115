@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
-import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconRefresh, IconSearch, IconSettings, IconShare } from '@tabler/icons-vue'
-import BottomSheetDialog from './BottomSheetDialog.vue'
-import DialogPage from './DialogPage.vue'
+import { useRouter } from 'vue-router'
+import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconShare, IconX } from '@tabler/icons-vue'
+import FloatingDialog from './FloatingDialog.vue'
 import ShareTransferDirectory from './ShareTransferDirectory.vue'
 import ShareTransferButton from './ShareTransferButton.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileList from './ED2KFileList.vue'
-import ED2KShareConfirmPage from './ED2KShareConfirmPage.vue'
-import { provideSheetFlow } from '../composables/useSheetFlow'
 import { useShareTransfer } from '../composables/useShareTransfer'
 import { telegramUserRequest, TelegramSearchError, type TelegramChannelConfig, type TelegramChannelLink, type TelegramChannelSearchResult, type TelegramChannelSourceResult } from '../types/telegramUser'
 import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShareSTRMRun'
@@ -21,10 +19,7 @@ import telegramIcon from '../assets/telegram/telegram.svg'
 
 const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string }>()
 const emit = defineEmits<{ close: [] }>()
-const sheetDialog = ref<InstanceType<typeof BottomSheetDialog>>()
-const rootPage = ref<InstanceType<typeof DialogPage>>()
-const rootID = 'tg-channel-search-root'
-const rootHeadingID = useId()
+const router = useRouter()
 const config = ref<TelegramChannelConfig>(), result = ref<TelegramChannelSearchResult>()
 const phase = ref('config'), error = ref(''), errorCode = ref(''), query = ref(''), copied = ref('')
 const tab = ref<'ed2k' | '115'>('ed2k')
@@ -36,17 +31,13 @@ let searchRevision = 0
 const lifecycle = new AbortController()
 const transfers = useShareTransfer(props.token, lifecycle.signal)
 const shares = useShareSTRMRun(props.token, lifecycle.signal, { scope: `tg-channel/${props.kind}/${props.tmdbId}` })
-const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!ed2kList.value?.batchBar?.actionsBusy)
-const flow = provideSheetFlow({
-  rootId: rootID,
-  rootHeadingID,
-  getRootBody: () => rootPage.value?.body,
-  getRootContainer: () => rootPage.value?.container,
-  isRootBlocked: () => ed2kShare.submitting.value,
-  getExpanded: () => sheetDialog.value?.expanded ?? false,
-  toggleExpanded: () => sheetDialog.value?.toggleExpanded(),
-  onCloseHost: () => { sheetDialog.value?.closeDirect() },
-})
+function openShareTasks() {
+  emit('close')
+  void router.push('/115/ed2k-share')
+}
+const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!ed2kList.value?.batchBar?.actionsBusy, openShareTasks)
+const ed2kFooterStatus = computed(() => tab.value === 'ed2k' ? ed2kShare.footerStatus.value : undefined)
+const showEd2kFooter = computed(() => !!ed2kBatch.value?.visible || !!ed2kFooterStatus.value)
 const sourcePages = useTelegramChannelSources({
   token: props.token, signal: lifecycle.signal, kind: props.kind, tmdbId: props.tmdbId,
   resources: () => result.value?.items || [],
@@ -100,10 +91,6 @@ const retrySeconds = computed(() => Math.max(0, Math.ceil((retryAt.value - clock
 const enabled = computed(() => !!config.value?.account.hasSession && !!config.value?.channels.length)
 const canContinue = computed(() => !!result.value?.hasMore && errorCode.value !== 'channel_search_expired')
 const request = <T,>(path: string, body?: object) => telegramUserRequest<T>(props.token, path, lifecycle.signal, body)
-function closeEntireDialog() {
-  if (sheetDialog.value) sheetDialog.value.closeDirect()
-  else emit('close')
-}
 function cooldown(value?: string) {
   clearInterval(retryTimer)
   retryAt.value = value ? Date.parse(value) || 0 : 0; clock.value = Date.now()
@@ -160,129 +147,114 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 </script>
 
 <template>
-  <Teleport to="body">
-    <BottomSheetDialog
-      ref="sheetDialog"
-      class="floating-dialog floating-dialog-config tg-channel-search media-search-dialog sheet-flow-host"
-      :aria-labelledby="flow.headingID.value"
-      mobile-sheet
-      desktop-backdrop-dismiss
-      restore-unexpected-close
-      :close-disabled="flow.blocked.value"
-      :allow-swipe-close="flow.depth.value === 1"
-      :before-close="flow.requestDismiss"
-      @close="emit('close')"
-      v-slot="{ close, expanded, toggleExpanded }"
-    >
-      <div :ref="element => { flow.stage.value = (element as HTMLElement | null) || undefined }" class="sheet-flow-stage">
-        <DialogPage
-          ref="rootPage"
-          v-show="flow.isActive(rootID)"
-          :inert="!flow.isActive(rootID)"
-          class="floating-dialog sheet-flow-page"
-          title="TG 频道搜索"
-          :heading-i-d="rootHeadingID"
-          close-label="关闭 TG 频道搜索"
-          :close-disabled="flow.blocked.value"
-          closable
-          :expanded="expanded"
-          expandable
-          @close="close()"
-          @expand="toggleExpanded"
-        >
-          <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
-          <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
-          <template #header>
-            <div v-if="helpOpen" :id="helpID" class="tg-help"><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="closeEntireDialog()">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="closeEntireDialog()"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
-            <div class="tg-toolbar"><label class="tg-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选频道资源" :placeholder="tab === 'ed2k' ? '筛选文件名、季集或规格' : '筛选分享资源'" /></label><button class="tg-button tg-refresh" aria-label="刷新搜索" :disabled="!!phase || !enabled || retrySeconds > 0" @click="search(false, true)"><IconRefresh :size="16" aria-hidden="true" /><span>刷新搜索</span></button></div>
-            <div v-if="result" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
-          </template>
-          <p v-if="phase === 'config'" role="status" class="tg-notice">正在读取频道配置…</p>
-          <div v-else-if="config && !enabled" class="tg-empty"><h3>先选择资源频道</h3><p>使用已登录的 Telegram 账号，选择需要聚合搜索的频道。</p><RouterLink to="/resources/telegram" class="tg-button tg-primary" @click="closeEntireDialog()">配置搜索频道</RouterLink></div>
-          <p v-if="phase === 'search'" role="status" class="tg-notice">正在搜索频道资源…</p>
-          <div v-if="error" role="alert" class="tg-notice tg-error">{{ error }}<button v-if="!phase && !retrySeconds" class="tg-text" @click="config && enabled ? search(errorCode !== 'channel_search_expired' && !!result?.cursor) : initialize()">{{ errorCode === 'channel_search_expired' ? '重新搜索' : '重试' }}</button></div>
-          <p v-if="retrySeconds" role="status" class="tg-notice">Telegram 搜索频率受限，{{ retrySeconds }} 秒后可继续。已加载的文件仍可使用。</p>
-          <template v-if="result">
-            <details v-if="result.warnings.length" class="tg-warnings"><summary>部分频道暂不可用（{{ result.warnings.length }}）</summary><p v-for="warning in result.warnings" :key="warning.channel.id">{{ warning.channel.title }}：{{ warning.error }}</p></details>
-            <p v-if="result.truncated" class="tg-notice">本次频道消息已达到加载上限，可到来源频道查看更多。</p>
-            <div v-if="candidates.length || canContinue" class="tg-load-status">
-              <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
-              <span v-if="sourceProgress.references > sourceProgress.total" class="tg-merged-hint">{{ sourceProgress.references }} 个入口已合并为 {{ sourceProgress.total }} 页</span>
-              <span v-if="canContinue" class="tg-more-hint">频道还有更多结果</span>
-              <div class="tg-load-actions">
-                <button v-if="sourceProgress.pending && !sourcesPaused" type="button" class="tg-text" @click="sourcePages.pause()">暂停后续读取</button>
-                <button v-if="sourcesPaused && (sourceProgress.pending || sourceProgress.failed)" type="button" class="tg-text" :disabled="!!phase" @click="sourcePages.resume()">继续读取清单</button>
-                <button v-if="sourceProgress.failed" type="button" class="tg-text" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.retryFailed()">重试失败清单</button>
-              </div>
-            </div>
-            <ED2KFileList ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="closeEntireDialog()" />
-            <div v-show="tab === '115'">
-              <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="closeEntireDialog()" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
-              <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>
-              <ul class="tg-results" aria-label="115 分享列表">
-                <li v-for="item in filteredShares" :key="item.id" class="tg-resource">
-                  <div class="tg-resource-title"><h4>{{ item.title }}</h4><span v-if="item.metadata?.episode" class="tg-episode">{{ item.metadata.episode }}</span></div>
-                  <div v-if="item.metadata?.specs?.length || item.metadata?.size || date(item.postedAt)" class="tg-resource-summary">
-                    <span v-for="spec in item.metadata?.specs" :key="spec">{{ spec }}</span>
-                    <span v-if="item.metadata?.size" class="tg-spec-size">{{ item.metadata.size }}</span>
-                    <time v-if="date(item.postedAt)" :datetime="item.postedAt" class="tg-post-date">{{ date(item.postedAt) }}</time>
-                  </div>
-                  <div v-for="link in item.links" :key="link.id" class="tg-share-row" :class="{ 'is-multi': item.links.length > 1 }">
-                    <div v-if="link.metadata || link.versions.some(title => title !== item.title) || link.sources.length" class="tg-share-info">
-                      <p v-if="link.metadata" class="tg-specs"><span v-if="link.metadata.episode" class="tg-episode">{{ link.metadata.episode }}</span><span v-for="spec in link.metadata.specs" :key="spec">{{ spec }}</span><span v-if="link.metadata.size" class="tg-spec-size">{{ link.metadata.size }}</span></p>
-                      <div v-if="link.versions.some(title => title !== item.title) || link.sources.length" class="tg-resource-meta tg-share-sources"><span v-for="version in link.versions.filter(title => title !== item.title)" :key="version">{{ version }}</span><a v-for="source in link.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label }}<IconExternalLink :size="12" aria-hidden="true" /></a></div>
-                    </div>
-                    <div class="tg-share-controls">
-                      <div class="tg-link-heading"><button type="button" class="tg-copy" aria-label="复制分享链接" @click="copy(link)"><IconCopy :size="14" aria-hidden="true" />{{ copied === link.url ? '已复制' : '复制' }}</button><a :href="link.url" target="_blank" rel="noopener noreferrer" class="tg-copy">打开分享<IconExternalLink :size="12" aria-hidden="true" /></a></div>
-                      <div class="tg-actions"><ShareTransferButton :transfer="transfers" :resource="{ load: async () => [{ url: link.url }] }" /><button type="button" class="resource-action-button resource-primary-button" :disabled="shares.pending.value[link.id] || shares.statuses.value[link.id]?.success" :title="shares.statuses.value[link.id]?.message" @click="submitShare(item, link)"><IconFile :size="15" aria-hidden="true" /><span>{{ shares.pending.value[link.id] ? '处理中…' : shares.statuses.value[link.id]?.success ? '已生成' : '分享 STRM' }}</span></button></div>
-                    </div>
-                    <p v-if="shares.statuses.value[link.id]?.message" class="tg-task-status" role="status">{{ shares.statuses.value[link.id]?.message }}</p>
-                  </div>
-                </li>
-              </ul>
-            </div>
-            <details v-if="candidates.length" class="tg-candidates" :open="!(tab === 'ed2k' ? files.length : shareCount)">
-              <summary>清单来源与读取状态（{{ candidates.length }} 页）</summary>
-              <div v-for="candidate in candidates" :key="candidate.url" class="tg-candidate">
-                <div><strong>{{ candidate.item.title }}</strong><span>{{ candidate.item.channel.title }}</span><span v-if="candidate.references.length > 1">合并 {{ candidate.references.length }} 个入口</span><a :href="candidate.url" target="_blank" rel="noopener noreferrer">查看清单<IconExternalLink :size="12" aria-hidden="true" /></a><a :href="candidate.item.sourceUrl" target="_blank" rel="noopener noreferrer">原帖</a></div>
-                <span v-if="pages[candidate.url]">{{ sourceSummary(pages[candidate.url]!) }}</span>
-                <span v-else-if="pageStatus[candidate.url]?.busy">正在读取…</span>
-                <button v-else-if="pageStatus[candidate.url]?.error" type="button" class="tg-button" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.resolve(candidate)">重试读取</button>
-                <span v-else>{{ sourcesPaused ? '已暂停，等待继续' : '等待读取' }}</span>
-                <p v-if="pageStatus[candidate.url]?.error" role="status">{{ pageStatus[candidate.url]!.error }}</p>
-              </div>
-            </details>
-            <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="!phase && !error && !result.partial && !result.truncated">{{ sourceProgress.loaded < sourceProgress.total ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
-          </template>
-          <template v-if="ed2kBatch?.visible" #footer>
-            <div class="tg-batch-footer" role="group" aria-label="ED2K 批量操作">
-              <div class="tg-batch-summary">
-                <div class="tg-batch-heading">
-                  <strong aria-live="polite">已选 {{ ed2kBatch.chosenCount }} 项</strong>
-                  <span v-if="ed2kBatch.hiddenCount" class="tg-batch-hidden">（{{ ed2kBatch.hiddenCount }} 项在其他筛选中）</span>
-                  <button v-if="ed2kBatch.chosenCount" type="button" class="tg-batch-clear" :disabled="ed2kBatch.busy" @click="ed2kBatch.clear()">清空选择</button>
-                </div>
-                <p v-if="ed2kBatch.cloudTargetName || ed2kBatch.strmTargetName" class="tg-batch-targets">
-                  <span v-if="ed2kBatch.cloudTargetName">云下载：{{ ed2kBatch.cloudTargetName }}</span>
-                  <span v-if="ed2kBatch.strmTargetName">ED2K STRM：{{ ed2kBatch.strmTargetName }}</span>
-                </p>
-              </div>
-              <div class="tg-batch-actions" :class="{ 'is-running': ed2kBatch.cloudBatchRunning }">
-                <button v-if="ed2kBatch.cloudBatchRunning" type="button" class="tg-batch-pill" @click="ed2kBatch.stop()">停止后续提交</button>
-                <template v-else>
-                  <button type="button" class="tg-batch-pill tg-batch-copy" aria-label="复制所选 ED2K 链接" :disabled="!ed2kBatch.chosenCount" @click="ed2kBatch.copySelected()"><IconCopy :size="14" aria-hidden="true" /><span>复制</span></button>
-                  <button type="button" class="tg-batch-pill" aria-label="云下载所选文件" :disabled="!ed2kBatch.canCloud" @click="ed2kBatch.downloadSelected()"><IconDownload :size="14" aria-hidden="true" /><span>云下载</span></button>
-                  <button type="button" class="tg-batch-pill" aria-label="将所选文件转为 115 分享并生成分享 STRM" title="离线并创建 1 条平铺 115 分享，再写入默认分享 STRM 目录" :disabled="!ed2kBatch.canShare" @click="ed2kBatch.shareSelected()"><IconShare :size="14" aria-hidden="true" /><span>分享 STRM</span></button>
-                  <button type="button" class="tg-batch-pill tg-batch-primary" aria-label="为所选文件生成 ED2K STRM" title="按 ED2K hash 与大小直接生成 STRM，写入所选 ED2K STRM 目录" :disabled="!ed2kBatch.canStrm" @click="ed2kBatch.generateSelected()"><IconFile :size="14" aria-hidden="true" /><span>ED2K STRM</span></button>
-                </template>
-              </div>
-            </div>
-          </template>
-        </DialogPage>
+  <FloatingDialog title="TG 频道搜索" close-label="关闭 TG 频道搜索" size="config" mobile-presentation="sheet" :close-disabled="ed2kShare.submitting.value" class="tg-channel-search media-search-dialog" @close="emit('close')">
+    <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
+    <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
+    <template #header>
+      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
+      <div class="tg-toolbar"><label class="tg-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选频道资源" :placeholder="tab === 'ed2k' ? '筛选文件名、季集或规格' : '筛选分享资源'" /></label><button class="tg-button tg-refresh" aria-label="刷新搜索" :disabled="!!phase || !enabled || retrySeconds > 0" @click="search(false, true)"><IconRefresh :size="16" aria-hidden="true" /><span>刷新搜索</span></button></div>
+      <div v-if="result" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
+    </template>
+    <p v-if="phase === 'config'" role="status" class="tg-notice">正在读取频道配置…</p>
+    <div v-else-if="config && !enabled" class="tg-empty"><h3>先选择资源频道</h3><p>使用已登录的 Telegram 账号，选择需要聚合搜索的频道。</p><RouterLink to="/resources/telegram" class="tg-button tg-primary" @click="emit('close')">配置搜索频道</RouterLink></div>
+    <p v-if="phase === 'search'" role="status" class="tg-notice">正在搜索频道资源…</p>
+    <div v-if="error" role="alert" class="tg-notice tg-error">{{ error }}<button v-if="!phase && !retrySeconds" class="tg-text" @click="config && enabled ? search(errorCode !== 'channel_search_expired' && !!result?.cursor) : initialize()">{{ errorCode === 'channel_search_expired' ? '重新搜索' : '重试' }}</button></div>
+    <p v-if="retrySeconds" role="status" class="tg-notice">Telegram 搜索频率受限，{{ retrySeconds }} 秒后可继续。已加载的文件仍可使用。</p>
+    <template v-if="result">
+      <details v-if="result.warnings.length" class="tg-warnings"><summary>部分频道暂不可用（{{ result.warnings.length }}）</summary><p v-for="warning in result.warnings" :key="warning.channel.id">{{ warning.channel.title }}：{{ warning.error }}</p></details>
+      <p v-if="result.truncated" class="tg-notice">本次频道消息已达到加载上限，可到来源频道查看更多。</p>
+      <div v-if="candidates.length || canContinue" class="tg-load-status">
+        <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
+        <span v-if="sourceProgress.references > sourceProgress.total" class="tg-merged-hint">{{ sourceProgress.references }} 个入口已合并为 {{ sourceProgress.total }} 页</span>
+        <span v-if="canContinue" class="tg-more-hint">频道还有更多结果</span>
+        <div class="tg-load-actions">
+          <button v-if="sourceProgress.pending && !sourcesPaused" type="button" class="tg-text" @click="sourcePages.pause()">暂停后续读取</button>
+          <button v-if="sourcesPaused && (sourceProgress.pending || sourceProgress.failed)" type="button" class="tg-text" :disabled="!!phase" @click="sourcePages.resume()">继续读取清单</button>
+          <button v-if="sourceProgress.failed" type="button" class="tg-text" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.retryFailed()">重试失败清单</button>
+        </div>
       </div>
-    </BottomSheetDialog>
-  </Teleport>
-  <ED2KShareConfirmPage v-if="ed2kShare.batchOpen.value" :share="ed2kShare" @close="ed2kShare.closeBatchConfirm()" @navigate="closeEntireDialog()" />
+      <ED2KFileList ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
+      <div v-show="tab === '115'">
+        <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="emit('close')" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
+        <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>
+        <ul class="tg-results" aria-label="115 分享列表">
+          <li v-for="item in filteredShares" :key="item.id" class="tg-resource">
+            <div class="tg-resource-title"><h4>{{ item.title }}</h4><span v-if="item.metadata?.episode" class="tg-episode">{{ item.metadata.episode }}</span></div>
+            <div v-if="item.metadata?.specs?.length || item.metadata?.size || date(item.postedAt)" class="tg-resource-summary">
+              <span v-for="spec in item.metadata?.specs" :key="spec">{{ spec }}</span>
+              <span v-if="item.metadata?.size" class="tg-spec-size">{{ item.metadata.size }}</span>
+              <time v-if="date(item.postedAt)" :datetime="item.postedAt" class="tg-post-date">{{ date(item.postedAt) }}</time>
+            </div>
+            <div v-for="link in item.links" :key="link.id" class="tg-share-row" :class="{ 'is-multi': item.links.length > 1 }">
+              <div v-if="link.metadata || link.versions.some(title => title !== item.title) || link.sources.length" class="tg-share-info">
+                <p v-if="link.metadata" class="tg-specs"><span v-if="link.metadata.episode" class="tg-episode">{{ link.metadata.episode }}</span><span v-for="spec in link.metadata.specs" :key="spec">{{ spec }}</span><span v-if="link.metadata.size" class="tg-spec-size">{{ link.metadata.size }}</span></p>
+                <div v-if="link.versions.some(title => title !== item.title) || link.sources.length" class="tg-resource-meta tg-share-sources"><span v-for="version in link.versions.filter(title => title !== item.title)" :key="version">{{ version }}</span><a v-for="source in link.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label }}<IconExternalLink :size="12" aria-hidden="true" /></a></div>
+              </div>
+              <div class="tg-share-controls">
+                <div class="tg-link-heading"><button type="button" class="tg-copy" aria-label="复制分享链接" @click="copy(link)"><IconCopy :size="14" aria-hidden="true" />{{ copied === link.url ? '已复制' : '复制' }}</button><a :href="link.url" target="_blank" rel="noopener noreferrer" class="tg-copy">打开分享<IconExternalLink :size="12" aria-hidden="true" /></a></div>
+                <div class="tg-actions"><ShareTransferButton :transfer="transfers" :resource="{ load: async () => [{ url: link.url }] }" /><button type="button" class="resource-action-button resource-primary-button" :disabled="shares.pending.value[link.id] || shares.statuses.value[link.id]?.success" :title="shares.statuses.value[link.id]?.message" @click="submitShare(item, link)"><IconFile :size="15" aria-hidden="true" /><span>{{ shares.pending.value[link.id] ? '处理中…' : shares.statuses.value[link.id]?.success ? '已生成' : '分享 STRM' }}</span></button></div>
+              </div>
+              <p v-if="shares.statuses.value[link.id]?.message" class="tg-task-status" role="status">{{ shares.statuses.value[link.id]?.message }}</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+      <details v-if="candidates.length" class="tg-candidates" :open="!(tab === 'ed2k' ? files.length : shareCount)">
+        <summary>清单来源与读取状态（{{ candidates.length }} 页）</summary>
+        <div v-for="candidate in candidates" :key="candidate.url" class="tg-candidate">
+          <div><strong>{{ candidate.item.title }}</strong><span>{{ candidate.item.channel.title }}</span><span v-if="candidate.references.length > 1">合并 {{ candidate.references.length }} 个入口</span><a :href="candidate.url" target="_blank" rel="noopener noreferrer">查看清单<IconExternalLink :size="12" aria-hidden="true" /></a><a :href="candidate.item.sourceUrl" target="_blank" rel="noopener noreferrer">原帖</a></div>
+          <span v-if="pages[candidate.url]">{{ sourceSummary(pages[candidate.url]!) }}</span>
+          <span v-else-if="pageStatus[candidate.url]?.busy">正在读取…</span>
+          <button v-else-if="pageStatus[candidate.url]?.error" type="button" class="tg-button" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.resolve(candidate)">重试读取</button>
+          <span v-else>{{ sourcesPaused ? '已暂停，等待继续' : '等待读取' }}</span>
+          <p v-if="pageStatus[candidate.url]?.error" role="status">{{ pageStatus[candidate.url]!.error }}</p>
+        </div>
+      </details>
+      <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="!phase && !error && !result.partial && !result.truncated">{{ sourceProgress.loaded < sourceProgress.total ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
+    </template>
+    <template v-if="showEd2kFooter" #footer>
+      <div class="tg-footer-stack">
+        <div v-if="ed2kFooterStatus" role="status" class="tg-share-status-bar" :class="`is-${ed2kFooterStatus.tone}`">
+          <span class="tg-share-status-text">{{ ed2kFooterStatus.message }}</span>
+          <div class="tg-share-status-actions">
+            <button v-if="ed2kFooterStatus.canRetryBatch" type="button" class="tg-share-status-button" :disabled="ed2kBatch?.busy || ed2kShare.submitting.value" @click="ed2kShare.retryPendingBatch()">
+              <IconLoader2 v-if="ed2kShare.submittingBatch.value" :size="14" class="tg-spin" aria-hidden="true" />
+              <span>{{ ed2kShare.submittingBatch.value ? '核实中…' : '核实原批次' }}</span>
+            </button>
+            <RouterLink to="/115/ed2k-share" class="tg-share-status-link" @click="emit('close')">
+              <span>{{ ed2kFooterStatus.taskLinkLabel }}</span>
+              <IconExternalLink :size="12" aria-hidden="true" />
+            </RouterLink>
+            <button v-if="ed2kFooterStatus.dismissible" type="button" class="tg-share-status-dismiss" aria-label="收起分享状态提示" @click="ed2kShare.dismissFooterStatus()">
+              <IconX :size="14" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        <div v-if="ed2kBatch?.visible" class="tg-batch-footer" role="group" aria-label="ED2K 批量操作">
+          <div class="tg-batch-summary">
+            <div class="tg-batch-heading">
+              <strong aria-live="polite">已选 {{ ed2kBatch.chosenCount }} 项</strong>
+              <span v-if="ed2kBatch.hiddenCount" class="tg-batch-hidden">（{{ ed2kBatch.hiddenCount }} 项在其他筛选中）</span>
+              <button v-if="ed2kBatch.chosenCount" type="button" class="tg-batch-clear" :disabled="ed2kBatch.busy" @click="ed2kBatch.clear()">清空选择</button>
+            </div>
+            <p v-if="ed2kBatch.cloudTargetName || ed2kBatch.strmTargetName" class="tg-batch-targets">
+              <span v-if="ed2kBatch.cloudTargetName">云下载：{{ ed2kBatch.cloudTargetName }}</span>
+              <span v-if="ed2kBatch.strmTargetName">ED2K STRM：{{ ed2kBatch.strmTargetName }}</span>
+            </p>
+          </div>
+          <div class="tg-batch-actions" :class="{ 'is-running': ed2kBatch.cloudBatchRunning }">
+            <button v-if="ed2kBatch.cloudBatchRunning" type="button" class="tg-batch-pill" @click="ed2kBatch.stop()">停止后续提交</button>
+            <template v-else>
+              <button type="button" class="tg-batch-pill tg-batch-copy" aria-label="复制所选 ED2K 链接" :disabled="!ed2kBatch.chosenCount" @click="ed2kBatch.copySelected()"><IconCopy :size="14" aria-hidden="true" /><span>复制</span></button>
+              <button type="button" class="tg-batch-pill" aria-label="云下载所选文件" :disabled="!ed2kBatch.canCloud" @click="ed2kBatch.downloadSelected()"><IconDownload :size="14" aria-hidden="true" /><span>云下载</span></button>
+              <button type="button" class="tg-batch-pill" aria-label="将所选文件转为 115 分享并生成分享 STRM" title="离线并创建 1 条平铺 115 分享，再写入默认分享 STRM 目录" :aria-busy="ed2kBatch.shareSubmitting" :disabled="!ed2kBatch.canShare" @click="ed2kBatch.shareSelected()"><component :is="ed2kBatch.shareSubmitting ? IconLoader2 : IconShare" :size="14" :class="{ 'tg-spin': ed2kBatch.shareSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.shareSubmitting ? '提交中' : '分享 STRM' }}</span></button>
+              <button type="button" class="tg-batch-pill tg-batch-primary" aria-label="为所选文件生成 ED2K STRM" title="按 ED2K hash 与大小直接生成 STRM，写入所选 ED2K STRM 目录" :disabled="!ed2kBatch.canStrm" @click="ed2kBatch.generateSelected()"><IconFile :size="14" aria-hidden="true" /><span>ED2K STRM</span></button>
+            </template>
+          </div>
+        </div>
+      </div>
+    </template>
+  </FloatingDialog>
 </template>
 
 <style scoped>
@@ -290,35 +262,10 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-tabs { border-bottom: 1px solid var(--search-dialog-card-border); }
 .tg-tabs > :deep(.segmented-control) { margin-bottom: -1px; }
 .tg-tabs > span { align-self: center; white-space: nowrap; }
-/* 在弹窗作用域内将 SelectMenu 的焦点色与选中色对齐低饱和灰蓝，并保持与 FloatingDialog 一致的宿主变量。 */
-:global(dialog.floating-dialog.tg-channel-search) {
-  --dialog-control-height: 36px;
-  --dialog-control-font: 13px;
-  --dialog-input-font: 13px;
-  --dialog-control-padding: 6px 10px;
-  --dialog-content-inset: 22px;
-  min-width: 0;
-  padding: 0;
-  overflow: clip;
-  color: var(--search-dialog-text);
-  font-size: 13px;
-  line-height: 1.6;
-  --focus: 54 91 131;
-  --selection-content: 54 91 131;
-  --selection-surface: 235 241 248;
-}
+/* 在弹窗作用域内将 SelectMenu 的焦点色与选中色对齐低饱和灰蓝，避免跳出刺眼电光蓝。 */
+:global(dialog.floating-dialog.tg-channel-search) { color: var(--search-dialog-text); --focus: 54 91 131; --selection-content: 54 91 131; --selection-surface: 235 241 248; }
 :global(.dark dialog.floating-dialog.tg-channel-search) { --focus: 173 199 236; --selection-content: 173 199 236; --selection-surface: 34 45 62; }
-@media (min-width: 640px) {
-  :global(dialog.floating-dialog.tg-channel-search) { width: min(1100px, calc(100vw - 32px)); max-width: calc(100vw - 32px); height: min(860px, calc(100dvh - 48px)); max-height: calc(100dvh - 48px); margin: auto; border-radius: 20px; }
-  :global(dialog.floating-dialog.tg-channel-search .floating-dialog-body) { scrollbar-gutter: stable; }
-}
-@media (max-width: 639px), (pointer: coarse) {
-  :global(dialog.floating-dialog.tg-channel-search) { --dialog-control-height: var(--sheet-touch-size); --dialog-control-font: var(--sheet-font-body); --dialog-input-font: var(--sheet-font-input); --dialog-control-padding: 8px 10px; }
-}
-@media (max-width: 639px) {
-  :global(dialog.floating-dialog.tg-channel-search) { --dialog-content-inset: var(--sheet-content-inset); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
-}
-.sheet-flow-page { flex: 1 1 auto; width: 100%; min-height: 0; margin: 0; border: 0; border-radius: 0; background: var(--floating-surface-container); }
+@media (min-width: 640px) { :global(dialog.floating-dialog.tg-channel-search) { width: min(1100px, calc(100vw - 32px)); max-width: calc(100vw - 32px); height: min(860px, calc(100dvh - 48px)); max-height: calc(100dvh - 48px); } }
 .tg-window-title { display: flex; align-items: center; gap: 8px; min-width: 0; }.tg-window-title img { flex: none; }.tg-window-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }.tg-window-title small { flex: none; font-size: var(--search-dialog-font-meta, 11px); font-weight: 400; color: var(--search-dialog-muted); }
 .tg-help-toggle { display: grid; flex: none; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: var(--search-dialog-muted); }.tg-help-toggle[aria-expanded='true'] { color: var(--search-dialog-primary); background: var(--search-dialog-action-background); }
 .tg-help-toggle:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
@@ -358,7 +305,22 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-copy { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 4px 6px; border-radius: 8px; font-size: var(--search-dialog-font-meta, 11px); color: var(--search-dialog-muted); }
 .tg-task-status { width: 100%; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; color: var(--search-dialog-muted); }
 .tg-empty { padding: 24px 12px; text-align: center; font-size: 12px; line-height: 1.8; color: var(--search-dialog-muted); }.tg-empty p { margin-bottom: 10px; }.tg-list-end { display: flex; justify-content: center; margin-top: 14px; font-size: 12px; color: var(--search-dialog-muted); }.search-log-footer { padding: 0; }
-/* ED2K 固定批量底栏：常驻已选计数、当前目标目录摘要与批量操作按钮。 */
+/* ED2K 固定批量底栏：紧贴底栏保留可持续操作的分享状态/核实条，确保手机滚动后仍可触达。 */
+.tg-footer-stack { display: grid; gap: 8px; }
+.tg-share-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 7px 10px; border-radius: 10px; font-size: 12px; line-height: 1.5; }
+.tg-share-status-bar.is-success { background: #e6f2e9; color: #246044; }
+.dark .tg-share-status-bar.is-success { background: #223d31; color: #a5d8b8; }
+.tg-share-status-bar.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
+.dark .tg-share-status-bar.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
+.tg-share-status-text { min-width: 0; overflow-wrap: anywhere; }
+.tg-share-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.tg-share-status-button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 3px 10px; border-radius: 999px; background: rgb(255 255 255 / 65%); color: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.dark .tg-share-status-button { background: rgb(255 255 255 / 12%); }
+.tg-share-status-button:disabled { opacity: .5; cursor: default; }
+.tg-share-status-link { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; color: var(--search-dialog-primary); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.tg-share-status-dismiss { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .75; }
+.tg-spin { animation: tg-spin 1s linear infinite; }
+@keyframes tg-spin { to { transform: rotate(360deg); } }
 .tg-batch-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
 .tg-batch-summary { display: grid; gap: 2px; min-width: 0; }
 .tg-batch-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12px; }
@@ -370,7 +332,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-batch-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 6px 14px; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--search-dialog-text); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
 .tg-batch-pill.tg-batch-primary { background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); }
 .tg-batch-pill:disabled, .tg-batch-clear:disabled { opacity: .45; cursor: default; }
-.tg-button:focus-visible, .tg-copy:focus-visible, .tg-text:focus-visible, .tg-batch-pill:focus-visible, .tg-batch-clear:focus-visible, .tg-filter:focus-within, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
+.tg-button:focus-visible, .tg-copy:focus-visible, .tg-text:focus-visible, .tg-batch-pill:focus-visible, .tg-batch-clear:focus-visible, .tg-share-status-button:focus-visible, .tg-share-status-link:focus-visible, .tg-share-status-dismiss:focus-visible, .tg-filter:focus-within, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
 @media (hover: hover) {
   .tg-button:hover:not(:disabled), .tg-copy:hover, .tg-batch-pill:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); }
   .tg-batch-pill.tg-batch-primary:hover:not(:disabled), .tg-batch-clear:hover:not(:disabled) { background: var(--search-dialog-action-hover); }
@@ -394,6 +356,8 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
   .tg-load-actions { flex: none; margin-left: 0; }
   .tg-load-actions button { min-height: 44px; padding: 2px 8px; }
   .tg-load-actions button::before { inset: 7px 0; }
+  .tg-share-status-button, .tg-share-status-link { min-height: 44px; }
+  .tg-share-status-dismiss { width: 44px; height: 44px; }
   .tg-batch-footer { gap: 6px; }
   .tg-batch-summary { width: 100%; }
   .tg-batch-actions { width: 100%; margin-left: 0; gap: 6px; }
@@ -421,5 +385,5 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 @media (prefers-contrast: more) {
   .tg-actions .resource-primary-button::before { box-shadow: inset 0 0 0 1px var(--search-dialog-primary); }
 }
-@media (prefers-reduced-motion: reduce) { .tg-load-actions button::before, .tg-batch-pill { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .tg-load-actions button::before, .tg-batch-pill { transition: none; } .tg-spin { animation: none; } }
 </style>

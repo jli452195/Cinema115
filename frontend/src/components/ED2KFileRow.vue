@@ -68,7 +68,7 @@ const sizeText = computed(() => {
     <p v-if="issue" class="ed-issue" role="status">
       <span>{{ issue }}</span>
       <button v-if="share?.uncertain" type="button" class="ed-issue-action" :disabled="disabled || share?.busy" @click.stop="$emit('retryShare')">核实原批次</button>
-      <RouterLink v-if="share?.uncertain || share?.needsConfig" to="/115/ed2k-share" class="ed-issue-link" @click="$emit('settings')">分享任务</RouterLink>
+      <RouterLink v-if="share?.uncertain || share?.needsConfig" to="/115/ed2k-share" class="ed-issue-link" @click="$emit('settings')">{{ share?.needsConfig ? '前往配置' : '查看分享任务' }}</RouterLink>
     </p>
     <div v-if="expanded" :id="detailsID" class="ed-details">
       <p class="ed-filename">{{ file.name }}</p>

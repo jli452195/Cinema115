@@ -46,9 +46,10 @@ const selectedVisibleCount = computed(() => visible.value.reduce((count, file) =
 const hiddenCount = computed(() => chosen.value.length - selectedVisibleCount.value)
 const allSelected = computed(() => !!visible.value.length && selectedVisibleCount.value === visible.value.length)
 const partiallySelected = computed(() => selectedVisibleCount.value > 0 && !allSelected.value)
-const shareRetryFile = computed(() => {
-  const fileId = props.share.notice.value?.retryFileId
-  if (fileId && !renderedRows.value.some(file => file.id === fileId)) return props.files.find(file => file.id === fileId)
+// 单条分享结果待核对且该行被当前筛选或折叠隐藏时，保留顶部可核实入口。
+const hiddenShareRetryFile = computed(() => {
+  const renderedIDs = new Set(renderedRows.value.map(file => file.id))
+  return props.files.find(file => props.share.hasPendingSingle(file.id) && !renderedIDs.has(file.id))
 })
 let requestedTargets = false
 watch(() => filtering.value.values, values => {
@@ -142,9 +143,10 @@ const batchBar = computed(() => ({
   hiddenCount: hiddenCount.value,
   busy: anyBusy.value,
   actionsBusy: actions.busy.value,
+  shareSubmitting: props.share.submittingBatch.value,
   cloudBatchRunning: actions.cloudBatchRunning.value,
   canCloud: cloudReady.value && chosen.value.some(actions.cloudEligible) && !anyBusy.value,
-  canShare: chosen.value.length > 0 && !anyBusy.value,
+  canShare: !anyBusy.value && props.share.canShareBatch(chosen.value),
   canStrm: chosen.value.some(actions.strmEligible) && !anyBusy.value,
   cloudTargetName: cloudTargetLabel.value || '',
   strmTargetName: outputLabel.value || '',
@@ -152,7 +154,7 @@ const batchBar = computed(() => ({
   stop: () => actions.stop(),
   copySelected: () => { if (chosen.value.length) void copy(chosen.value) },
   downloadSelected: () => { if (chosen.value.length) void actions.download(chosen.value) },
-  shareSelected: () => { if (chosen.value.length) props.share.openBatchConfirm(chosen.value, hiddenCount.value) },
+  shareSelected: () => { if (chosen.value.length) props.share.submitBatch(chosen.value) },
   generateSelected: () => { if (chosen.value.length) void actions.generate(chosen.value) },
 }))
 defineExpose({ batchBar })
@@ -228,10 +230,10 @@ defineExpose({ batchBar })
     <p v-if="actions.cloudTarget.error.value" role="alert" class="ed-target-hint is-error">{{ actions.cloudTarget.error.value }}</p>
     <p v-if="actions.setupError.value" role="status" class="ed-target-hint is-error">{{ actions.setupError.value }}</p>
     <p v-if="actions.notice.value" role="status" class="ed-notice">{{ actions.notice.value }}<button v-if="actions.pendingSTRM.value" type="button" :disabled="anyBusy" @click="actions.retrySTRM()">重试原 STRM 批次（{{ actions.pendingSTRM.value.files.length }} 个文件）</button><RouterLink to="/115/ed2k-strm" @click="emit('settings')">ED2K STRM 任务</RouterLink><RouterLink to="/115/cloud-download" @click="emit('settings')">云下载</RouterLink></p>
-    <p v-if="share.notice.value" role="status" class="ed-notice" :class="`is-${share.notice.value.tone}`">
-      <span>{{ share.notice.value.message }}</span>
-      <button v-if="shareRetryFile" type="button" class="ed-notice-action" :disabled="anyBusy" @click="share.retrySingle(shareRetryFile)">核实原批次</button>
-      <RouterLink v-if="share.notice.value.showTaskLink" to="/115/ed2k-share" @click="emit('settings')">查看分享任务</RouterLink>
+    <p v-if="hiddenShareRetryFile" role="status" class="ed-notice is-warning">
+      <span>隐藏项「{{ hiddenShareRetryFile.metadata.episode || hiddenShareRetryFile.name }}」分享结果待核对。</span>
+      <button type="button" class="ed-notice-action" :disabled="anyBusy" @click="share.retrySingle(hiddenShareRetryFile)">核实原批次</button>
+      <RouterLink to="/115/ed2k-share" @click="emit('settings')">查看分享任务</RouterLink>
     </p>
     <div v-if="!visible.length" class="ed-empty"><p>{{ files.length ? '没有匹配的文件' : '暂未取得 ED2K 文件，可继续加载或查看下方清单。' }}</p><button v-if="files.length" type="button" @click="reset">重置规格筛选</button></div>
     <div v-for="group in groups" v-else :key="group.id" class="ed-group">
@@ -304,7 +306,7 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-filterbar :deep(.select-menu) { max-width: 180px; }
 .ed-reset { min-height: 34px; padding-inline: 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--search-dialog-primary); }
 .ed-notice a, .ed-notice-action { color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
-.ed-notice:not(.is-success):not(.is-warning):not(.is-error) a { color: var(--search-dialog-primary); text-decoration: none; }
+.ed-notice:not(.is-warning) a { color: var(--search-dialog-primary); text-decoration: none; }
 .ed-files { min-width: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
 .ed-group { min-width: 0; margin-top: 8px; }
 .ed-group-card { min-width: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
@@ -318,12 +320,8 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-group-count { flex: none; font-size: 11px; color: var(--search-dialog-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ed-group-files { border: 0; border-radius: 0; background: transparent; }
 .ed-notice { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; padding: 10px; margin-bottom: 8px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; overflow-wrap: anywhere; }
-.ed-notice.is-success { background: #e6f2e9; color: #246044; }
-.dark .ed-notice.is-success { background: #223d31; color: #a5d8b8; }
 .ed-notice.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
 .dark .ed-notice.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
-.ed-notice.is-error { background: rgb(239 68 68 / 10%); color: #b91c1c; }
-.dark .ed-notice.is-error { background: rgb(239 68 68 / 16%); color: #fca5a5; }
 .ed-empty { text-align: center; padding: 24px 12px; color: var(--search-dialog-muted); font-size: 12px; }
 .ed-empty button { margin-top: 8px; color: var(--search-dialog-primary); }
 button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
