@@ -154,6 +154,31 @@ func TestTelegraphTitleMatchingKeepsRealPageFormatAndNormalizedNames(t *testing.
 	}
 }
 
+func TestTelegraphTitleMatchesOriginalTitleAndChecksReleaseYear(t *testing.T) {
+	target := ChannelSearchTarget{Title: "朝鲜律师", OriginalTitle: "조선변호사", Year: 2023, Kind: "tv", TMDBID: "206715"}
+	for _, title := range []string{
+		"조선변호사",
+		"조선변호사（2022） {tmdbid-206715}",
+		"조선변호사 全16集 (2024)",
+		"朝鲜律师 (2023) 全16集",
+	} {
+		if !telegraphTitleMatches(title, target) {
+			t.Errorf("未识别相同作品的清单标题: %q", title)
+		}
+	}
+	for _, title := range []string{
+		"朝鲜律师 (2021)",
+		"조선변호사 全16集 (2025) {tmdbid-206715}",
+		"조선변호사 (2025) 全16集",
+		"조선변호사 (2023) {tmdbid-42}",
+		"其他剧集 (2023) {tmdbid-206715}",
+	} {
+		if telegraphTitleMatches(title, target) {
+			t.Errorf("未排除身份冲突的清单标题: %q", title)
+		}
+	}
+}
+
 func TestTelegraphProgressSuffixKeepsExactWorkIdentity(t *testing.T) {
 	target := ChannelSearchTarget{Title: "嫁金钗", Kind: "tv", TMDBID: "300146"}
 	for _, title := range []string{

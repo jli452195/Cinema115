@@ -87,9 +87,11 @@ type channelSearch struct {
 
 // ChannelSearchTarget 保留作品身份，外链详情解析不能丢失电影与剧集的区别。
 type ChannelSearchTarget struct {
-	Title  string
-	Kind   string
-	TMDBID string
+	Title         string
+	OriginalTitle string
+	Kind          string
+	TMDBID        string
+	Year          int
 }
 
 func channelFingerprint(settings channelSettings) string {
@@ -156,7 +158,7 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 	}
 	key := title
 	if target.Kind != "" {
-		key = target.Kind + "/" + target.TMDBID + "/" + title
+		key = target.Kind + "/" + target.TMDBID + "/" + strconv.Quote(title) + "/" + strconv.Quote(target.OriginalTitle) + "/" + strconv.Itoa(target.Year)
 	}
 	if title == "" || len([]rune(title)) > 256 || len(cursor) > 64 || (refresh && cursor != "") {
 		return ChannelSearchResult{}, ErrInput
@@ -251,7 +253,7 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 				}
 				requestCtx, cancel := context.WithTimeout(groupCtx, 8*time.Second)
 				defer cancel()
-				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, title, position.offset)
+				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, target, position.offset)
 				if groupCtx.Err() != nil {
 					return groupCtx.Err()
 				}
@@ -370,12 +372,12 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 	return result, publicError(err)
 }
 
-func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer, query string, offset int) ([]ChannelResource, int, bool, error) {
+func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer, target ChannelSearchTarget, offset int) ([]ChannelResource, int, bool, error) {
 	id, err := strconv.ParseInt(channel.ID, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, offset, false, ErrInput
 	}
-	response, err := api.MessagesSearch(ctx, &tg.MessagesSearchRequest{Peer: &tg.InputPeerChannel{ChannelID: id, AccessHash: channel.AccessHash}, Q: query, Filter: &tg.InputMessagesFilterEmpty{}, OffsetID: offset, Limit: channelSearchPageSize})
+	response, err := api.MessagesSearch(ctx, &tg.MessagesSearchRequest{Peer: &tg.InputPeerChannel{ChannelID: id, AccessHash: channel.AccessHash}, Q: target.Title, Filter: &tg.InputMessagesFilterEmpty{}, OffsetID: offset, Limit: channelSearchPageSize})
 	if err != nil {
 		return nil, offset, false, err
 	}
@@ -396,7 +398,7 @@ func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer,
 		if last == 0 || message.ID < last {
 			last = message.ID
 		}
-		if item, ok := channelMessage(message, channel.Channel, query); ok {
+		if item, ok := channelMessageForTarget(message, channel.Channel, target); ok {
 			items = append(items, item)
 		}
 	}
@@ -417,38 +419,92 @@ var channelURLPattern = regexp.MustCompile(`(?i)(?:https?://[^\s<>"\x{3000}]+|ed
 var channelUsernamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{3,31}$`)
 
 func channelMessage(message *tg.Message, channel Channel, query string) (ChannelResource, bool) {
+	return channelMessageForTarget(message, channel, ChannelSearchTarget{Title: query})
+}
+
+func channelMessageForTarget(message *tg.Message, channel Channel, target ChannelSearchTarget) (ChannelResource, bool) {
+	mediaSearch := target.Kind != ""
+	var post channelPostMatch
+	if mediaSearch {
+		post = channelMatchPost(message, target)
+	}
 	links := make([]ChannelLink, 0)
 	sources := make([]ChannelSource, 0, 1)
 	seen := make(map[string]bool)
-	add := func(raw string) {
-		if source, ok := channelTelegraphSource(raw); ok && !seen[source.URL] && len(sources) < 4 {
+	originalLinks := make(map[string]bool)
+	shareCount, shareIndex := 0, -1
+	matchedPost := post.matched && !post.collection
+
+	add := func(raw, label string, start, end int) {
+		if source, ok := channelTelegraphSource(raw); ok {
+			if seen[source.URL] || len(sources) >= 4 {
+				return
+			}
+			if mediaSearch {
+				switch {
+				case post.collection:
+					if !channelCollectionSourceMatches(message.Message, label, start, end, target) {
+						return
+					}
+				case !matchedPost && (post.conflict || post.title != ""):
+					return
+				}
+			}
 			seen[source.URL] = true
 			sources = append(sources, source)
+			return
 		}
-		value, kind := shareLink(raw), "115"
-		if value == "" && strings.HasPrefix(strings.ToLower(raw), "ed2k://") {
-			if _, err := channelED2KIdentity(raw); err == nil {
-				value, kind = raw, "ed2k"
+		if value := shareLink(raw); value != "" {
+			if !originalLinks[value] {
+				originalLinks[value] = true
+				shareCount++
+			}
+			if seen[value] || (mediaSearch && !matchedPost) {
+				return
+			}
+			seen[value] = true
+			shareIndex = len(links)
+			links = append(links, ChannelLink{Type: "115", URL: value})
+			return
+		}
+		if seen[raw] || !strings.HasPrefix(strings.ToLower(raw), "ed2k://") {
+			return
+		}
+		file, err := channelED2KIdentity(raw)
+		if err != nil {
+			return
+		}
+		originalLinks[raw] = true
+		if mediaSearch {
+			matched, hasEvidence := channelMatchFile(file.Name, target)
+			if !matched && (hasEvidence || !matchedPost) {
+				return
 			}
 		}
-		if value != "" && !seen[value] {
-			seen[value] = true
-			links = append(links, ChannelLink{Type: kind, URL: value})
-		}
+		seen[raw] = true
+		links = append(links, ChannelLink{Type: "ed2k", URL: raw, File: file})
 	}
-	for _, raw := range channelURLPattern.FindAllString(message.Message, -1) {
-		add(raw)
+	for _, span := range channelURLPattern.FindAllStringIndex(message.Message, -1) {
+		add(message.Message[span[0]:span[1]], "", span[0], span[1])
 	}
 	for _, raw := range message.Entities {
 		if entity, ok := raw.(*tg.MessageEntityTextURL); ok {
-			add(entity.URL)
+			start, end, label := -1, -1, ""
+			if mediaSearch && post.collection && entity.Length > 0 {
+				start = channelTextByteOffset(message.Message, entity.Offset)
+				end = channelTextByteOffset(message.Message, entity.Offset+entity.Length)
+				if start >= 0 && end > start {
+					label = message.Message[start:end]
+				}
+			}
+			add(entity.URL, label, start, end)
 		}
 	}
 	if markup, ok := message.ReplyMarkup.(*tg.ReplyInlineMarkup); ok {
 		for _, row := range markup.Rows {
 			for _, raw := range row.Buttons {
 				if button, ok := raw.(*tg.KeyboardButtonURL); ok {
-					add(button.URL)
+					add(button.URL, button.Text, -1, -1)
 				}
 			}
 		}
@@ -456,23 +512,54 @@ func channelMessage(message *tg.Message, channel Channel, query string) (Channel
 	if len(links) == 0 && len(sources) == 0 {
 		return ChannelResource{}, false
 	}
-	if query != "" && !channelRelevant(message.Message, links, query) {
+	if !mediaSearch && target.Title != "" && !channelRelevant(message.Message, links, target.Title) {
 		return ChannelResource{}, false
 	}
-	// Only one share can safely inherit a separate password from the message.
-	shareCount, shareIndex := 0, 0
-	for i, link := range links {
-		if link.Type == "115" {
-			shareCount++
-			shareIndex = i
-		}
-	}
-	if shareCount == 1 {
+	// 使用原帖的分享数判断提取码归属，避免过滤后把多条分享误作单条。
+	if shareCount == 1 && shareIndex >= 0 {
 		links[shareIndex].URL = shareWithPassword(links[shareIndex].URL, message.Message)
 	}
+	title, metadataTitle, metadataText := post.title, post.title, message.Message
+	switch {
+	case !mediaSearch:
+		title = channelLegacyTitle(message.Message, target.Title)
+		metadataTitle = title
+	case !matchedPost:
+		title, metadataTitle, metadataText = target.Title, "", ""
+		if len(links) == 0 && !post.collection {
+			title = "频道资源"
+		}
+		if len(links) == 1 && links[0].File != nil {
+			title = links[0].File.Name
+		}
+	case len(originalLinks) != len(links):
+		// 部分链接被排除后，原帖规格与体积可能属于被排除的文件。
+		metadataTitle, metadataText = "", ""
+	}
+	if title == "" {
+		title = target.Title
+	}
+	if runes := []rune(title); len(runes) > 240 {
+		if metadataTitle == title {
+			metadataTitle = string(runes[:240])
+		}
+		title = string(runes[:240])
+	}
+	metadata := channelMetadata(metadataTitle, metadataText, links)
+	if !mediaSearch {
+		title = channelDisplayTitle(title, metadata)
+	}
+	path := "c/" + channel.ID
+	if channelUsernamePattern.MatchString(channel.Username) {
+		path = channel.Username
+	}
+	return ChannelResource{ID: channel.ID + ":" + strconv.Itoa(message.ID), Title: title, Text: message.Message, Channel: channel, SourceURL: "https://t.me/" + path + "/" + strconv.Itoa(message.ID), PostedAt: time.Unix(int64(message.Date), 0).UTC(), Links: links, Metadata: metadata, Sources: sources}, true
+}
+
+func channelLegacyTitle(text, query string) string {
 	title := "频道资源"
 	queryKey := channelTextKey(query)
-	for _, line := range strings.Split(message.Message, "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" && !strings.HasPrefix(strings.ToLower(line), "http") && !strings.HasPrefix(strings.ToLower(line), "ed2k:") {
 			if title == "频道资源" {
@@ -484,14 +571,44 @@ func channelMessage(message *tg.Message, channel Channel, query string) (Channel
 			}
 		}
 	}
-	if runes := []rune(title); len(runes) > 240 {
-		title = string(runes[:240])
+	return title
+}
+
+// 合集不能以整帖命中给所有条目授权，只有链接自己的标题或紧邻的小标题可以作为证据。
+func channelCollectionSourceMatches(text, label string, start, end int, target ChannelSearchTarget) bool {
+	if !channelGenericSourceLabel(label) {
+		return channelMatchSourceLabel(label, target)
 	}
-	metadata := channelMetadata(title, message.Message, links)
-	title = channelDisplayTitle(title, metadata)
-	path := "c/" + channel.ID
-	if channelUsernamePattern.MatchString(channel.Username) {
-		path = channel.Username
+	if start < 0 || end <= start || end > len(text) {
+		return false
 	}
-	return ChannelResource{ID: channel.ID + ":" + strconv.Itoa(message.ID), Title: title, Text: message.Message, Channel: channel, SourceURL: "https://t.me/" + path + "/" + strconv.Itoa(message.ID), PostedAt: time.Unix(int64(message.Date), 0).UTC(), Links: links, Metadata: metadata, Sources: sources}, true
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	lineEnd := len(text)
+	if next := strings.IndexByte(text[end:], '\n'); next >= 0 {
+		lineEnd = end + next
+	}
+	before, after := text[lineStart:start], text[end:lineEnd]
+	earlier := channelURLPattern.FindAllStringIndex(before, -1)
+	if len(earlier) > 0 {
+		before = before[earlier[len(earlier)-1][1]:]
+	}
+	if !channelGenericSourceLabel(before) {
+		return channelMatchSourceLabel(before, target)
+	}
+	if len(earlier) == 0 && !channelURLPattern.MatchString(after) && !channelGenericSourceLabel(after) {
+		return channelMatchSourceLabel(after, target)
+	}
+	previous := strings.TrimRight(text[:lineStart], " \t\r\n")
+	previous = previous[strings.LastIndexByte(previous, '\n')+1:]
+	// 链接列表只允许紧邻的独立标题作为证据，作品枚举或上一条链接不能替下一条背书。
+	return len(earlier) == 0 && !channelURLPattern.MatchString(after) && !channelURLPattern.MatchString(previous) &&
+		!strings.HasPrefix(channelTextKey(previous), "包含影片") && channelMatchSourceLabel(previous, target)
+}
+
+func channelGenericSourceLabel(text string) bool {
+	switch channelTextKey(text) {
+	case "", "链接", "清单", "查看", "查看清单", "点击跳转", "文件清单", "文件列表", "ed2k链接", "资源链接", "telegraph":
+		return true
+	}
+	return false
 }

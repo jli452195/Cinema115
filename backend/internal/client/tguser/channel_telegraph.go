@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"strm115/backend/internal/mediafacts"
 	"strm115/backend/internal/netproxy"
 )
 
@@ -61,7 +60,7 @@ var telegraphPathPattern = regexp.MustCompile(`^[\pL\pN_.-]{1,256}$`)
 var telegraphTMDBID = regexp.MustCompile(`(?i)\{?tmdb(?:id)?\s*[-=:：]\s*([0-9]+)\}?`)
 var telegraphTMDBURL = regexp.MustCompile(`(?i)^https?://(?:www\.)?themoviedb\.org/(movie|tv)/([0-9]+)(?:[/?#-]|$)`)
 var telegraphED2K = regexp.MustCompile(`(?i)ed2k://\|file\|[^\r\n<>]+?\|/`)
-var telegraphTitleYear = regexp.MustCompile(`\s*[(（]\s*(?:19|20)[0-9]{2}\s*[)）]\s*$`)
+var telegraphTitleYear = regexp.MustCompile(`\s*[(（]\s*((?:19|20)[0-9]{2})\s*[)）]\s*$`)
 var telegraphTitleProgress = regexp.MustCompile(`\s+(?:全\s*[0-9]{1,5}\s*集(?:\s+·\s+S[0-9]{1,2}E[0-9]{1,5}-E[0-9]{1,5})?|更新至\s*(?:第\s*)?[0-9]{1,5}\s*集)\s*$`)
 
 func channelTelegraphSource(raw string) (ChannelSource, bool) {
@@ -123,8 +122,8 @@ func (c *Client) ResolveChannelSource(ctx context.Context, resourceID, sourceID 
 	if err != nil || id == 0 {
 		return ChannelSourceResult{}, ErrInput
 	}
-	// 请求只声明作品键，片名必须从同作品的有效服务端搜索上下文读取。
-	target.TMDBID, target.Title = strconv.FormatUint(id, 10), ""
+	// 请求只声明作品键，片名和年份从同作品的有效服务端搜索读取。
+	target = ChannelSearchTarget{Kind: target.Kind, TMDBID: strconv.FormatUint(id, 10)}
 	release, err := c.read(ctx)
 	if err != nil {
 		return ChannelSourceResult{}, err
@@ -140,7 +139,8 @@ func (c *Client) ResolveChannelSource(ctx context.Context, resourceID, sourceID 
 		c.mu.Unlock()
 		return ChannelSourceResult{}, err
 	}
-	key := strconv.FormatInt(scope.ownerID, 10) + "/" + scope.fingerprint + "/" + scope.source.ID + "/" + scope.target.Kind + "/" + scope.target.TMDBID + "/" + scope.target.Title
+	key := fmt.Sprintf("%d/%s/%s/%s/%s/%q/%q/%d", scope.ownerID, scope.fingerprint, scope.source.ID,
+		scope.target.Kind, scope.target.TMDBID, scope.target.Title, scope.target.OriginalTitle, scope.target.Year)
 	for id, entry := range c.telegraphCache {
 		if !time.Now().Before(entry.expires) {
 			delete(c.telegraphCache, id)
@@ -564,24 +564,16 @@ func readTelegraphBlock(node telegraphNode) telegraphBlock {
 }
 
 func telegraphTitleMatches(title string, target ChannelSearchTarget) bool {
-	if target.TMDBID != "" {
-		ids := telegraphTMDBID.FindAllStringSubmatch(title, -1)
-		if len(ids) > 0 {
-			for _, match := range ids {
-				if match[1] != target.TMDBID {
-					return false
-				}
-			}
-		}
+	if channelMatchBareTMDBConflict(title, target) {
+		return false
 	}
 	// TMDB 数字没有媒体类型信息；即使数字相同，也须匹配页面声明的片名。
 	name := strings.TrimSpace(telegraphTMDBID.ReplaceAllString(title, ""))
-	name = telegraphTitleYear.ReplaceAllString(name, "")
-	key := mediafacts.NameKey(target.Title)
-	if key == "" {
+	name, year := splitTelegraphTitleYear(name)
+	if !channelYearMatches(year, target) {
 		return false
 	}
-	if mediafacts.NameKey(name) == key {
+	if channelNameMatches(name, target) {
 		return true
 	}
 	if target.Kind != "tv" {
@@ -592,11 +584,20 @@ func telegraphTitleMatches(title string, target ChannelSearchTarget) bool {
 	if trimmed == name {
 		return false
 	}
-	trimmed = telegraphTitleYear.ReplaceAllString(trimmed, "")
-	return mediafacts.NameKey(trimmed) == key
+	trimmed, year = splitTelegraphTitleYear(trimmed)
+	return channelYearMatches(year, target) && channelNameMatches(trimmed, target)
+}
+
+func splitTelegraphTitleYear(name string) (string, int) {
+	match := telegraphTitleYear.FindStringSubmatchIndex(name)
+	if match == nil {
+		return name, 0
+	}
+	year, _ := strconv.Atoi(name[match[2]:match[3]])
+	return name[:match[0]], year
 }
 
 func telegraphTMDBLinkConflicts(href string, target ChannelSearchTarget) bool {
-	match := telegraphTMDBURL.FindStringSubmatch(href)
-	return match != nil && target.TMDBID != "" && (!strings.EqualFold(match[1], target.Kind) || match[2] != target.TMDBID)
+	_, conflict := channelMatchTMDBURL(href, target)
+	return conflict
 }

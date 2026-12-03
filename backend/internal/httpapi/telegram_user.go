@@ -10,10 +10,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/tguser"
+	"strm115/backend/internal/client/tmdb"
 	"strm115/backend/internal/service"
 )
 
-func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb TMDBReader, sinks ...*service.GenerationLogs) {
+func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbReader TMDBReader, sinks ...*service.GenerationLogs) {
 	group := admin.Group("/telegram-user")
 	if len(sinks) > 0 {
 		actions := make(map[string]string)
@@ -158,24 +159,24 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb T
 		TMDBID  string `json:"tmdbId"`
 		Refresh bool   `json:"refresh"`
 	}
-	loadSearchTitle := func(c *gin.Context, input searchInput) (string, bool) {
+	loadSearchDetails := func(c *gin.Context, input searchInput) *tmdb.Detail {
 		if input.Kind != "movie" && input.Kind != "tv" {
 			fail(c, tguser.ErrInput)
-			return "", false
+			return nil
 		}
 		id, err := strconv.Atoi(input.TMDBID)
 		if err != nil || id < 1 {
 			fail(c, tguser.ErrInput)
-			return "", false
+			return nil
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 		defer cancel()
-		detail, err := tmdb.Details(ctx, input.Kind, id)
+		detail, err := tmdbReader.Details(ctx, input.Kind, id)
 		if err != nil {
 			tmdbError(c, err)
-			return "", false
+			return nil
 		}
-		return detail.Title, true
+		return detail
 	}
 	setSearchSummary := func(c *gin.Context, input searchInput, result tguser.SearchResult) {
 		summary := fmt.Sprintf("%s/%s，资源 %d 项、链接 %d 条", input.Kind, input.TMDBID, len(result.Items), len(result.Links))
@@ -197,13 +198,18 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb T
 			fail(c, tguser.ErrInput)
 			return
 		}
-		title, ok := loadSearchTitle(c, input.searchInput)
-		if !ok {
+		detail := loadSearchDetails(c, input.searchInput)
+		if detail == nil {
 			return
 		}
+		year := 0
+		if date, err := time.Parse(time.DateOnly, detail.Date); err == nil {
+			year = date.Year()
+		}
+		target := tguser.ChannelSearchTarget{Title: detail.Title, OriginalTitle: detail.OriginalTitle, Year: year, Kind: input.Kind, TMDBID: input.TMDBID}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 35*time.Second)
 		defer cancel()
-		result, err := account.SearchChannelsForMedia(ctx, tguser.ChannelSearchTarget{Title: title, Kind: input.Kind, TMDBID: input.TMDBID}, input.Cursor, input.Refresh)
+		result, err := account.SearchChannelsForMedia(ctx, target, input.Cursor, input.Refresh)
 		if err != nil {
 			fail(c, err)
 			return
@@ -253,13 +259,13 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb T
 			return
 		}
 		// 只发送服务端 TMDB 条目的中文标题，前端不能传任意 Bot 命令。
-		title, ok := loadSearchTitle(c, input)
-		if !ok {
+		detail := loadSearchDetails(c, input)
+		if detail == nil {
 			return
 		}
 		searchCtx, stop := context.WithTimeout(c.Request.Context(), 110*time.Second)
 		defer stop()
-		result, err := account.Search(searchCtx, title, input.Refresh)
+		result, err := account.Search(searchCtx, detail.Title, input.Refresh)
 		if err != nil {
 			fail(c, err)
 			return
@@ -273,8 +279,8 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb T
 			fail(c, tguser.ErrInput)
 			return
 		}
-		title, ok := loadSearchTitle(c, input)
-		if !ok {
+		detail := loadSearchDetails(c, input)
+		if detail == nil {
 			return
 		}
 		flusher, ok := c.Writer.(http.Flusher)
@@ -294,7 +300,7 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdb T
 			c.SSEvent("result", gin.H{"complete": complete, "result": result})
 			flusher.Flush()
 		}
-		result, err := account.SearchWithProgress(searchCtx, title, input.Refresh, func(update tguser.SearchResult) {
+		result, err := account.SearchWithProgress(searchCtx, detail.Title, input.Refresh, func(update tguser.SearchResult) {
 			push(update, false)
 		}, func(progress tguser.SearchProgress) {
 			c.SSEvent("status", progress)
