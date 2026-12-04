@@ -1,4 +1,5 @@
 import { ed2kDate, ed2kLinks, ed2kRequestID, ed2kSize } from './ed2kSTRM'
+import { STRM_ROOT, strmDirectoryName } from './strmDirectory'
 import type {
   ED2KShareBatchStatus,
   ED2KShareBatchSummary,
@@ -6,6 +7,10 @@ import type {
 } from '../types/ed2kShare'
 
 export { ed2kDate, ed2kLinks, ed2kRequestID, ed2kSize }
+
+export function ed2kShareOutputDirectoryLabel(path: string): string {
+  return path === STRM_ROOT ? strmDirectoryName(path) : path || '默认目录'
+}
 
 export const ED2K_SHARE_PAGE_SIZE = 20
 export const ED2K_SHARE_POLL_INTERVAL_MS = 5000

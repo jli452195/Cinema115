@@ -6,7 +6,7 @@ import P115ActionDialog from '../components/P115ActionDialog.vue'
 import ED2KShareHistorySection from '../components/ed2k-share/ED2KShareHistorySection.vue'
 import ED2KShareSubmitCard from '../components/ed2k-share/ED2KShareSubmitCard.vue'
 import { useED2KShare } from '../composables/useED2KShare'
-import { ed2kShareExcludedOnPublishReady } from '../utils/ed2kShare'
+import { ed2kShareExcludedOnPublishReady, ed2kShareOutputDirectoryLabel } from '../utils/ed2kShare'
 
 const props = defineProps<{
   token: string
@@ -69,48 +69,23 @@ const publishDialogSubmitting = computed(() =>
 <template>
   <ManagementLayout
     title="ED2K 转 115 分享"
-    description="粘贴 ED2K 链接创建单个 115 分享，并为每个有效文件生成 .strm。"
+    description="每批创建一个 115 分享，并为每个有效文件生成 STRM。"
+    content-class="max-w-[1200px]"
     :parent="{ label: '115 网盘', to: '/115' }"
     @logout="emit('logout')"
   >
-    <template #actions>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-        :disabled="loading || refreshing"
-        @click="initialized ? refresh() : loadInitial()"
-      >
-        <!-- Tabler: refresh -->
-        <svg
-          class="h-4 w-4"
-          :class="{ 'animate-spin': loading || refreshing }"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.8"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" />
-          <path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" />
-        </svg>
-        <span>{{ refreshing ? '刷新中…' : '刷新状态' }}</span>
-      </button>
-    </template>
-
-    <div class="space-y-4">
+    <div class="space-y-5">
       <!-- 全局错误提示 -->
       <div
         v-if="error"
         role="alert"
-        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-800/80 dark:bg-red-950/50 dark:text-red-300"
+        class="share-page-error flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-3 text-sm"
       >
         <span>{{ error }}</span>
         <button
           v-if="!initialized"
           type="button"
-          class="rounded-md border border-red-200 bg-white/80 px-2.5 py-1 text-xs font-medium text-red-700 transition hover:bg-white dark:border-red-700 dark:bg-slate-900 dark:text-red-300"
+          class="share-page-feedback-action rounded-lg px-3 py-1.5 text-xs font-medium"
           :disabled="loading"
           @click="loadInitial"
         >
@@ -122,7 +97,7 @@ const publishDialogSubmitting = computed(() =>
       <p
         v-if="notice"
         role="status"
-        class="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/40 dark:text-emerald-300"
+        class="share-page-notice rounded-xl px-4 py-3 text-sm"
       >
         {{ notice }}
       </p>
@@ -132,13 +107,12 @@ const publishDialogSubmitting = computed(() =>
         v-if="initialized && !ready"
         role="region"
         aria-label="配置未就绪提醒"
-        class="rounded-2xl border border-amber-200 bg-amber-50/90 p-4 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200"
+        class="share-page-setup rounded-xl p-4 text-sm"
       >
-        <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div class="flex min-w-0 flex-1 items-start gap-2">
-            <!-- Tabler: alert-triangle -->
             <svg
-              class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+              class="mt-0.5 h-4 w-4 shrink-0"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -152,9 +126,9 @@ const publishDialogSubmitting = computed(() =>
               <path d="M12 16h.01" />
             </svg>
             <div class="min-w-0 space-y-1">
-              <p class="font-medium">当前尚未完成 ED2K 转 115 分享前置配置</p>
-              <p class="text-amber-800/90 dark:text-amber-200/90">
-                {{ setupMessage || '请先在 115 助手登录账号，并在 115 分享 STRM 完成默认输出目录等相关设置。' }}
+              <p class="font-medium">分享配置未就绪</p>
+              <p>
+                {{ setupMessage || '请在 115 助手登录主账号，并完成 115 分享 STRM 设置。' }}
               </p>
             </div>
           </div>
@@ -162,13 +136,13 @@ const publishDialogSubmitting = computed(() =>
           <div class="flex shrink-0 flex-wrap items-center gap-2">
             <RouterLink
               to="/115/share"
-              class="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-slate-800"
+              class="share-page-feedback-action rounded-lg px-3 py-1.5 text-xs font-medium"
             >
               前往 115 分享 STRM
             </RouterLink>
             <RouterLink
               to="/helper115"
-              class="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-slate-800"
+              class="share-page-feedback-action rounded-lg px-3 py-1.5 text-xs font-medium"
             >
               前往 115 助手
             </RouterLink>
@@ -180,7 +154,7 @@ const publishDialogSubmitting = computed(() =>
       <p
         v-if="loading && !initialized"
         role="status"
-        class="rounded-2xl border border-slate-200 bg-white py-10 text-center text-xs text-slate-500 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400"
+        class="share-page-loading rounded-2xl py-10 text-center text-sm"
       >
         正在读取 ED2K 转 115 分享配置与历史批次…
       </p>
@@ -239,7 +213,7 @@ const publishDialogSubmitting = computed(() =>
           其余 <strong>{{ publishDialogExcludedCount }}</strong> 条未就绪条目将被排除。STRM 写入成功后回收分享目录；离线暂存目录会等剩余任务结束后回收。
         </p>
         <p class="break-all text-[11px] text-slate-500 dark:text-slate-400">
-          输出目录：{{ publishDialogTask.outputDir || '默认目录' }}
+          输出目录：{{ ed2kShareOutputDirectoryLabel(publishDialogTask.outputDir) }}
         </p>
       </div>
 
@@ -277,3 +251,39 @@ const publishDialogSubmitting = computed(() =>
     </P115ActionDialog>
   </ManagementLayout>
 </template>
+
+<style scoped>
+.share-page-error {
+  background: rgb(var(--status-danger-surface));
+  color: rgb(var(--status-danger));
+}
+
+.share-page-notice {
+  background: rgb(var(--status-success-surface));
+  color: rgb(var(--status-success));
+}
+
+.share-page-setup {
+  background: rgb(var(--status-warning-surface));
+  color: rgb(var(--status-warning));
+}
+
+.share-page-feedback-action {
+  color: inherit;
+  background: rgb(var(--surface-card));
+}
+
+.share-page-feedback-action:hover:not(:disabled) {
+  background: rgb(var(--surface-hover));
+}
+
+.share-page-feedback-action:focus-visible {
+  outline: 2px solid rgb(var(--focus));
+  outline-offset: 2px;
+}
+
+.share-page-loading {
+  color: rgb(var(--content-secondary));
+  background: rgb(var(--surface-card));
+}
+</style>

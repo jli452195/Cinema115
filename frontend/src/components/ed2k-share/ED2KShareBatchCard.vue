@@ -1,20 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, useId } from 'vue'
+import { IconCheck, IconChevronDown, IconCopy, IconExternalLink, IconLoader2, IconRefresh } from '@tabler/icons-vue'
 import { copyText } from '../../utils/clipboard'
-import {
-  ed2kDate,
-  ed2kShareBatchStatusLabel,
-  ed2kShareBatchStatusTone,
-  ed2kShareItemStatusLabel,
-  ed2kShareItemStatusTone,
-  ed2kSize,
-  isED2KShareBatchActive,
-} from '../../utils/ed2kShare'
+import { ed2kDate, ed2kShareBatchStatusLabel, ed2kShareBatchStatusTone, ed2kShareOutputDirectoryLabel } from '../../utils/ed2kShare'
 import type {
   ED2KShareBatchDetail,
   ED2KShareBatchSummary,
   ED2KShareTaskBusyAction,
 } from '../../types/ed2kShare'
+import P115SidePanel from '../P115SidePanel.vue'
+import ED2KShareFileList from './ED2KShareFileList.vue'
 
 const props = defineProps<{
   batch: ED2KShareBatchSummary
@@ -32,385 +27,226 @@ const emit = defineEmits<{
   (e: 'publish-ready', batch: ED2KShareBatchSummary): void
 }>()
 
-const copied = ref(false)
-const copyFailed = ref(false)
-let copyTimer: ReturnType<typeof setTimeout> | null = null
+const previewLimit = 4
+const detailID = useId()
+const allFilesOpen = ref(false)
+const copyResult = ref<'success' | 'error'>()
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+const statusDotClass = computed(() => {
+  if (props.batch.status === 'queued') return 'bg-content-secondary'
+  const tones = {
+    info: 'bg-action-link',
+    warning: 'bg-status-warning',
+    success: 'bg-status-success',
+  }
+  return tones[ed2kShareBatchStatusTone(props.batch.status)]
+})
+
+const previewItems = computed(() => {
+  const items = props.detail?.items ?? []
+  if (items.length <= previewLimit) return items
+
+  // 预览优先展示失败和排除项，完整列表仍沿用原始条目顺序。
+  const needsAttention = items.filter(item => item.status === 'failed' || item.status === 'excluded')
+  const otherItems = items.filter(item => item.status !== 'failed' && item.status !== 'excluded')
+  return [...needsAttention, ...otherItems].slice(0, previewLimit)
+})
 
 async function copyShareUrl() {
   if (!props.batch.shareUrl) return
-  const ok = await copyText(props.batch.shareUrl).then(() => true, () => false)
-  copied.value = ok
-  copyFailed.value = !ok
-  if (copyTimer) clearTimeout(copyTimer)
-  copyTimer = setTimeout(() => {
-    copied.value = false
-    copyFailed.value = false
-    copyTimer = null
-  }, 2000)
-}
-
-onBeforeUnmount(() => {
-  if (copyTimer) clearTimeout(copyTimer)
-})
-
-function batchBadgeClass(status: ED2KShareBatchSummary['status']): string {
-  const tone = ed2kShareBatchStatusTone(status)
-  if (tone === 'success') {
-    return 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800/80'
-  }
-  if (tone === 'warning') {
-    return 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:ring-amber-800/80'
-  }
-  return 'bg-blue-50 text-blue-700 ring-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:ring-blue-800/80'
-}
-
-function itemBadgeClass(status: ED2KShareBatchDetail['items'][number]['status']): string {
-  const tone = ed2kShareItemStatusTone(status)
-  switch (tone) {
-    case 'success':
-      return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-    case 'danger':
-      return 'bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300'
-    case 'muted':
-      return 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-    case 'info':
-      return 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
-    default:
-      return 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+  copyResult.value = await copyText(props.batch.shareUrl).then(() => 'success', () => 'error')
+  clearTimeout(copyTimer)
+  if (copyResult.value === 'success') {
+    copyTimer = setTimeout(() => { copyResult.value = undefined }, 2000)
   }
 }
+
+onBeforeUnmount(() => clearTimeout(copyTimer))
 </script>
 
 <template>
-  <article
-    class="rounded-xl border border-slate-200 bg-white transition hover:border-slate-300 dark:border-slate-700/90 dark:bg-slate-900 dark:hover:border-slate-600"
-  >
-    <div class="p-3.5 sm:p-4">
-      <!-- 顶部：状态、批次标识、核心计数与操作按钮 -->
-      <div class="flex flex-wrap items-start justify-between gap-2.5">
-        <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <span
-              class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset"
-              :class="batchBadgeClass(batch.status)"
-            >
-              <!-- 活跃状态展示旋转加载图标 -->
-              <svg
-                v-if="isED2KShareBatchActive(batch.status)"
-                class="h-3 w-3 animate-spin"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M12 3a9 9 0 1 0 9 9" />
-              </svg>
-              <span>{{ ed2kShareBatchStatusLabel(batch.status) }}</span>
-            </span>
-
-            <span class="font-mono text-xs text-slate-500 dark:text-slate-400" :title="batch.id">
-              #{{ batch.id }}
-            </span>
-
-          </div>
-
-          <!-- 紧凑统计指标行 -->
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-            <span>
-              就绪/总数：<strong class="font-semibold text-slate-900 dark:text-slate-100">{{ batch.readyCount }} / {{ batch.total }}</strong>
-            </span>
-            <span
-              :class="batch.failedCount > 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'"
-            >
-              失败：<strong>{{ batch.failedCount }}</strong>
-            </span>
-            <span class="text-slate-500 dark:text-slate-400">
-              排除：<strong>{{ batch.excludedCount }}</strong>
-            </span>
-            <span
-              :class="batch.written > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'"
-            >
-              已写入：<strong>{{ batch.written }}</strong>
-            </span>
-          </div>
-
-          <!-- 目录与时间元数据 -->
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-            <span class="inline-flex min-w-0 items-center gap-1" :title="batch.outputDir">
-              <!-- Tabler: folder -->
-              <svg
-                class="h-3.5 w-3.5 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2" />
-              </svg>
-              <span class="truncate">{{ batch.outputDir || '默认目录' }}</span>
-            </span>
-            <span>创建：{{ ed2kDate(batch.createdAt) }}</span>
-            <span>更新：{{ ed2kDate(batch.updatedAt) }}</span>
-          </div>
-        </div>
-
-        <!-- 批次动作区：严格由 canRetry / canPublishReady 控制 -->
-        <div class="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
-          <button
-            v-if="batch.canRetry"
-            type="button"
-            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            :disabled="Boolean(busyAction)"
-            :title="batch.shareUrl ? '重试将复用已有分享链接' : '重试当前批次'"
-            @click="emit('retry', batch)"
-          >
-            <!-- Tabler: refresh -->
-            <svg
-              class="h-3.5 w-3.5"
-              :class="{ 'animate-spin': busyAction === 'retry' }"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" />
-              <path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" />
-            </svg>
-            <span>{{ busyAction === 'retry' ? '重试中…' : '重试' }}</span>
-          </button>
-
-          <button
-            v-if="batch.canPublishReady"
-            type="button"
-            class="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
-            :disabled="Boolean(busyAction)"
-            @click="emit('publish-ready', batch)"
-          >
-            <!-- Tabler: share -->
-            <svg
-              class="h-3.5 w-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M6 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
-              <path d="M18 6m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
-              <path d="M18 18m-3 0a3 3 0 1 0 6 0a3 3 0 1 0 -6 0" />
-              <path d="M8.7 10.7l6.6 -3.4" />
-              <path d="M8.7 13.3l6.6 3.4" />
-            </svg>
-            <span>
-              {{ busyAction === 'publish-ready' ? '提交中…' : `只分享已就绪 ${batch.readyCount} 条` }}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-800"
-            :aria-expanded="expanded"
-            @click="emit('toggle-expand', batch.id)"
-          >
-            <span>{{ expanded ? '收起明细' : '展开明细' }}</span>
-            <!-- Tabler: chevron-down -->
-            <svg
-              class="h-3.5 w-3.5 transition-transform"
-              :class="{ 'rotate-180': expanded }"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M6 9l6 6l6 -6" />
-            </svg>
-          </button>
+  <article class="min-w-0 px-4 py-3.5 sm:px-5">
+    <header class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+      <div class="min-w-0">
+        <h3 class="text-sm font-semibold text-content-primary">{{ batch.total }} 个文件</h3>
+        <div class="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-xs leading-5 text-content-secondary">
+          <time :datetime="batch.createdAt">{{ ed2kDate(batch.createdAt) }}</time>
+          <span class="font-mono" :title="batch.id">#{{ batch.id.slice(0, 8) }}</span>
         </div>
       </div>
+      <div class="flex flex-wrap items-center gap-x-2">
+        <span
+          class="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium"
+          :class="batch.status === 'attention' ? 'text-status-warning' : 'text-content-primary'"
+        >
+          <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="statusDotClass" aria-hidden="true"></span>
+          {{ ed2kShareBatchStatusLabel(batch.status) }}
+        </span>
+        <button
+          type="button"
+          class="batch-action -mr-2"
+          :aria-expanded="expanded"
+          :aria-controls="expanded ? detailID : undefined"
+          @click="emit('toggle-expand', batch.id)"
+        >
+          {{ expanded ? '收起明细' : '查看明细' }}
+          <IconChevronDown :size="14" aria-hidden="true" :class="{ 'rotate-180': expanded }" />
+        </button>
+      </div>
+    </header>
 
-      <!-- 后端状态消息 -->
-      <p
-        v-if="batch.message"
-        class="mt-2.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs leading-5 text-slate-700 dark:bg-slate-800/70 dark:text-slate-300"
+    <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs leading-5 text-content-secondary">
+      <span v-if="batch.status !== 'completed'">文件就绪 {{ batch.readyCount }} / {{ batch.total }}</span>
+      <span v-if="batch.written > 0 || batch.status === 'completed'">已写入 {{ batch.written }} 个 STRM</span>
+      <span v-if="batch.failedCount > 0" class="font-medium text-status-danger">失败 {{ batch.failedCount }}</span>
+      <span v-if="batch.excludedCount > 0">已排除 {{ batch.excludedCount }}</span>
+    </div>
+
+    <p
+      v-if="batch.message && batch.status !== 'completed'"
+      class="mt-1 break-words text-xs leading-5"
+      :class="batch.status === 'attention' ? 'text-status-warning' : 'text-content-secondary'"
+    >
+      {{ batch.message }}
+    </p>
+
+    <div v-if="batch.shareUrl" class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+      <span class="shrink-0 text-xs font-medium text-content-primary">115 分享</span>
+      <span
+        class="min-w-0 select-text text-xs text-content-secondary"
+        :class="copyResult === 'error' ? 'basis-full break-all' : 'max-w-[18rem] truncate'"
+        :title="batch.shareUrl"
       >
-        {{ batch.message }}
-      </p>
-
-      <!-- 115 分享链接栏：支持新标签页打开与一键复制 -->
-      <div
-        v-if="batch.shareUrl"
-        class="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800/70"
-      >
-        <div class="flex min-w-0 flex-1 items-center gap-1.5">
-          <!-- Tabler: external-link -->
-          <svg
-            class="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6" />
-            <path d="M11 13l9 -9" />
-            <path d="M15 4h5v5" />
-          </svg>
-          <span class="min-w-0 truncate font-mono" :title="batch.shareUrl">
-            {{ batch.shareUrl }}
-          </span>
-        </div>
-
-        <div class="flex shrink-0 items-center gap-1.5">
-          <a
-            :href="batch.shareUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="rounded-md px-2 py-1 text-[11px] font-medium text-blue-700 transition hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-900/50"
-          >
-            打开
-          </a>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-white px-2 py-1 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
-            @click="copyShareUrl"
-          >
-            <!-- Tabler: check / copy -->
-            <svg
-              v-if="copied"
-              class="h-3 w-3"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M5 12l5 5l10 -10" />
-            </svg>
-            <svg
-              v-else
-              class="h-3 w-3"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z" />
-              <path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" />
-            </svg>
-            <span>{{ copied ? '已复制' : copyFailed ? '复制失败' : '复制链接' }}</span>
-          </button>
-        </div>
+        {{ batch.shareUrl }}
+      </span>
+      <div class="flex shrink-0 items-center gap-0.5">
+        <a :href="batch.shareUrl" target="_blank" rel="noopener noreferrer" class="batch-action">
+          <IconExternalLink :size="14" aria-hidden="true" />
+          打开
+        </a>
+        <button
+          type="button"
+          class="batch-action"
+          :class="{
+            'text-status-success': copyResult === 'success',
+            'text-status-danger': copyResult === 'error',
+          }"
+          @click="copyShareUrl"
+        >
+          <IconCheck v-if="copyResult === 'success'" :size="14" aria-hidden="true" />
+          <IconCopy v-else :size="14" aria-hidden="true" />
+          <span>{{ copyResult === 'success' ? '已复制' : copyResult === 'error' ? '复制失败' : '复制链接' }}</span>
+        </button>
+        <span class="sr-only" role="status">
+          {{ copyResult === 'success' ? '已复制分享链接' : copyResult === 'error' ? '复制失败，可手动选择分享链接' : '' }}
+        </span>
       </div>
     </div>
 
-    <!-- 展开的条目详情区域：按需懒加载 -->
-    <div
-      v-if="expanded"
-      class="border-t border-slate-200 bg-slate-50/70 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/40 sm:px-4"
-    >
-      <div v-if="detailLoading && !detail" class="flex items-center gap-2 py-2 text-xs text-slate-500 dark:text-slate-400">
-        <svg
-          class="h-3.5 w-3.5 animate-spin"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M12 3a9 9 0 1 0 9 9" />
-        </svg>
-        <span>正在加载条目详情…</span>
-      </div>
-
-      <div
-        v-else-if="detailError && !detail"
-        role="alert"
-        class="flex flex-wrap items-center justify-between gap-2 text-xs text-red-600 dark:text-red-400"
+    <div v-if="batch.canRetry || batch.canPublishReady" class="mt-2 flex flex-wrap items-center gap-2">
+      <button
+        v-if="batch.canRetry"
+        type="button"
+        class="batch-action border border-line-default"
+        :disabled="Boolean(busyAction)"
+        :title="batch.shareUrl ? '重试将复用已有分享链接' : '重试当前批次'"
+        @click="emit('retry', batch)"
       >
-        <span>{{ detailError }}</span>
-        <button
-          type="button"
-          class="rounded-md border border-red-200 px-2 py-1 text-[11px] font-medium hover:bg-red-50 dark:border-red-800 dark:hover:bg-red-950/50"
-          @click="emit('reload-detail', batch.id)"
-        >
+        <IconRefresh :size="14" aria-hidden="true" :class="{ 'motion-safe:animate-spin': busyAction === 'retry' }" />
+        {{ busyAction === 'retry' ? '重试中…' : '重试' }}
+      </button>
+      <button
+        v-if="batch.canPublishReady"
+        type="button"
+        class="batch-action batch-action-warning"
+        :disabled="Boolean(busyAction)"
+        @click="emit('publish-ready', batch)"
+      >
+        {{ busyAction === 'publish-ready' ? '提交中…' : '只分享已就绪 ' + batch.readyCount + ' 条' }}
+      </button>
+    </div>
+
+    <div v-if="expanded" :id="detailID" class="mt-3 border-t border-line-default pt-2.5" :aria-busy="detailLoading">
+      <div v-if="detailLoading && !detail" role="status" class="flex items-center gap-2 py-1 text-xs text-content-secondary">
+        <IconLoader2 :size="14" class="motion-safe:animate-spin" aria-hidden="true" />
+        正在加载条目详情…
+      </div>
+      <div v-if="detailError" class="flex flex-wrap items-center gap-x-2 text-xs">
+        <p role="alert" class="min-w-0 [overflow-wrap:anywhere] text-status-danger">{{ detailError }}</p>
+        <button type="button" class="batch-action" :disabled="detailLoading" @click="emit('reload-detail', batch.id)">
           重试加载
         </button>
       </div>
 
-      <template v-else-if="detail">
-        <div class="mb-2 flex items-center justify-between gap-2">
-          <span class="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            文件条目（{{ detail.items.length }}）
-          </span>
-          <button
-            type="button"
-            class="text-[11px] text-slate-500 transition hover:text-slate-700 disabled:opacity-50 dark:text-slate-400 dark:hover:text-slate-200"
-            :disabled="detailLoading"
-            @click="emit('reload-detail', batch.id)"
-          >
-            {{ detailLoading ? '刷新中…' : '刷新明细' }}
-          </button>
-        </div>
-
-        <p v-if="detailError" role="alert" class="mb-2 text-xs text-red-600 dark:text-red-400">
-          {{ detailError }}
-        </p>
-
-        <p v-if="!detail.items.length" class="py-2 text-xs text-slate-500 dark:text-slate-400">
-          当前批次暂无文件条目记录。
-        </p>
-
-        <ul v-else class="divide-y divide-slate-200/80 dark:divide-slate-800">
-          <li
-            v-for="item in detail.items"
-            :key="item.id"
-            class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 py-2 text-xs first:pt-0 last:pb-0"
-          >
-            <div class="min-w-0 flex-1">
-              <p class="break-all font-medium text-slate-800 dark:text-slate-200">
-                {{ item.name }}
-              </p>
-              <p v-if="item.message" class="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                {{ item.message }}
-              </p>
-            </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <span class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {{ ed2kSize(item.size) }}
-              </span>
-              <span
-                class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium"
-                :class="itemBadgeClass(item.status)"
-              >
-                {{ ed2kShareItemStatusLabel(item.status) }}
-              </span>
-            </div>
-          </li>
-        </ul>
+      <template v-if="detail">
+        <ED2KShareFileList v-if="previewItems.length" :items="previewItems" />
+        <p v-else class="py-1 text-xs text-content-secondary">当前批次暂无文件条目记录。</p>
+        <button
+          v-if="detail.items.length > previewLimit"
+          type="button"
+          class="batch-action -ml-2 mt-0.5"
+          aria-haspopup="dialog"
+          @click="allFilesOpen = true"
+        >
+          查看全部 {{ detail.items.length }} 项
+        </button>
       </template>
+
+      <dl class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs leading-5 text-content-secondary">
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+          <dt>批次号</dt>
+          <dd class="select-text break-all font-mono">{{ batch.id }}</dd>
+        </div>
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+          <dt>STRM 输出目录</dt>
+          <dd class="break-all">{{ ed2kShareOutputDirectoryLabel(batch.outputDir) }}</dd>
+        </div>
+        <div class="flex items-baseline gap-x-1.5">
+          <dt>更新于</dt>
+          <dd><time :datetime="batch.updatedAt">{{ ed2kDate(batch.updatedAt) }}</time></dd>
+        </div>
+      </dl>
+      <p v-if="batch.message && batch.status === 'completed'" class="mt-1 break-words text-xs leading-5 text-content-secondary">
+        {{ batch.message }}
+      </p>
     </div>
+
+    <P115SidePanel
+      v-if="allFilesOpen && detail"
+      title="批次文件明细"
+      :description="detail.items.length + ' 个文件 · #' + batch.id.slice(0, 8)"
+      @close="allFilesOpen = false"
+    >
+      <div v-if="detailError" class="mb-2 flex flex-wrap items-center gap-x-2 text-xs">
+        <p role="alert" class="min-w-0 [overflow-wrap:anywhere] text-status-danger">{{ detailError }}</p>
+        <button type="button" class="batch-action" :disabled="detailLoading" @click="emit('reload-detail', batch.id)">
+          重试加载
+        </button>
+      </div>
+      <ED2KShareFileList :items="detail.items" />
+    </P115SidePanel>
   </article>
 </template>
+
+<style scoped>
+.batch-action {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.batch-action:hover:not(:disabled) { background: rgb(var(--surface-hover)); }
+.batch-action:focus-visible { outline: 2px solid rgb(var(--focus)); outline-offset: 2px; }
+.batch-action:disabled { cursor: wait; opacity: .5; }
+.batch-action-warning { background: rgb(var(--status-warning-surface)); color: rgb(var(--status-warning)); }
+.batch-action-warning:hover:not(:disabled) { background: rgb(var(--status-warning) / .12); }
+@media (pointer: coarse) {
+  .batch-action { min-height: 44px; }
+}
+</style>

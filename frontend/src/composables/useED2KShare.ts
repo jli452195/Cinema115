@@ -207,11 +207,12 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
     }
   }
 
-  async function syncExpandedDetails(previousById: Map<string, ED2KShareBatchSummary>) {
+  async function syncExpandedDetails(previousById: Map<string, ED2KShareBatchSummary>, refreshAllExpanded = false) {
     const idsToRefresh = tasks.value
       .filter((task, index) => {
         if (index >= ED2K_SHARE_PAGE_SIZE && isED2KShareBatchActive(task.status)) return true
         if (!expandedIds.value[task.id]) return false
+        if (refreshAllExpanded) return true
         const prev = previousById.get(task.id)
         const cached = detailsById.value[task.id]
         if (!cached) return true
@@ -271,7 +272,7 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
       })
       if (unmounted || epoch !== listEpoch) return
       applyStateResponse(data, 'merge-first-page')
-      await syncExpandedDetails(previousById)
+      await syncExpandedDetails(previousById, true)
     } catch (err) {
       if (unmounted || isED2KShareAbortError(err)) return
       if (isED2KShareUnauthorizedError(err)) onLogout()
