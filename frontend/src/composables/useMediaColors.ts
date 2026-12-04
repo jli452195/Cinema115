@@ -1,19 +1,37 @@
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { argbFromHex, Hct, hexFromArgb, SchemeTonalSpot, sourceColorFromImageBytes } from '@material/material-color-utilities'
 
 const fallbackColor = argbFromHex('#64748b')
 
-/** Keep artwork colors local to the detail view, including both theme modes. */
+/** 海报配色只作用于当前详情页，同时生成深浅主题。 */
 export function useMediaColors(imageURL: () => string) {
   const sourceColor = ref(fallbackColor)
-  watch(imageURL, () => { sourceColor.value = fallbackColor }, { flush: 'sync' })
+  let colorFrame = 0
+  let colorTimer = 0
+  function cancelColorRead() {
+    window.cancelAnimationFrame(colorFrame)
+    window.clearTimeout(colorTimer)
+  }
+  watch(imageURL, url => {
+    cancelColorRead()
+    if (!url) sourceColor.value = fallbackColor
+  }, { flush: 'sync' })
+  onScopeDispose(cancelColorRead)
 
-  function readPosterColors(event: Event) {
-    const image = event.target
-    if (!(image instanceof HTMLImageElement) || !image.naturalWidth ||
-        image.src !== new URL(imageURL(), document.baseURI).href) return
+  function readPosterColors(image: HTMLImageElement) {
+    cancelColorRead()
+    // 先让海报完成绘制，再从已加载图片中取色。
+    colorFrame = window.requestAnimationFrame(() => {
+      colorTimer = window.setTimeout(() => {
+        const expected = imageURL()
+        if (!expected || !image.naturalWidth || (image.currentSrc || image.src) !== expected) return
+        samplePosterColors(image)
+      }, 0)
+    })
+  }
+
+  function samplePosterColors(image: HTMLImageElement) {
     try {
-      // Quantize a small sample of the already loaded poster; no extra request.
       const canvas = document.createElement('canvas')
       canvas.width = 48
       canvas.height = 72
@@ -22,8 +40,7 @@ export function useMediaColors(imageURL: () => string) {
       context.drawImage(image, 0, 0, canvas.width, canvas.height)
       sourceColor.value = sourceColorFromImageBytes(context.getImageData(0, 0, canvas.width, canvas.height).data)
     } catch {
-      // Missing canvas support or cross-origin artwork keeps the default palette.
-      sourceColor.value = fallbackColor
+      // 浏览器不允许取色时沿用当前配色。
     }
   }
 

@@ -1,4 +1,5 @@
 const tmdbImagePattern = /^\/t\/p\/(w185|w300|w342|w500|w1280)\/([A-Za-z0-9_-]+\.(?:jpe?g|png|webp))$/i
+const detailPosterPattern = /^\/api\/tmdb\/image\/w500\/([A-Za-z0-9_-]+\.(?:jpe?g|png|webp))$/i
 
 export function tmdbImageURL(value: string) {
   if (!value || value.startsWith('/api/tmdb/image/')) return value
@@ -10,4 +11,9 @@ export function tmdbImageURL(value: string) {
   } catch {
     return value
   }
+}
+
+export function tmdbDetailPosterThumbnail(url: string): string {
+  const match = url.match(detailPosterPattern)
+  return match ? `/api/tmdb/image/w342/${match[1]}` : ''
 }

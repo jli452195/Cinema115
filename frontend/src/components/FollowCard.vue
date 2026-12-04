@@ -4,15 +4,31 @@ import { RouterLink } from 'vue-router'
 import type { Follow } from '../types/follows'
 import { FOLLOW_STATUS_LABELS, isFollowCaughtUp } from '../types/follows'
 import FollowDialog from './FollowDialog.vue'
+import { loadedMediaDetailPoster, mediaDetailLink } from '../utils/mediaDetailPoster'
 import { tmdbImageURL } from '../utils/tmdbImage'
 
 const props = defineProps<{ item: Follow; admin?: boolean; subscriberCount?: number; busy?: boolean; cancelling?: boolean }>()
 const emit = defineEmits<{ edit: []; cancel: [] }>()
 const failedImage = ref(false)
+const loadedPoster = ref('')
 const noteOpen = ref(false)
 const posterSrc = computed(() => tmdbImageURL(props.item.posterUrl))
-watch(posterSrc, () => { failedImage.value = false })
+watch([() => props.item.kind, () => props.item.tmdbId, posterSrc], () => {
+  failedImage.value = false
+  loadedPoster.value = ''
+}, { flush: 'sync' })
 const path = computed(() => `/${props.item.kind}/${props.item.tmdbId}`)
+const detailLink = computed(() => mediaDetailLink(props.item.kind, props.item.tmdbId, loadedPoster.value))
+
+function onPosterLoad(event: Event) {
+  if (!failedImage.value) loadedPoster.value = loadedMediaDetailPoster(event, posterSrc.value)
+}
+
+function onPosterError() {
+  failedImage.value = true
+  loadedPoster.value = ''
+}
+
 const label = computed(() => {
   const p = props.item.progress
   if (props.admin && props.item.effectiveStatus) return FOLLOW_STATUS_LABELS[props.item.effectiveStatus]
@@ -43,16 +59,16 @@ const dateLabel = computed(() => {
 <template>
   <article class="follow-card relative isolate min-w-0 overflow-hidden rounded-2xl border px-3 pb-1.5 pt-2.5 sm:p-4" data-follow-card>
     <div v-if="posterSrc && !failedImage" class="follow-card-ambient pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-      <img :src="posterSrc" alt="" loading="lazy" referrerpolicy="no-referrer" class="absolute -left-1/4 -top-1/4 h-[150%] w-[150%] object-cover blur-3xl saturate-150" @error="failedImage = true" />
+      <img :src="posterSrc" alt="" loading="lazy" referrerpolicy="no-referrer" class="absolute -left-1/4 -top-1/4 h-[150%] w-[150%] object-cover blur-3xl saturate-150" @error="onPosterError" />
     </div>
     <div class="relative flex h-full min-w-0 flex-col">
       <div class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_1fr] items-start gap-x-2.5 gap-y-1 sm:grid-rows-none sm:gap-3">
-        <RouterLink :to="path" :aria-label="`查看${item.title}`" class="follow-card-poster row-span-2 aspect-[2/3] w-[60px] overflow-hidden rounded-lg bg-slate-100 shadow-sm dark:bg-slate-800 max-[359px]:w-14 sm:row-span-1 sm:h-28 sm:w-[74px]">
-          <img v-if="posterSrc && !failedImage" :src="posterSrc" alt="" loading="lazy" referrerpolicy="no-referrer" class="h-full w-full object-cover" @error="failedImage = true" />
+        <RouterLink :to="detailLink" :aria-label="`查看${item.title}`" class="follow-card-poster row-span-2 aspect-[2/3] w-[60px] overflow-hidden rounded-lg bg-slate-100 shadow-sm dark:bg-slate-800 max-[359px]:w-14 sm:row-span-1 sm:h-28 sm:w-[74px]">
+          <img v-if="posterSrc && !failedImage" :src="posterSrc" alt="" loading="lazy" referrerpolicy="no-referrer" class="h-full w-full object-cover" @load="onPosterLoad" @error="onPosterError" />
           <span v-else class="flex h-full items-center justify-center text-[10px]">暂无海报</span>
         </RouterLink>
         <div class="min-w-0 space-y-1 sm:space-y-2">
-          <RouterLink :to="path" :title="item.title" class="follow-card-title line-clamp-2 text-sm font-semibold leading-5 [overflow-wrap:anywhere]">{{ item.title }}</RouterLink>
+          <RouterLink :to="detailLink" :title="item.title" class="follow-card-title line-clamp-2 text-sm font-semibold leading-5 [overflow-wrap:anywhere]">{{ item.title }}</RouterLink>
           <p class="text-[11px] leading-4">{{ item.kind === 'movie' ? '电影' : '剧集' }} · {{ item.date?.slice(0, 4) || '年份待定' }}<span v-if="admin"> · TMDB {{ item.tmdbId }}</span></p>
           <div class="follow-card-status flex flex-wrap gap-1.5 text-[11px]">
             <span class="follow-status rounded px-2 py-0.5" :class="{ 'is-closed': label === '已关闭', 'is-positive': positive }">{{ label }}</span>
@@ -70,7 +86,7 @@ const dateLabel = computed(() => {
           <button type="button" :disabled="busy" class="follow-card-primary disabled:opacity-40" @click="emit('edit')">处理申请</button>
           <RouterLink v-if="item.status !== 'closed'" :to="{ path, query: { botSearch: '1' } }" class="follow-card-primary">搜索资源</RouterLink>
         </template>
-        <RouterLink :to="path" class="follow-card-details">查看详情</RouterLink>
+        <RouterLink :to="detailLink" class="follow-card-details">查看详情</RouterLink>
         <button v-if="!admin" type="button" :disabled="busy" class="follow-card-cancel disabled:opacity-40" @click="emit('cancel')">{{ cancelling ? '取消中…' : '取消追更' }}</button>
       </div>
       <FollowDialog v-if="noteOpen" title="处理说明" @close="noteOpen = false">

@@ -20,7 +20,8 @@ import { provideEmbyVersionCache } from '../composables/useEmbyVersionCache'
 import { formatEpisodeRanges, localDateKey, seasonLibraryProgress } from '../types/seasonLibrary'
 import { copyText } from '../utils/clipboard'
 import { formatScrapeName } from '../utils/mediaNaming'
-import { tmdbImageURL } from '../utils/tmdbImage'
+import { tmdbDetailPosterThumbnail, tmdbImageURL } from '../utils/tmdbImage'
+import { mediaDetailPosterFromState, mediaDetailPosterPath } from '../utils/mediaDetailPoster'
 import tmdbLogo from '../assets/tmdb.svg'
 import { detailSearchSettingsRequest } from '../lib/detail-search-api'
 import { useDetailSearchAvailability } from '../composables/useDetailSearchAvailability'
@@ -84,7 +85,6 @@ interface Detail extends CacheInfo {
 const detail = ref<Detail | null>(null)
 const detailTitleElement = ref<HTMLElement | null>(null)
 const detailNavigation = computed(() => ({ title: detail.value?.title || '', year: detail.value?.date.slice(0, 4) || '', fallback: `/${props.kind}`, titleElement: detailTitleElement.value }))
-const { mediaColorStyle, readPosterColors } = useMediaColors(() => tmdbImageURL(detail.value?.posterUrl || ''))
 // 动画类型包含日漫、国漫及动画电影，不按国家限制入口。
 const isAnimation = computed(() => !!detail.value?.genres?.some(genre => genre.id === 16))
 const canSearchAnimeResources = computed(() => isPortalAdmin.value && isAnimation.value)
@@ -98,14 +98,72 @@ watch(canSearchAnimeResources, allowed => { if (!allowed) { mikanSearchOpen.valu
 const loading = ref(true)
 const error = ref('')
 const failedImages = ref(new Set<string>())
-// 横版图失效时复用已加载的海报，无图时直接使用页面底色。
-const heroImage = computed(() => {
-  const backdrop = detail.value?.backdropUrl || ''
-  if (hasImage(backdrop)) return backdrop
-  const poster = detail.value?.posterUrl || ''
-  return hasImage(poster) ? poster : ''
+const previewPoster = ref('')
+const loadedPreviewPoster = ref('')
+const loadedDetailPoster = ref('')
+const failedPosters = ref(new Set<string>())
+const loadedHeroImage = ref('')
+const canonicalPoster = computed(() => tmdbImageURL(detail.value?.posterUrl || ''))
+const detailPoster = computed(() => {
+  const poster = canonicalPoster.value
+  return poster !== previewPoster.value && !failedPosters.value.has(poster) ? poster : ''
 })
-const posterBackdrop = computed(() => !!heroImage.value && heroImage.value !== detail.value?.backdropUrl)
+const detailPosterThumbnail = computed(() => tmdbDetailPosterThumbnail(detailPoster.value))
+const detailPosterSrcset = computed(() => {
+  const thumbnail = detailPosterThumbnail.value
+  return thumbnail && !failedPosters.value.has(thumbnail) ? `${thumbnail} 342w, ${detailPoster.value} 500w` : undefined
+})
+const detailPosterSizes = '(min-width: 1024px) 255px, (min-width: 640px) 200px, clamp(180px, 52vw, 208px)'
+const visiblePoster = computed(() => loadedDetailPoster.value || loadedPreviewPoster.value)
+const { mediaColorStyle, readPosterColors } = useMediaColors(() => visiblePoster.value)
+
+watch(canonicalPoster, (url, previous) => {
+  if (url && previous && loadedDetailPoster.value) {
+    // 同一作品更新元数据时，继续显示已加载海报直到新图就绪。
+    previewPoster.value = mediaDetailPosterPath(loadedDetailPoster.value) || loadedDetailPoster.value
+    loadedPreviewPoster.value = loadedDetailPoster.value
+  }
+  loadedDetailPoster.value = ''
+}, { flush: 'sync' })
+watch(previewPoster, () => { loadedPreviewPoster.value = '' }, { flush: 'sync' })
+
+// 主海报先完成加载，再请求横幅。横幅缺失时只复用实际显示过的海报尺寸。
+const posterSettled = computed(() => !!detail.value && (
+  !!loadedDetailPoster.value || (!detailPoster.value && (!previewPoster.value || !!loadedPreviewPoster.value))
+))
+const independentBackdrop = computed(() => {
+  const backdrop = detail.value?.backdropUrl || ''
+  const url = tmdbImageURL(backdrop)
+  return hasImage(backdrop) && url !== canonicalPoster.value && url !== previewPoster.value ? backdrop : ''
+})
+const heroImage = computed(() => {
+  if (!posterSettled.value) return ''
+  return independentBackdrop.value || (hasImage(visiblePoster.value) ? visiblePoster.value : '')
+})
+const posterBackdrop = computed(() => !!heroImage.value && !independentBackdrop.value)
+
+function onPosterLoad(event: Event, preview = false) {
+  const image = event.currentTarget as HTMLImageElement
+  const expected = preview ? previewPoster.value : detailPoster.value
+  if (image.getAttribute('src') !== expected || !image.naturalWidth) return
+
+  const url = image.currentSrc || image.src
+  if (preview) loadedPreviewPoster.value = url
+  else loadedDetailPoster.value = url
+  if (url === visiblePoster.value) readPosterColors(image)
+}
+
+function onPosterError(event: Event, preview = false) {
+  const image = event.currentTarget as HTMLImageElement
+  const expected = preview ? previewPoster.value : detailPoster.value
+  if (!expected || image.getAttribute('src') !== expected) return
+  const failedCandidate = mediaDetailPosterPath(image.currentSrc)
+  // 小图失败时只切换到正式尺寸一次，同一已失败的 URL 不重复请求。
+  failedPosters.value.add(!preview && detailPosterSrcset.value && failedCandidate === detailPosterThumbnail.value ? failedCandidate : expected)
+  if (preview) previewPoster.value = ''
+  else loadedDetailPoster.value = ''
+}
+
 const openSeasons = ref(new Set<number>())
 const visitedSeasons = ref(new Set<number>())
 const { seasons, schedules, reset: resetSeasons, prime: primeSchedules, loadSeason, loadSchedule } = useTMDBSeasons(() => props.token, () => props.tmdbId, () => detail.value?.numbering?.revision || 0)
@@ -172,6 +230,9 @@ async function loadDetail() {
   cancelRequests()
   const current = new AbortController(); detailController = current
   detail.value = null; error.value = ''; loading.value = true
+  failedPosters.value = new Set()
+  loadedHeroImage.value = ''
+  previewPoster.value = mediaDetailPosterFromState(window.history.state, props.kind, props.tmdbId)
   openSeasons.value = new Set(); visitedSeasons.value = new Set(); failedImages.value = new Set(); episodeLimits.value = {}
   metadataRefreshing.value = false; metadataError.value = ''
   document.title = `${mediaLabel.value}详情 · Cinema115`
@@ -252,6 +313,10 @@ async function closeSeason(number: number) {
   window.scrollBy({ top: button.getBoundingClientRect().top - targetTop, behavior: 'instant' })
 }
 function hasImage(url: string) { return !!url && !failedImages.value.has(url) }
+function onHeroImageLoad(event: Event) {
+  const url = (event.currentTarget as HTMLImageElement).dataset.sourceUrl
+  if (url === heroImage.value) loadedHeroImage.value = url
+}
 function onHeroImageError(event: Event) {
   const url = (event.currentTarget as HTMLImageElement).dataset.sourceUrl
   if (url) failedImages.value.add(url)
@@ -283,28 +348,39 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
     <GyingSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.gying && gyingSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :imdb-id="detail.imdbId" :date="detail.date" :seasons="detail.seasons" :theme-colors="mediaColorStyle" @close="gyingSearchOpen = false" />
     <WoniuSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.woniu && woniuSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :theme-colors="mediaColorStyle" @close="woniuSearchOpen = false" />
     <AnimeResourceSearchDialog :animation-library="isAnimation" v-if="detail && (isPortalAdmin && dmhySearchOpen || canSearchAnimeResources && (mikanSearchOpen || gardenSearchOpen))" :key="dmhySearchOpen ? 'dmhy' : gardenSearchOpen ? 'garden' : 'mikan'" :provider="dmhySearchOpen ? 'dmhy' : gardenSearchOpen ? 'garden' : 'mikan'" :token="token" :title="detail.title" :original-title="detail.originalTitle" :tmdb-id="detail.id" :kind="detail.kind" :date="detail.date" :seasons="detail.seasons" :theme-colors="mediaColorStyle" @close="mikanSearchOpen = false; gardenSearchOpen = false; dmhySearchOpen = false" />
-    <WorkbenchHeader tonal-surface :over-backdrop="!!heroImage" :detail-navigation="detailNavigation" @logout="emit('logout')" />
+    <WorkbenchHeader tonal-surface :over-backdrop="!!heroImage && loadedHeroImage === heroImage" :detail-navigation="detailNavigation" @logout="emit('logout')" />
     <main class="detail-page relative min-w-0 flex-1">
       <div v-if="heroImage" class="detail-backdrop pointer-events-none absolute inset-x-0 top-0" :class="{ 'is-poster-backdrop': posterBackdrop }" aria-hidden="true">
-        <img :key="heroImage" :src="tmdbImageURL(heroImage)" :data-source-url="heroImage" alt="" class="h-full w-full object-cover object-top" referrerpolicy="no-referrer" @error="onHeroImageError" />
+        <img :key="heroImage" :src="tmdbImageURL(heroImage)" :data-source-url="heroImage" alt="" class="h-full w-full object-cover object-top" referrerpolicy="no-referrer" fetchpriority="low" decoding="async" @load="onHeroImageLoad" @error="onHeroImageError" />
       </div>
       <div class="detail-content workbench-content relative mx-auto max-w-[1440px] px-5 pb-8 md:px-8 lg:px-10">
-        <div v-if="loading" aria-label="正在加载影视详情" aria-busy="true" class="animate-pulse">
-          <div class="grid gap-8 sm:grid-cols-[220px_minmax(0,1fr)]"><div class="mx-auto aspect-[2/3] w-48 rounded-2xl bg-slate-200 dark:bg-slate-700 sm:w-full"></div><div class="space-y-6 py-4"><div class="h-5 w-1/3 rounded bg-slate-200 dark:bg-slate-700"></div><div class="h-12 w-3/4 rounded bg-slate-200 dark:bg-slate-700"></div><div class="h-5 w-1/2 rounded bg-slate-200 dark:bg-slate-700"></div><div class="h-32 rounded-xl bg-slate-200 dark:bg-slate-700/60"></div></div></div>
-          <div class="mt-12 h-24 rounded-xl bg-slate-200 dark:bg-slate-700/60"></div>
-        </div>
-        <section v-else-if="error" role="alert" class="rounded-2xl border border-red-100 bg-white dark:bg-slate-900 dark:bg-slate-900/90 px-6 py-12 text-center">
+        <section v-if="error" role="alert" class="rounded-2xl border border-red-100 bg-white dark:bg-slate-900 dark:bg-slate-900/90 px-6 py-12 text-center">
           <HistoryBackButton :fallback="`/${kind}`" class="mb-4 hidden sm:inline-flex" />
           <h1 class="text-xl font-semibold detail-on-surface">暂时无法加载详情</h1><p class="mt-3 text-sm text-red-600">{{ error }}</p>
           <button class="mt-6 rounded-lg bg-slate-900 px-5 py-2.5 text-sm text-white" @click="loadDetail">重新加载</button>
         </section>
-        <template v-else-if="detail">
-          <section aria-label="影视信息" class="grid items-start gap-7 sm:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[255px_minmax(0,1fr)] lg:gap-12">
-            <div class="detail-poster mx-auto aspect-[2/3] w-48 overflow-hidden rounded-2xl border sm:w-full">
-              <img v-if="hasImage(detail.posterUrl)" :src="tmdbImageURL(detail.posterUrl)" :alt="detail.title" referrerpolicy="no-referrer" class="h-full w-full object-cover" @load="readPosterColors" @error="failedImages.add(detail.posterUrl)" />
-              <div v-else class="flex h-full items-center justify-center text-sm detail-muted">暂无海报</div>
+        <section v-else :aria-label="loading ? '正在加载影视详情' : '影视信息'" :aria-busy="loading" class="grid items-start gap-7 sm:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[255px_minmax(0,1fr)] lg:gap-12">
+            <div class="detail-poster relative mx-auto aspect-[2/3] w-48 overflow-hidden rounded-2xl border sm:w-full">
+              <img
+                v-if="previewPoster" v-show="!loadedDetailPoster" :key="previewPoster" :src="previewPoster"
+                :alt="loadedPreviewPoster || !detailPoster ? (detail?.title || '') : ''" referrerpolicy="no-referrer" fetchpriority="high"
+                class="absolute inset-0 h-full w-full object-cover" @load="onPosterLoad($event, true)" @error="onPosterError($event, true)"
+              />
+              <img
+                v-if="detailPoster" :key="detailPosterSrcset || detailPoster" :sizes="detailPosterSrcset ? detailPosterSizes : undefined"
+                :srcset="detailPosterSrcset" :src="detailPoster" :alt="loadedPreviewPoster && !loadedDetailPoster ? '' : (detail?.title || '')"
+                referrerpolicy="no-referrer" fetchpriority="high" class="absolute inset-0 h-full w-full object-cover"
+                :class="{ 'opacity-0': loadedPreviewPoster && !loadedDetailPoster }" @load="onPosterLoad($event)" @error="onPosterError($event)"
+              />
+              <div v-if="!loading && !previewPoster && !detailPoster" class="flex h-full items-center justify-center text-sm detail-muted">暂无海报</div>
             </div>
-            <div class="min-w-0 py-1">
+            <div v-if="loading" class="space-y-6 py-4 motion-safe:animate-pulse" aria-hidden="true">
+              <div class="h-5 w-1/3 rounded bg-slate-200 dark:bg-slate-700"></div>
+              <div class="h-12 w-3/4 rounded bg-slate-200 dark:bg-slate-700"></div>
+              <div class="h-5 w-1/2 rounded bg-slate-200 dark:bg-slate-700"></div>
+              <div class="h-32 rounded-xl bg-slate-200 dark:bg-slate-700/60"></div>
+            </div>
+            <div v-else-if="detail" class="min-w-0 py-1">
               <div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs detail-muted"><span class="rounded-full detail-kind px-3 py-1 text-[11px] font-bold">{{ mediaLabel }}</span><span>{{ detail.date || '日期待定' }}</span><span v-if="detail.genres.length" class="detail-divider border-l pl-3 font-semibold detail-muted">{{ detail.genres.map(item => item.name).join(' / ') }}</span></div>
               <div class="mt-4 flex items-start gap-3">
                 <HistoryBackButton :fallback="`/${kind}`" icon-only class="detail-back-button hidden sm:inline-flex lg:mt-2" />
@@ -325,8 +401,9 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
               <DetailSearchButtons v-if="visibleSearchSources.length" class="mt-3" :sources="visibleSearchSources" @search="openResourceSearch" />
               <div class="detail-overview mt-7"><h2 class="text-sm font-semibold detail-muted">剧情大纲</h2><p v-if="detail.tagline" class="mt-3 text-sm italic detail-muted">{{ detail.tagline }}</p><p class="detail-on-surface mt-3 whitespace-pre-line break-words text-sm leading-7">{{ detail.overview || '暂无剧情简介。' }}</p></div>
             </div>
-          </section>
-
+        </section>
+        <div v-if="loading" class="mt-12 h-24 rounded-xl bg-slate-200 motion-safe:animate-pulse dark:bg-slate-700/60" aria-hidden="true"></div>
+        <template v-else-if="detail && !error">
           <p v-if="embyError" role="status" class="mt-6 text-xs text-amber-700">{{ embyError }}；{{ embyMedia ? '当前显示上次入库查询结果。' : '暂时无法确认入库状态。' }}</p>
           <EmbyMediaInfo v-if="isPortalAdmin && kind === 'movie'" :token="token" :tmdb-id="tmdbId" :media="embyMedia" />
           <section v-if="kind === 'tv'" class="mt-12" aria-label="剧集季列表">

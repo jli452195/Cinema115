@@ -42,6 +42,7 @@ const vueURL = pathToFileURL(require.resolve('vue/dist/vue.runtime.esm-bundler.j
 const stubURL = dataModule(`import { h } from '${vueURL}'; export default { setup: (_, { slots }) => () => h('span', slots.default?.()) }`)
 const routerURL = dataModule(`export { default as RouterLink } from '${stubURL}'`)
 const imageURL = dataModule('export const tmdbImageURL = value => value')
+const detailPosterURL = dataModule(compile(await readFile(new URL('../src/utils/mediaDetailPoster.ts', import.meta.url), 'utf8')))
 const source = await readFile(new URL('../src/components/FollowCard.vue', import.meta.url), 'utf8')
 const { descriptor } = parse(source)
 const compiled = compile(compileScript(descriptor, { id: 'follow-card-test', inlineTemplate: true }).content)
@@ -49,8 +50,20 @@ const compiled = compile(compileScript(descriptor, { id: 'follow-card-test', inl
   .replaceAll(/from ["']vue-router["']/g, `from '${routerURL}'`)
   .replaceAll(/from ["']\.\.\/types\/follows["']/g, `from '${followsURL}'`)
   .replaceAll(/from ["']\.\/FollowDialog.vue["']/g, `from '${stubURL}'`)
+  .replaceAll(/from ["']\.\.\/utils\/mediaDetailPoster["']/g, `from '${detailPosterURL}'`)
   .replaceAll(/from ["']\.\.\/utils\/tmdbImage["']/g, `from '${imageURL}'`)
 const { default: FollowCard } = await import(dataModule(compiled))
+
+test('卡片海报只交接给同类型和同 TMDB ID 的详情', async () => {
+  const { mediaDetailLink, mediaDetailPosterFromState } = await import(detailPosterURL)
+  const poster = '/api/tmdb/image/w342/cover.jpg'
+  const link = mediaDetailLink('tv', item.tmdbId, poster)
+  assert.equal(link.path, `/tv/${item.tmdbId}`)
+  assert.equal(mediaDetailPosterFromState(link.state, 'tv', String(item.tmdbId)), poster)
+  assert.equal(mediaDetailPosterFromState(link.state, 'movie', String(item.tmdbId)), '')
+  assert.equal(mediaDetailPosterFromState(link.state, 'tv', '196950'), '')
+  assert.equal(mediaDetailLink('tv', item.tmdbId, poster + '?unknown=1'), `/tv/${item.tmdbId}`)
+})
 
 test('个人和管理卡片都显示已追平并继续追更，不提示后续日期待定', async () => {
   for (const admin of [false, true]) {

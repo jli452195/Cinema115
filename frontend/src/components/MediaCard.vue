@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import type { MediaCardItem } from '../types/media'
 import type { EmbyMatch } from '../types/emby'
 import embyIcon from '../assets/emby.svg'
+import { loadedMediaDetailPoster, mediaDetailLink } from '../utils/mediaDetailPoster'
 import { tmdbImageURL } from '../utils/tmdbImage'
 import { vTooltip } from '../directives/tooltip'
 import PosterPlaceholder from './PosterPlaceholder.vue'
@@ -12,33 +13,48 @@ import '../styles/posterRating.css'
 
 const props = withDefaults(defineProps<{ item: MediaCardItem; library?: EmbyMatch; showKindBadge?: boolean; titleLines?: 1 | 2 }>(), { showKindBadge: true, titleLines: 1 })
 const imageFailed = ref(false)
-const detailPath = computed(() => `/${props.item.kind}/${props.item.id}`)
+const loadedPoster = ref('')
+const posterSrc = computed(() => tmdbImageURL(props.item.posterUrl))
+const detailLink = computed(() => mediaDetailLink(props.item.kind, props.item.id, loadedPoster.value))
 const libraryLabel = computed(() => props.library?.state === 'stale' ? '已入库 · 待更新' : '已入库')
 const ratingLabel = computed(() => props.item.votes > 0 && Number.isFinite(props.item.rating)
   ? props.item.rating.toFixed(1)
   : '')
 
 // 图片失败状态由卡片自己管理，切换影视或海报后重新尝试加载。
-watch(() => [props.item.kind, props.item.id, props.item.posterUrl], () => { imageFailed.value = false })
+watch([() => props.item.kind, () => props.item.id, posterSrc], () => {
+  imageFailed.value = false
+  loadedPoster.value = ''
+}, { flush: 'sync' })
+
+function onPosterLoad(event: Event) {
+  if (!imageFailed.value) loadedPoster.value = loadedMediaDetailPoster(event, posterSrc.value)
+}
+
+function onPosterError() {
+  imageFailed.value = true
+  loadedPoster.value = ''
+}
 </script>
 
 <template>
   <RouterLink
-    :to="detailPath"
+    :to="detailLink"
     class="media-poster-card group block min-w-0 rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-500"
     :aria-label="`${item.title}，查看详情`"
     v-tooltip="{ title: item.title, text: item.overview || (item.originalTitle !== item.title ? item.originalTitle : '') }"
   >
     <div class="poster-card-frame relative aspect-[2/3] overflow-hidden bg-slate-200 dark:bg-slate-700">
       <img
-        v-if="item.posterUrl && !imageFailed"
-        :key="`${item.kind}-${item.id}-${item.posterUrl}`"
-        :src="tmdbImageURL(item.posterUrl)"
+        v-if="posterSrc && !imageFailed"
+        :key="`${item.kind}-${item.id}-${posterSrc}`"
+        :src="posterSrc"
         :alt="item.title"
         loading="lazy"
         referrerpolicy="no-referrer"
         class="poster-card-image h-full w-full object-cover"
-        @error="imageFailed = true"
+        @load="onPosterLoad"
+        @error="onPosterError"
       />
       <PosterPlaceholder v-else :title="item.title" />
       <span v-if="showKindBadge" class="poster-overlay-badge absolute left-2.5 top-2.5">{{ item.kind === 'tv' ? '剧集' : '电影' }}</span>
