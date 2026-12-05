@@ -26,6 +26,11 @@ func (s *TMDBService) AlternativeNames(ctx context.Context, kind string, id int)
 	return *names, nil
 }
 
+// CurrentAlternativeNames 核验归属时刷新过期别名，避免把已有旧缓存当作最终判定。
+func (s *TMDBService) CurrentAlternativeNames(ctx context.Context, kind string, id int) ([]string, error) {
+	return s.AlternativeNames(context.WithValue(ctx, tmdbPrewarmKey{}, true), kind, id)
+}
+
 type MediaRecognitionSource interface {
 	OrganizeMetadata
 	Browse(context.Context, tmdb.Options) (*tmdb.Page, error)

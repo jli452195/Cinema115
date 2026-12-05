@@ -218,6 +218,12 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，已加载资源 %d 项，频道异常 %d 项", input.Kind, input.TMDBID, len(result.Items), len(result.Warnings)))
 		c.JSON(200, result)
 	})
+	var alternativeNames tguser.ChannelAlternativeNames
+	if reader, ok := tmdbReader.(interface {
+		CurrentAlternativeNames(context.Context, string, int) ([]string, error)
+	}); ok {
+		alternativeNames = reader.CurrentAlternativeNames
+	}
 	group.POST("/channels/resolve", func(c *gin.Context) {
 		var input struct {
 			ResourceID string `json:"resourceId" binding:"required"`
@@ -236,7 +242,7 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 18*time.Second)
 		defer cancel()
-		result, err := account.ResolveChannelSource(ctx, input.ResourceID, input.SourceID, tguser.ChannelSearchTarget{Kind: input.Kind, TMDBID: strconv.FormatUint(id, 10)})
+		result, err := account.ResolveChannelSource(ctx, input.ResourceID, input.SourceID, tguser.ChannelSearchTarget{Kind: input.Kind, TMDBID: strconv.FormatUint(id, 10)}, alternativeNames)
 		if err != nil {
 			fail(c, err)
 			return

@@ -11,16 +11,22 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"strm115/backend/internal/mediafacts"
 	"strm115/backend/internal/netproxy"
 )
 
 const telegraphBodyLimit = 2 << 20
 const telegraphFileLimit = 1000
 const telegraphCacheLimit = 32
+const telegraphAliasTimeout = 4 * time.Second
+
+// ChannelAlternativeNames 按已绑定的 TMDB 作品读取官方别名。
+type ChannelAlternativeNames func(ctx context.Context, kind string, id int) ([]string, error)
 
 type ChannelSourceGroup struct {
 	ID    string        `json:"id"`
@@ -62,6 +68,7 @@ var telegraphTMDBURL = regexp.MustCompile(`(?i)^https?://(?:www\.)?themoviedb\.o
 var telegraphED2K = regexp.MustCompile(`(?i)ed2k://\|file\|[^\r\n<>]+?\|/`)
 var telegraphTitleYear = regexp.MustCompile(`\s*[(（]\s*((?:19|20)[0-9]{2})\s*[)）]\s*$`)
 var telegraphTitleProgress = regexp.MustCompile(`\s+(?:全\s*[0-9]{1,5}\s*集(?:\s+·\s+S[0-9]{1,2}E[0-9]{1,5}-E[0-9]{1,5})?|更新至\s*(?:第\s*)?[0-9]{1,5}\s*集)\s*$`)
+var errTelegraphTitleMismatch = errors.New("Telegraph 页面作品与当前条目不匹配，请查看原帖")
 
 func channelTelegraphSource(raw string) (ChannelSource, bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -114,7 +121,7 @@ func (c *Client) channelSourceLocked(resourceID, sourceID string, target Channel
 }
 
 // ResolveChannelSource 只读取服务端已有候选，不接收任意网址，不发送 Telegram 消息。
-func (c *Client) ResolveChannelSource(ctx context.Context, resourceID, sourceID string, target ChannelSearchTarget) (ChannelSourceResult, error) {
+func (c *Client) ResolveChannelSource(ctx context.Context, resourceID, sourceID string, target ChannelSearchTarget, alternativeNames ChannelAlternativeNames) (ChannelSourceResult, error) {
 	if resourceID == "" || len(resourceID) > 96 || sourceID == "" || len(sourceID) > 64 || (target.Kind != "movie" && target.Kind != "tv") {
 		return ChannelSourceResult{}, ErrInput
 	}
@@ -179,7 +186,7 @@ func (c *Client) ResolveChannelSource(ctx context.Context, resourceID, sourceID 
 	c.telegraphFlights[key] = flight
 	client := c.telegraphHTTP
 	c.mu.Unlock()
-	result, fetchErr := c.resolveTelegraph(requestCtx, client, scope)
+	result, fetchErr := c.resolveTelegraph(requestCtx, client, scope, alternativeNames)
 	if requestCtx.Err() != nil {
 		fetchErr = requestCtx.Err()
 	}
@@ -220,47 +227,56 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func (c *Client) resolveTelegraph(ctx context.Context, client *http.Client, scope channelSourceContext) (ChannelSourceResult, error) {
-	unlock, err := c.acquire(ctx, c.telegraphGate, 1)
-	if err != nil {
-		return ChannelSourceResult{}, err
-	}
-	defer unlock()
-	if client == nil {
-		client = &http.Client{Transport: netproxy.Transport("telegram_user"), Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
+func (c *Client) resolveTelegraph(ctx context.Context, client *http.Client, scope channelSourceContext, alternativeNames ChannelAlternativeNames) (ChannelSourceResult, error) {
 	source, ok := channelTelegraphSource(scope.source.URL)
 	if !ok {
 		return ChannelSourceResult{}, ErrInput
 	}
-	u, _ := url.Parse(source.URL)
-	endpoint := "https://api.telegra.ph/getPage/" + url.PathEscape(strings.TrimPrefix(u.Path, "/")) + "?return_content=true"
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	data, err := c.readTelegraphPage(ctx, client, source.URL)
 	if err != nil {
-		return ChannelSourceResult{}, fmt.Errorf("创建 Telegraph 读取请求: %w", err)
+		return ChannelSourceResult{}, err
 	}
-	request.Header.Set("Accept", "application/json")
-	response, err := client.Do(request)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ChannelSourceResult{}, ctx.Err()
-		}
-		return ChannelSourceResult{}, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面读取失败，可重试"}
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return ChannelSourceResult{}, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面暂不可用，可重试"}
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, telegraphBodyLimit+1))
-	if err != nil || len(data) > telegraphBodyLimit {
-		return ChannelSourceResult{}, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面读取不完整或内容过大，可重试"}
-	}
-	result, err := parseTelegraph(data, scope.target)
+	result, err := parseTelegraph(ctx, data, scope.target, alternativeNames)
 	if err != nil {
 		return ChannelSourceResult{}, &OperationError{Code: "channel_source_failed", Message: err.Error()}
 	}
 	result.SourceID = source.ID
 	return result, nil
+}
+
+// 并发配额只用于读取 Telegraph，请求官方别名时不占用该配额。
+func (c *Client) readTelegraphPage(ctx context.Context, client *http.Client, sourceURL string) ([]byte, error) {
+	unlock, err := c.acquire(ctx, c.telegraphGate, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if client == nil {
+		client = &http.Client{Transport: netproxy.Transport("telegram_user"), Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	u, _ := url.Parse(sourceURL)
+	endpoint := "https://api.telegra.ph/getPage/" + url.PathEscape(strings.TrimPrefix(u.Path, "/")) + "?return_content=true"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("创建 Telegraph 读取请求: %w", err)
+	}
+	request.Header.Set("Accept", "application/json")
+	response, err := client.Do(request)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面读取失败，可重试"}
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面暂不可用，可重试"}
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, telegraphBodyLimit+1))
+	if err != nil || len(data) > telegraphBodyLimit {
+		return nil, &OperationError{Code: "channel_source_failed", Message: "Telegraph 页面读取不完整或内容过大，可重试"}
+	}
+	return data, nil
 }
 
 type telegraphNode struct {
@@ -276,7 +292,7 @@ type telegraphPage struct {
 	Content []json.RawMessage `json:"content"`
 }
 
-func parseTelegraph(data []byte, target ChannelSearchTarget) (ChannelSourceResult, error) {
+func parseTelegraph(ctx context.Context, data []byte, target ChannelSearchTarget, alternativeNames ChannelAlternativeNames) (ChannelSourceResult, error) {
 	var response struct {
 		OK     bool          `json:"ok"`
 		Result telegraphPage `json:"result"`
@@ -285,13 +301,25 @@ func parseTelegraph(data []byte, target ChannelSearchTarget) (ChannelSourceResul
 		return ChannelSourceResult{}, errors.New("Telegraph 页面格式不可识别，可重试或查看原帖")
 	}
 	page := response.Result
-	if !telegraphTitleMatches(page.Title, target) {
-		return ChannelSourceResult{}, errors.New("Telegraph 页面作品与当前条目不匹配，请查看原帖")
+	names := telegraphTitleCandidates(page.Title, target)
+	titleMatches := telegraphTitleMatches(names, target)
+	if len(names) == 0 || (!titleMatches && alternativeNames == nil) {
+		return ChannelSourceResult{}, errTelegraphTitleMismatch
 	}
 	remaining := 16000
-	nodes, err := decodeTelegraphNodes(page.Content, target, 0, &remaining)
+	hasMatchingTMDBLink := false
+	nodes, err := decodeTelegraphNodes(page.Content, target, 0, &remaining, &hasMatchingTMDBLink)
 	if err != nil {
 		return ChannelSourceResult{}, err
+	}
+	if !titleMatches {
+		// 别名需要清单本身提供 TMDB 佐证，原帖匹配不代表外链内容也匹配。
+		if !hasMatchingTMDBLink && !telegraphTMDBID.MatchString(page.Title) {
+			return ChannelSourceResult{}, errTelegraphTitleMismatch
+		}
+		if err := verifyTelegraphAlias(ctx, names, target, alternativeNames); err != nil {
+			return ChannelSourceResult{}, err
+		}
 	}
 	groups := make([]ChannelSourceGroup, 0, 8)
 	current := ChannelSourceGroup{Title: "文件"}
@@ -410,7 +438,7 @@ func parseTelegraph(data []byte, target ChannelSearchTarget) (ChannelSourceResul
 }
 
 // 同一棵节点树供两种资源解析使用，标题内的外链也要先验证作品身份。
-func decodeTelegraphNodes(rawNodes []json.RawMessage, target ChannelSearchTarget, depth int, remaining *int) ([]telegraphNode, error) {
+func decodeTelegraphNodes(rawNodes []json.RawMessage, target ChannelSearchTarget, depth int, remaining *int, hasMatchingTMDBLink *bool) ([]telegraphNode, error) {
 	if len(rawNodes) == 0 {
 		return nil, nil
 	}
@@ -437,11 +465,13 @@ func decodeTelegraphNodes(rawNodes []json.RawMessage, target ChannelSearchTarget
 		node := telegraphNode{tag: object.Tag}
 		if node.tag == "a" {
 			node.href = object.Attrs["href"]
-			if telegraphTMDBLinkConflicts(node.href, target) {
+			matched, conflict := channelMatchTMDBURL(node.href, target)
+			if conflict {
 				return nil, errors.New("Telegraph 页面 TMDB 身份与当前条目不匹配")
 			}
+			*hasMatchingTMDBLink = *hasMatchingTMDBLink || matched
 		}
-		children, err := decodeTelegraphNodes(object.Children, target, depth+1, remaining)
+		children, err := decodeTelegraphNodes(object.Children, target, depth+1, remaining, hasMatchingTMDBLink)
 		if err != nil {
 			return nil, err
 		}
@@ -563,29 +593,56 @@ func readTelegraphBlock(node telegraphNode) telegraphBlock {
 	return block
 }
 
-func telegraphTitleMatches(title string, target ChannelSearchTarget) bool {
+func telegraphTitleCandidates(title string, target ChannelSearchTarget) []string {
 	if channelMatchBareTMDBConflict(title, target) {
-		return false
+		return nil
 	}
 	// TMDB 数字没有媒体类型信息；即使数字相同，也须匹配页面声明的片名。
 	name := strings.TrimSpace(telegraphTMDBID.ReplaceAllString(title, ""))
 	name, year := splitTelegraphTitleYear(name)
-	if !channelYearMatches(year, target) {
-		return false
-	}
-	if channelNameMatches(name, target) {
-		return true
+	if mediafacts.NameKey(name) == "" || !channelYearMatches(year, target) {
+		return nil
 	}
 	if target.Kind != "tv" {
-		return false
+		return []string{name}
 	}
 	// 仅剥离有空白边界的尾部集数说明，片名仍须精确一致，不能按包含关系归入续作。
 	trimmed := telegraphTitleProgress.ReplaceAllString(name, "")
 	if trimmed == name {
-		return false
+		return []string{name}
 	}
 	trimmed, year = splitTelegraphTitleYear(trimmed)
-	return channelYearMatches(year, target) && channelNameMatches(trimmed, target)
+	if !channelYearMatches(year, target) {
+		return nil
+	}
+	return []string{name, trimmed}
+}
+
+func telegraphTitleMatches(names []string, target ChannelSearchTarget) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return channelNameMatches(name, target) })
+}
+
+func verifyTelegraphAlias(ctx context.Context, names []string, target ChannelSearchTarget, alternativeNames ChannelAlternativeNames) error {
+	id, err := strconv.Atoi(target.TMDBID)
+	if err != nil || id <= 0 {
+		return errTelegraphTitleMismatch
+	}
+	aliasCtx, cancel := context.WithTimeout(ctx, telegraphAliasTimeout)
+	defer cancel()
+	aliases, err := alternativeNames(aliasCtx, target.Kind, id)
+	if err != nil {
+		return errors.New("暂时无法核实 Telegraph 页面作品别名，可重试或查看原帖")
+	}
+	keys := make([]string, 0, len(names))
+	for _, name := range names {
+		keys = append(keys, mediafacts.NameKey(name))
+	}
+	for _, alias := range aliases {
+		if key := mediafacts.NameKey(alias); key != "" && slices.Contains(keys, key) {
+			return nil
+		}
+	}
+	return errTelegraphTitleMismatch
 }
 
 func splitTelegraphTitleYear(name string) (string, int) {
@@ -595,9 +652,4 @@ func splitTelegraphTitleYear(name string) (string, int) {
 	}
 	year, _ := strconv.Atoi(name[match[2]:match[3]])
 	return name[:match[0]], year
-}
-
-func telegraphTMDBLinkConflicts(href string, target ChannelSearchTarget) bool {
-	_, conflict := channelMatchTMDBURL(href, target)
-	return conflict
 }

@@ -1,6 +1,7 @@
 package tguser
 
 import (
+	"context"
 	"slices"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestTelegraphShareGroupsKeepVersionsAndED2KSeparate(t *testing.T) {
 				telegraphTestNode("hr"), telegraphTestNode("p", telegraphTestNode("strong", "其他版本")),
 				telegraphTestNode("p", telegraphShareAnchor("https://anxia.com/s/second?password=ex34", "查看链接")),
 			)
-			result, err := parseTelegraph(telegraphFixture(tc.page, content), ChannelSearchTarget{Title: tc.title, Kind: "tv", TMDBID: "42"})
+			result, err := parseTelegraph(context.Background(), telegraphFixture(tc.page, content), ChannelSearchTarget{Title: tc.title, Kind: "tv", TMDBID: "42"}, nil)
 			if err != nil || len(result.ShareGroups) != 2 || len(result.Groups) != len(tc.files) {
 				t.Fatalf("资源类型或版本分组不符: %+v, %v", result, err)
 			}
@@ -75,7 +76,7 @@ func TestTelegraphSharePasswordsAreLocalAndPreferExplicitLinks(t *testing.T) {
 		telegraphTestNode("p", "https://115.com/s/separate"), telegraphTestNode("p", "提取码：op34"),
 		telegraphTestNode("p", "https://115.com.fake/s/ignored https://wrong.example/?link=https://115.com/s/ignored"),
 	}
-	result, err := parseTelegraph(telegraphFixture("作品", content), ChannelSearchTarget{Title: "作品", Kind: "tv", TMDBID: "42"})
+	result, err := parseTelegraph(context.Background(), telegraphFixture("作品", content), ChannelSearchTarget{Title: "作品", Kind: "tv", TMDBID: "42"}, nil)
 	if err != nil || len(result.ShareGroups) != 1 || len(result.Groups) != 0 {
 		t.Fatalf("h3 和纯分享内容解析失败: %+v, %v", result, err)
 	}
@@ -104,7 +105,7 @@ func TestTelegraphNestedParagraphsKeepFileMetadataAndSeparateSharePasswords(t *t
 			telegraphTestNode("p", "https://115.com/s/second 提取码：cd34"),
 		)),
 	}
-	result, err := parseTelegraph(telegraphFixture("作品", content), ChannelSearchTarget{Title: "作品", Kind: "tv", TMDBID: "42"})
+	result, err := parseTelegraph(context.Background(), telegraphFixture("作品", content), ChannelSearchTarget{Title: "作品", Kind: "tv", TMDBID: "42"}, nil)
 	if err != nil || len(result.Groups) != 1 || len(result.Groups[0].Links) != 1 || len(result.ShareGroups) != 1 || len(result.ShareGroups[0].Links) != 2 {
 		t.Fatalf("嵌套段落未解析: %+v, %v", result, err)
 	}
