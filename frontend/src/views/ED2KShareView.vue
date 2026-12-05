@@ -70,7 +70,6 @@ const publishDialogSubmitting = computed(() =>
   <ManagementLayout
     title="ED2K 转 115 分享"
     description="每批创建一个 115 分享，并为每个有效文件生成 STRM。"
-    content-class="max-w-[1200px]"
     :parent="{ label: '115 网盘', to: '/115' }"
     @logout="emit('logout')"
   >
