@@ -80,6 +80,9 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 	liveAction := tv(69812, "人渣的本愿真人版", "クズの本懐", "2017-01-18", 1)
 	liveAction.Genres = []tmdb.Genre{{ID: 18}}
 	return &mediaRegressionMetadata{works: []mediaRegressionWork{
+		{detail: tv(291674, "U探泰拉", "U探泰拉", "2025-05-16", 1)},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 1855165, Kind: "movie", Title: "快跑！孩子", OriginalTitle: "快跑！孩子", Date: "2026-12-06"}}},
+		{detail: tv(254630, "12 12 12", "12 12 12", "2026-11-12", 1)},
 		{detail: tv(48936, "Wonderland", "Wonderland", "2013-08-21", 1, 2, 3)},
 		{detail: tv(126398, "五十公里桃花坞", "五十公里桃花坞", "2021-05-23", 0, 1, 2, 3, 4, 5), aliases: []string{"Wonderland"}},
 		{detail: tv(289273, "余烬行者", "余烬行者", "2025-06-12", 1)},
@@ -246,7 +249,7 @@ func mediaRegressionPreparedNaming(t *testing.T, ctx context.Context, metadata *
 
 func TestMediaOrganizeRegressionLocalSTRM(t *testing.T) {
 	for _, tc := range mediaRegressionCases(t) {
-		if tc.category != "双语综艺" && tc.category != "括号双语剧" && tc.category != "无年份唯一" {
+		if tc.category != "双语综艺" && tc.category != "括号双语剧" && tc.category != "无年份唯一" && !strings.HasPrefix(tc.category, "手动整理") {
 			continue
 		}
 		t.Run(tc.category, func(t *testing.T) {
@@ -371,5 +374,61 @@ func BenchmarkMediaRecognitionBilingualBatch(b *testing.B) {
 			b.ReportMetric(float64(metadata.browseCalls)/float64(b.N), "search/batch")
 			b.ReportMetric(float64(metadata.detailCalls)/float64(b.N), "detail/batch")
 		})
+	}
+}
+
+func TestMediaOrganizeNamePreviewAbsolutePaths(t *testing.T) {
+	ctx := pinNamingRecognition(context.Background(), recognition.Snapshot{})
+	for _, tc := range mediaRegressionCases(t) {
+		if !strings.HasPrefix(tc.category, "手动整理") {
+			continue
+		}
+		t.Run(tc.category, func(t *testing.T) {
+			for _, input := range []string{"/strm/手动整理/" + tc.source, `"D:\strm\手动整理\` + strings.ReplaceAll(tc.source, "/", `\`) + `"`, path.Base(tc.source), tc.filename} {
+				metadata := newMediaRegressionMetadata()
+				org := MediaOrganizer{metadata: metadata, templates: organizeDefaultTemplates{}}
+				result, err := org.PreviewName(ctx, input)
+				if err != nil || result.Work == nil || result.Work.Kind+":"+strconv.Itoa(result.Work.ID) != tc.work || path.Base(result.RelativePath) != tc.filename || result.Source != input {
+					t.Fatalf("预览 %q: %+v %v", input, result, err)
+				}
+				if tc.work == "tv:291674" && input != path.Base(tc.source) && input != tc.filename && metadata.browseCalls != 0 {
+					t.Fatal("同作品上层 ID 应直查详情")
+				}
+			}
+		})
+	}
+	for _, input := range []string{"/", "/a/../b.strm", "../b.strm", `C:\a\..\b.strm`, `C:relative.strm`, "https://example.invalid/abc", "//server/share", `\\?\C:\file`, "file\nname", "/strm/目录/"} {
+		if _, ok := mediaNamePreviewSource(input); ok {
+			t.Errorf("不应接受 %q", input)
+		}
+	}
+}
+
+func TestMediaOrganizeRetryReparsesLegacyTitles(t *testing.T) {
+	for _, tc := range mediaRegressionCases(t) {
+		if !strings.HasPrefix(tc.category, "手动整理") || !strings.HasPrefix(tc.work, "tv:") {
+			continue
+		}
+		run := mediaRegressionRun(tc.source)
+		run.Entries[0].Status = "error"
+		run.Entries[0].File.filenameFacts = nil
+		old := &run.Groups[0].Identity
+		old.TMDBID, old.ChineseTitle, old.EnglishTitle = 0, "", ""
+		if tc.work == "tv:254630" {
+			old.Name = "手动整理"
+		}
+		old.Season, run.Entries[0].File.Season = 3, 3
+		pending := run.Entries[0]
+		pending.P115Move = &Media115MoveIntent{}
+		if got := mediaRetryEpisodeIdentity(&run, pending, *old); got != *old {
+			t.Fatal("待确认写入不应更换作品身份")
+		}
+		if err := mediaPrepareRetry(&run, MediaOrganizeCorrection{FileID: tc.source}); err != nil {
+			t.Fatal(err)
+		}
+		got := run.Groups[len(run.Groups)-1].Identity
+		if got.Season != 3 || run.Entries[0].File.Season != 3 || tc.work == "tv:291674" && (got.TMDBID != 291674 || got.ChineseTitle != "U探泰拉") || tc.work == "tv:254630" && got.Name != "12 12 12" {
+			t.Fatalf("旧任务重试丢失片名或人工季号: %+v", got)
+		}
 	}
 }

@@ -138,7 +138,7 @@ onBeforeUnmount(() => {
 <template>
   <FloatingDialog class="name-preview-dialog" :style="viewportStyle" title="名称识别测试" close-label="关闭名称识别测试" mobile-presentation="dialog" @close="close">
     <form :id="formID" class="name-preview-form" @submit.prevent="startPreview">
-      <label :for="inputID">作品名、视频文件名或相对路径</label>
+      <label :for="inputID">作品名、视频文件名或路径（支持绝对路径和相对路径）</label>
       <input :id="inputID" ref="inputField" v-model="input" type="text" enterkeyhint="search" spellcheck="false" autocapitalize="off" autocomplete="off" :readonly="pending" placeholder="Sayonara.Lara.S01E05.1080p.BluRay.Remux.strm" @input="preview = undefined; error = ''" />
     </form>
 

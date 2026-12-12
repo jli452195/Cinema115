@@ -12,6 +12,50 @@ import (
 	"strm115/backend/internal/mediafacts"
 )
 
+// 搜索索引未命中时，电影和剧集的 ID 可能重号。仅在一侧详情精确印证片名和声明时回退。
+func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity mediafacts.Identity) (*mediaRecognition, MediaRecognitionDecision, error) {
+	var match *mediaRecognition
+	decision := MediaRecognitionDecision{ResultCode: "NO_CANDIDATE", Message: "明确的 TMDB ID 未找到对应作品"}
+	for _, kind := range []string{"movie", "tv"} {
+		detail, err := s.detail(ctx, kind, identity.TMDBID)
+		if err != nil {
+			return nil, decision, fmt.Errorf("核对未指定类型的 TMDB ID: %w", err)
+		}
+		if detail == nil {
+			continue
+		}
+		decision = MediaRecognitionDecision{ResultCode: "NO_ELIGIBLE_CANDIDATE", Message: "TMDB 详情与来源声明不符，请核对作品"}
+		if detail.Kind != kind || detail.ID != identity.TMDBID || identity.SeasonExplicit && kind != "tv" {
+			continue
+		}
+		if code, _ := mediaRecognitionContentType(identity.ContentType, detail); code != "" {
+			continue
+		}
+		names := []string{detail.Title, detail.OriginalTitle}
+		if !mediaExactName(identity.Name, names) && !mediaExactName(identity.ChineseTitle, names) && !mediaExactName(identity.EnglishTitle, names) {
+			continue
+		}
+		if kind == "movie" && identity.Year != "" && mediaRecognitionYear(detail.Date) != identity.Year {
+			continue
+		}
+		season, ok, err := s.season(ctx, identity, detail, names, identity.Year)
+		if err != nil {
+			return nil, decision, err
+		}
+		if !ok {
+			continue
+		}
+		if match != nil {
+			return nil, MediaRecognitionDecision{ResultCode: "AMBIGUOUS_KIND", Message: "该 TMDB ID 同时匹配电影与剧集，请指定作品类型"}, nil
+		}
+		match = &mediaRecognition{Detail: detail, Season: season}
+	}
+	if match != nil {
+		decision = MediaRecognitionDecision{ResultCode: "TMDB_ID", Message: "已核实来源声明的作品及类型"}
+	}
+	return match, decision, nil
+}
+
 func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*mediaRecognitionObservation, mode string) (*mediaRecognition, error) {
 	for _, observation := range observations {
 		if err := ctx.Err(); err != nil {

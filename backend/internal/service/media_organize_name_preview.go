@@ -44,7 +44,7 @@ func (s *MediaOrganizer) PreviewName(ctx context.Context, raw string) (MediaName
 	out := MediaNamePreview{Source: strings.TrimSpace(raw)}
 	source, valid := mediaNamePreviewSource(out.Source)
 	if !valid {
-		return out, fmt.Errorf("%w：请输入一个作品名、文件名或有效的相对路径", ErrMediaOrganizeInput)
+		return out, fmt.Errorf("%w：请输入一个作品名、文件名或有效的文件路径", ErrMediaOrganizeInput)
 	}
 	name := path.Base(source)
 	mediaType := mediaFileType(name)
@@ -147,15 +147,22 @@ func mediaNamePreviewSource(raw string) (string, bool) {
 	}
 	source := strings.ReplaceAll(raw, "\\", "/")
 	if source == "" || len(source) > 4096 || !utf8.ValidString(source) || strings.IndexFunc(source, unicode.IsControl) >= 0 ||
-		strings.HasPrefix(source, "/") || strings.HasSuffix(source, "/") || strings.Contains(source, "://") ||
-		len(source) >= 2 && source[1] == ':' {
+		strings.HasPrefix(source, "//") || strings.HasSuffix(source, "/") || strings.Contains(source, "://") {
 		return "", false
 	}
+	// 预览只分析文本，将绝对路径映射到虚拟根，不访问本地文件系统。
+	if len(source) >= 2 && source[1] == ':' {
+		if len(source) < 3 || source[2] != '/' || !(source[0] >= 'A' && source[0] <= 'Z' || source[0] >= 'a' && source[0] <= 'z') {
+			return "", false
+		}
+		source = source[2:]
+	}
+	source = strings.TrimPrefix(source, "/")
 	for _, part := range strings.Split(source, "/") {
 		if part == ".." {
 			return "", false
 		}
 	}
 	source = path.Clean(source)
-	return source, source != "."
+	return source, source != "." && !path.IsAbs(source)
 }

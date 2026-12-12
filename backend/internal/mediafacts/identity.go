@@ -51,6 +51,7 @@ var identityMovie = regexp.MustCompile(`(?i)(?:^|[ ._\[【(（-])(?:MOVIE|FILM|G
 var identityMovieTag = regexp.MustCompile(`(?i)[\[【(（](?:MOVIE|FILM)[\]】)）]`)
 var identityEpisodeCount = regexp.MustCompile(`全\s*[0-9]+\s*[集话話]`)
 var identityCollection = regexp.MustCompile(`(?i)合集|\bcollection\b`)
+var identityNumericTitle = regexp.MustCompile(`^[1-9][0-9]*(?: +[0-9]+)*$`)
 var identityBareEpisode = regexp.MustCompile(`(?i)^[0-9]{2,4}(?:v[0-9]+)?$`)
 var identityVersion = regexp.MustCompile(`(?i)(?:^|[ ._-])(?:V|REV)[0-9]{1,3}(?:$|[^a-z0-9])`)
 
@@ -149,8 +150,11 @@ func ParseIdentity(name string, parents ...string) Identity {
 			title = strings.TrimSpace(prefix + " " + strings.NewReplacer("_", " ", ".", " ").Replace(value[year[0]:end]))
 		}
 		key := NameKey(title)
-		numericTitle := i == 0 && len(key) == 4 && year != nil && key != out.Year
-		if out.Name == "" && key != "" && (!onlyDigits(key) || numericTitle) && key != "season" && key != "specials" && key != "sp" {
+		// 数字片名须有独立年份证据；已整理的多段数字标题也可以由后面的标准季集坐标印证。
+		digits := onlyDigits(key)
+		numericTitle := i == 0 && digits && key != out.Year && IsNumericTitle(title) &&
+			(year != nil && (strongYear || len(key) == 4) || strings.Contains(title, " ") && ParseStandardCoordinates(value).Valid)
+		if out.Name == "" && key != "" && (!digits || numericTitle) && key != "season" && key != "specials" && key != "sp" {
 			if !ambiguousYear {
 				out.ChineseTitle, out.EnglishTitle = identityBilingualTitles(value[:end])
 				if out.ChineseTitle != "" {
@@ -250,6 +254,11 @@ func identityStripGroup(value string) string {
 		return rest
 	}
 	return value
+}
+
+// IsNumericTitle 只判断已解析标题的数字形态，不单独作为作品证据。
+func IsNumericTitle(title string) bool {
+	return identityNumericTitle.MatchString(title)
 }
 
 func onlyDigits(value string) bool {

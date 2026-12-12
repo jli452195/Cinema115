@@ -30,8 +30,9 @@ func identityBilingualTitles(raw string) (string, string) {
 		break
 	}
 	if chinese == "" {
-		boundary := strings.IndexFunc(raw, func(r rune) bool { return r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' })
-		if boundary <= 0 || raw[boundary-1] != '.' && raw[boundary-1] != '_' {
+		start := identityChinesePrefix(raw)
+		boundary := start + strings.IndexFunc(raw[start:], func(r rune) bool { return r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' })
+		if boundary <= start || raw[boundary-1] != '.' && raw[boundary-1] != '_' {
 			return "", ""
 		}
 		chinese, english = strings.Trim(raw[:boundary], " ._\t\r\n-"), raw[boundary:]
@@ -44,7 +45,27 @@ func identityBilingualTitles(raw string) (string, string) {
 	return chinese, english
 }
 
+// 只接受紧贴汉字的前置短缩写，不放宽标题中间的英文或独立发布标签。
+func identityChinesePrefix(title string) int {
+	for i, r := range title {
+		if i > 4 {
+			break
+		}
+		if unicode.Is(unicode.Han, r) {
+			return i
+		}
+		if r < 'A' || r > 'Z' {
+			break
+		}
+	}
+	return 0
+}
+
 func identityChineseTitle(title string) bool {
+	if utf8.RuneCountInString(title) > 200 {
+		return false
+	}
+	title = title[identityChinesePrefix(title):]
 	count := 0
 	for _, r := range title {
 		switch {
@@ -55,7 +76,7 @@ func identityChineseTitle(title string) bool {
 			return false
 		}
 	}
-	return count >= 2 && utf8.RuneCountInString(title) <= 200
+	return count >= 2
 }
 
 func identityEnglishTitle(title string) bool {

@@ -159,6 +159,9 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 				}
 			}
 		}
+		if group.TMDBID == 0 && input.TMDBID == 0 {
+			group.Identity = mediaRetryEpisodeIdentity(run, *video, group.Identity)
+		}
 		group.ID = "task:" + input.FileID
 		if input.Season != nil {
 			group.Identity.Season, group.Identity.SeasonExplicit = *input.Season, true
@@ -194,4 +197,26 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 		video.UpdatedAt = time.Now()
 	}
 	return nil
+}
+
+// 旧失败可能丢失数字片名、双语标题或外层 ID。仅重算当前一集，保留人工季集和待核实的写入计划。
+func mediaRetryEpisodeIdentity(run *MediaOrganizeRun, video MediaOrganizeEntry, old mediafacts.Identity) mediafacts.Identity {
+	if !video.File.EpisodeExplicit || old.Kind == "movie" || old.Conflict != "" || video.P115Move != nil || video.CD2Current != nil ||
+		video.Failure != nil && video.Failure.State == "moving" {
+		return old
+	}
+	identities, _ := mediaScanIdentities(run, []MediaOrganizeEntry{video})
+	fresh := identities[video.File.ID]
+	if fresh.Conflict != "" || fresh.Kind != "tv" || fresh.NameSource != "filename" || old.TMDBID != 0 && old.TMDBID != fresh.TMDBID {
+		return old
+	}
+	newBilingual := fresh.ChineseTitle != "" && old.ChineseTitle == ""
+	newNumeric := fresh.Name != old.Name && mediafacts.IsNumericTitle(fresh.Name)
+	if !newBilingual && !newNumeric && fresh.TMDBID == old.TMDBID {
+		return old
+	}
+	if old.SeasonExplicit {
+		fresh.Season, fresh.SeasonExplicit, fresh.SeasonSource = old.Season, true, old.SeasonSource
+	}
+	return fresh
 }

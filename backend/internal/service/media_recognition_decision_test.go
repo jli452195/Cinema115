@@ -293,3 +293,38 @@ func TestMediaRecognitionStopsAfterChosenCandidate(t *testing.T) {
 		t.Fatalf("选中后不应继续请求候选详情: %+v %+v %v", match, decision, err)
 	}
 }
+
+func TestMediaRecognitionUntypedIDFallback(t *testing.T) {
+	movie := tmdb.Item{ID: 42, Kind: "movie", Title: "快跑！孩子", Date: "2026-12-06"}
+	tv := movie
+	tv.Kind = "tv"
+	other := tv
+	other.Title = "另一部作品"
+	wrongYear := movie
+	wrongYear.Date = "2025-01-01"
+	for _, tc := range []struct {
+		name           string
+		details        []tmdb.Item
+		err            error
+		wantKind, code string
+	}{
+		{"只有电影", []tmdb.Item{movie}, nil, "movie", "TMDB_ID"},
+		{"只有剧集", []tmdb.Item{tv}, nil, "tv", "TMDB_ID"},
+		{"重号不同名", []tmdb.Item{other, movie}, nil, "movie", "TMDB_ID"},
+		{"重号同名同年", []tmdb.Item{tv, movie}, nil, "", "AMBIGUOUS_KIND"},
+		{"年份不符", []tmdb.Item{wrongYear}, nil, "", "NO_ELIGIBLE_CANDIDATE"},
+		{"片名不符", []tmdb.Item{other}, nil, "", "NO_ELIGIBLE_CANDIDATE"},
+		{"没有详情", nil, nil, "", "NO_CANDIDATE"},
+		{"另一侧查询失败", []tmdb.Item{movie}, context.DeadlineExceeded, "", "METADATA_QUERY_FAILED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMediaDecisionMetadata(tc.details...)
+			f.items = nil
+			f.detailError["tv:42"] = tc.err
+			got, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.Identity{Name: movie.Title, Year: "2026", TMDBID: 42, Season: 1})
+			if !errors.Is(err, tc.err) || decision.ResultCode != tc.code || (got == nil) != (tc.wantKind == "") || got != nil && got.Detail.Kind != tc.wantKind || f.detailCalls != 2 {
+				t.Fatalf("%+v %+v %v calls=%d", got, decision, err, f.detailCalls)
+			}
+		})
+	}
+}

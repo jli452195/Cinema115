@@ -225,6 +225,9 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 		decision.ResultCode, decision.Message = "SEARCH_INCOMPLETE", "完整片名搜索达到查询上限，请指定作品"
 		return nil, decision, nil
 	}
+	if identity.TMDBID > 0 && identity.Kind == "" {
+		return search.matchUntypedID(ctx, identity)
+	}
 	if len(search.observations) > 0 {
 		decision.ResultCode, decision.Message = "NO_ELIGIBLE_CANDIDATE", "搜索结果均未满足片名、类型、年份或季号要求"
 		if search.seasonRejection.ResultCode != "" {

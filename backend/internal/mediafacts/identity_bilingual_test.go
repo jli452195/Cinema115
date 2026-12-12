@@ -10,6 +10,8 @@ func TestParseIdentityBilingualCompleteTitles(t *testing.T) {
 		file, chinese, english, year string
 		season                       int
 	}{
+		{"U探泰拉.U.Takes.Terra.2025.S01E07.strm", "U探泰拉", "U Takes Terra", "2025", 1},
+		{"AI奇遇记.An.AI.Adventure.S01E02.mkv", "AI奇遇记", "An AI Adventure", "", 1},
 		{"你好，星期六.Hello.Saturday.2022.S05E24.2160p.WEB-DL.SDR.HEVC.AAC2.0.strm", "你好，星期六", "Hello Saturday", "2022", 5},
 		{"[你的名字我的姓氏].Once.Given.Never.Forgotten.2021.S01E40.WEB-DL.4K.EDR.HEVC.AAC-CMCTV.strm", "你的名字我的姓氏", "Once Given Never Forgotten", "2021", 1},
 		{"【你的名字我的姓氏】Once_Given_Never_Forgotten.S01E40.strm", "你的名字我的姓氏", "Once Given Never Forgotten", "", 1},
@@ -45,6 +47,9 @@ func TestParseIdentityBilingualDoesNotInventFragments(t *testing.T) {
 		"Hello.Saturday.2022.S05E24.strm",
 		"我的AI男友.2024.S01E01.strm",
 		"阿Q正传.The.True.Story.(1981).mkv",
+		"U探泰拉.S01E07.strm",
+		"U探泰拉 U Takes Terra.S01E07.strm",
+		"GROUP作品.Some.Title.S01E01.strm",
 		"新世纪 EVA Final.S01E01.mkv",
 		"中国式.AI.S01E01.mkv",
 		"你好.Hello.S01E01.mkv",

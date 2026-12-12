@@ -255,3 +255,47 @@ func TestDirectorySeasonPlaceholderKeepsIdentityConflictsAndBoundaries(t *testin
 		}
 	}
 }
+
+func TestDirectoryWorkIDOnlyCrossesMatchingReleases(t *testing.T) {
+	for _, tc := range []struct {
+		dir, file string
+		id        int
+		conflict  string
+	}{
+		{"作品 (2025) {tmdb-42}/作品.Some.Show.2025.S01.1080p", "作品.Some.Show.2025.S01E07.strm", 42, ""},
+		{"作品 (2025) {tmdb-42}/作品.S01", "S01E07.strm", 42, ""},
+		{"作品 (2025) {tmdb-42}/作品.S01", "其他.S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/作品.S01", "作品.2024.S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/作品.2024.S01", "S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/作品续篇.S01", "S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/其他/作品.S01", "S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/合集/作品.S01", "S01E07.strm", 0, ""},
+		{"作品 (2025) {tmdb-42}/作品.S01", "作品.{tmdb-43}.S01E07.strm", 43, "TMDB_ID_CONFLICT"},
+		{"作品 (2025) {tmdb-42}/作品.S01 {tmdb-43}", "S01E07.strm", 43, ""},
+	} {
+		ctx, err := ParseDirectoryContext("/strm/手动整理", tc.dir+"/"+tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ResolveIdentity(tc.file, ctx)
+		if got.TMDBID != tc.id || got.Conflict != tc.conflict || tc.id == 42 && got.TMDBIDSource != "parent:2" {
+			t.Errorf("%s/%s: %+v", tc.dir, tc.file, got)
+		}
+	}
+}
+
+func TestNumericTitleRequiresEvidence(t *testing.T) {
+	for _, tc := range []struct{ file, title string }{
+		{"12 12 12.S01E05.2160p.strm", "12 12 12"}, {"12.12.12.S01E05.strm", "12 12 12"},
+		{"12 12 12 (2026) - S01E05.strm", "12 12 12"}, {"365 (2020).mkv", "365"}, {"12345 (2026).mkv", "12345"}, {"1917 (2019).mkv", "1917"},
+		{"001.strm", ""}, {"12.strm", ""}, {"001 (2026).strm", ""}, {"12-13 (2026).strm", ""}, {"S01E05.strm", ""},
+	} {
+		ctx, err := ParseDirectoryContext(".", "strm/手动整理/"+tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveIdentity(tc.file, ctx); got.Name != tc.title {
+			t.Errorf("%s: %+v", tc.file, got)
+		}
+	}
+}

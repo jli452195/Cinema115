@@ -32,6 +32,7 @@ type DirectoryContext struct {
 	Identity  Identity
 	WorkPath  string
 	Ancestors []DirectoryFact
+	outerWork Identity
 }
 
 var directorySeason = regexp.MustCompile(`(?i)^(?:S|SEASON[ ._-]*)([0-9]{1,5})$|^第\s*([0-9一二三四五六七八九十]+)\s*季$`)
@@ -122,6 +123,14 @@ func ResolveFilenameIdentity(facts FilenameFacts, ctx DirectoryContext) Identity
 	} else if inherited.ContentType != "" && out.ContentType != inherited.ContentType {
 		identityAddConflict(&out, "CONTENT_TYPE_CONFLICT")
 	}
+	// 更远的作品目录只能给同名发布目录补 ID，不能覆盖目录内有独立片名的文件。
+	if outer := ctx.outerWork; outer.TMDBID > 0 && sameDirectoryWork(out, inherited) && sameDirectoryWork(out, outer) {
+		if out.TMDBID == 0 {
+			out.TMDBID, out.TMDBIDSource = outer.TMDBID, outer.TMDBIDSource
+		} else if out.TMDBID != outer.TMDBID {
+			identityAddConflict(&out, "TMDB_ID_CONFLICT")
+		}
+	}
 	directoryMergeConflicts(&out, inherited)
 	return out
 }
@@ -206,7 +215,7 @@ func directoryFact(name, fullPath, source string) DirectoryFact {
 	case "真人", "真人版", "真人剧", "真人电影", "liveaction":
 		fact.Role, fact.Identity.ContentType, fact.Identity.ContentTypeSource = DirectoryCategory, "live_action", source
 		return fact
-	case "root", "source", "sources", "target", "destination", "inbox", "media", "library", "download", "downloads", "cinema115", "c115整理测试", "整理测试", "待整理目录", "整理完成目录", "整理失败目录", "c115待整理目录", "c115整理完成目录", "c115整理失败目录", "来源", "来源目录", "目标", "目标目录", "根目录":
+	case "root", "source", "sources", "target", "destination", "inbox", "media", "library", "download", "downloads", "strm", "手动整理", "待整理", "cinema115", "c115整理测试", "整理测试", "待整理目录", "整理完成目录", "整理失败目录", "c115待整理目录", "c115整理完成目录", "c115整理失败目录", "来源", "来源目录", "目标", "目标目录", "根目录":
 		fact.Role = DirectoryContainer
 		return fact
 	}
@@ -228,6 +237,18 @@ func directoryFact(name, fullPath, source string) DirectoryFact {
 	return fact
 }
 
+func sameDirectoryWork(a, b Identity) bool {
+	if a.Conflict != "" || b.Conflict != "" || a.Year != "" && b.Year != "" && a.Year != b.Year ||
+		a.Kind != "" && b.Kind != "" && a.Kind != b.Kind ||
+		a.ContentType != "" && b.ContentType != "" && a.ContentType != b.ContentType {
+		return false
+	}
+	// 双语标题与单语目录可以精确对应，不按前缀或片名片段推断。
+	left, right := NameKey(a.Name), NameKey(b.Name)
+	return left != "" && right != "" && (left == right || left == NameKey(b.ChineseTitle) || left == NameKey(b.EnglishTitle) ||
+		right == NameKey(a.ChineseTitle) || right == NameKey(a.EnglishTitle))
+}
+
 func (ctx *DirectoryContext) resolve() {
 	out := Identity{Season: 1}
 	var season, category Identity
@@ -239,6 +260,13 @@ func (ctx *DirectoryContext) resolve() {
 		case DirectoryWork:
 			if ctx.WorkPath == "" && !blocked {
 				ctx.WorkPath, out = fact.Path, fact.Identity
+			} else if !blocked && out.TMDBID == 0 {
+				// 不越过合集、不同作品或已有标识继续向上查找。
+				if !sameDirectoryWork(out, fact.Identity) {
+					blocked = true
+				} else if fact.Identity.TMDBID > 0 {
+					ctx.outerWork, blocked = fact.Identity, true
+				}
 			}
 		case DirectorySeason, DirectorySpecials:
 			if !blocked && !season.SeasonExplicit && ctx.WorkPath == "" {
