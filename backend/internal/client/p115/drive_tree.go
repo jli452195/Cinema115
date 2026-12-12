@@ -104,7 +104,7 @@ func (c *ShareClient) WalkDriveFiles(ctx context.Context, cid, cookie string, vi
 		}
 		count, countErr := strconv.Atoi(response.Count.String())
 		pageOffset, offsetErr := strconv.Atoi(response.Offset.String())
-		if countErr != nil || offsetErr != nil || count < 0 || count > 1000000 || pageOffset != offset || response.Data == nil || len(response.Data) > driveTreePageSize || len(response.Data) > count-offset || len(response.Data) == 0 && offset < count || total >= 0 && total != count {
+		if countErr != nil || offsetErr != nil || count < 0 || pageOffset != offset || response.Data == nil || len(response.Data) > driveTreePageSize || len(response.Data) > count-offset || len(response.Data) == 0 && offset < count || total >= 0 && total != count {
 			return fmt.Errorf("%w：文件分页不完整", ErrDriveTreeIncomplete)
 		}
 		total = count
@@ -149,8 +149,7 @@ func driveTreeName(name string) bool {
 func (c *ShareClient) driveTreeDirectories(ctx context.Context, rootCID, pickCode, cookie string) ([]DriveTreeEntry, error) {
 	entries := make([]DriveTreeEntry, 0)
 	byID := make(map[string]int)
-	total := -1
-	for page := 1; page <= 100; page++ {
+	for page := 1; ; page++ {
 		q := url.Values{"pickcode": {pickCode}, "page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(driveTreePageSize)}}
 		raw, err := c.request(ctx, http.MethodGet, c.WebURL+"/files/downfolders?"+q.Encode(), cookie, nil)
 		if err != nil {
@@ -160,23 +159,20 @@ func (c *ShareClient) driveTreeDirectories(ctx context.Context, rootCID, pickCod
 			Root struct {
 				ID json.Number `json:"fid"`
 			} `json:"root"`
-			Count json.Number     `json:"count"`
-			More  json.RawMessage `json:"has_next_page"`
-			List  []struct {
+			More json.RawMessage `json:"has_next_page"`
+			List []struct {
 				ID     json.Number `json:"fid"`
 				Parent json.Number `json:"pid"`
 				Name   string      `json:"fn"`
 			} `json:"list"`
 		}
-		if json.Unmarshal(raw, &response) != nil || response.Root.ID.String() != rootCID || response.List == nil || len(response.List) > driveTreePageSize || string(response.More) != "false" && string(response.More) != "0" && !upstreamOK(response.More) || len(response.List) == 0 && upstreamOK(response.More) {
+		err = json.Unmarshal(raw, &response)
+		// count 可能是当前页条数，目录翻页以 has_next_page 为准。
+		more := upstreamOK(response.More)
+		if err != nil || response.Root.ID.String() != rootCID || response.List == nil || len(response.List) > driveTreePageSize ||
+			!more && string(response.More) != "false" && string(response.More) != "0" || more && len(response.List) == 0 {
 			return nil, fmt.Errorf("%w：目录分页不完整", ErrDriveTreeIncomplete)
 		}
-		count, countErr := strconv.Atoi(response.Count.String())
-		consumed := len(entries) + len(response.List)
-		if countErr != nil || count < 0 || count > 100000 || consumed > count || total >= 0 && total != count || upstreamOK(response.More) != (consumed < count) {
-			return nil, fmt.Errorf("%w：目录总数或分页已变化", ErrDriveTreeIncomplete)
-		}
-		total = count
 		for _, dir := range response.List {
 			id, parent := dir.ID.String(), dir.Parent.String()
 			_, duplicate := byID[id]
@@ -186,7 +182,7 @@ func (c *ShareClient) driveTreeDirectories(ctx context.Context, rootCID, pickCod
 			byID[id] = len(entries)
 			entries = append(entries, DriveTreeEntry{ShareFile: ShareFile{ID: id, Name: dir.Name, Directory: true}, ParentCID: parent})
 		}
-		if !upstreamOK(response.More) {
+		if !more {
 			resolved := make(map[string]string, len(entries)+1)
 			resolved[rootCID] = ""
 			depths := map[string]int{rootCID: 0}
@@ -231,5 +227,4 @@ func (c *ShareClient) driveTreeDirectories(ctx context.Context, rootCID, pickCod
 			return entries, nil
 		}
 	}
-	return nil, fmt.Errorf("%w：目录数量超过范围", ErrDriveTreeIncomplete)
 }

@@ -15,6 +15,7 @@ func TestWalkDriveFilesUsesFlatPagesAndKeepsSourceIdentity(t *testing.T) {
 	const root = "3516637914517734609"
 	const sub = "3516637914517734610"
 	const leaf = "3516637914517734611"
+	const sibling = "3516637914517734612"
 	const file1 = "3516637914517734620"
 	const file2 = "3516637914517734621"
 	var calls []string
@@ -34,11 +35,14 @@ func TestWalkDriveFilesUsesFlatPagesAndKeepsSourceIdentity(t *testing.T) {
 			if q.Get("pickcode") != "folder123" || q.Get("per_page") != "1000" {
 				t.Error("bad directory batch request")
 			}
-			if q.Get("page") == "1" {
-				// A child can precede its parent in the batched response.
-				fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"count":2,"has_next_page":true,"list":[{"fid":"%s","pid":"%s","fn":"Season 01"}]}}`, root, leaf, sub)
-			} else {
-				fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"count":2,"has_next_page":false,"list":[{"fid":"%s","pid":"%s","fn":"动画"}]}}`, root, sub, root)
+			switch q.Get("page") {
+			case "1":
+				// 上游按页返回 count，子目录也可能比父目录先返回。
+				fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"count":2,"has_next_page":true,"list":[{"fid":"%s","pid":"%s","fn":"Season 01"},{"fid":"%s","pid":"%s","fn":"Season 02"}]}}`, root, leaf, sub, sibling, sub)
+			case "2":
+				fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"count":1,"has_next_page":false,"list":[{"fid":"%s","pid":"%s","fn":"动画"}]}}`, root, sub, root)
+			default:
+				t.Errorf("unexpected directory page %q", q.Get("page"))
 			}
 		case "/files":
 			if q.Get("cid") != root || q.Get("cur") != "0" || q.Get("show_dir") != "0" || q.Get("limit") != "1000" {
@@ -68,13 +72,66 @@ func TestWalkDriveFilesUsesFlatPagesAndKeepsSourceIdentity(t *testing.T) {
 	if !reflect.DeepEqual(calls, []string{"/files/file", "/files/downfolders", "/files/downfolders", "/files", "/files"}) {
 		t.Fatalf("requests=%v", calls)
 	}
-	if len(entries) != 4 || entries[0].ID != sub || !entries[0].Directory || entries[0].RelativePath != "动画" || entries[1].ID != leaf || entries[1].RelativePath != "动画/Season 01" || entries[2].ID != file1 || entries[2].ParentCID != leaf || entries[2].RelativePath != "动画/Season 01/第01集.mkv" || entries[2].SHA1 != strings.Repeat("A", 40) || entries[3].RelativePath != "根目录.mp4" {
+	if len(entries) != 5 || entries[0].ID != sub || !entries[0].Directory || entries[0].RelativePath != "动画" ||
+		entries[1].ID != leaf || entries[1].RelativePath != "动画/Season 01" || entries[2].ID != sibling ||
+		entries[3].ID != file1 || entries[3].ParentCID != leaf || entries[3].RelativePath != "动画/Season 01/第01集.mkv" ||
+		entries[3].SHA1 != strings.Repeat("A", 40) || entries[4].RelativePath != "根目录.mp4" {
 		t.Fatalf("entries=%+v", entries)
 	}
 }
 
+func TestDriveTreeDirectoriesFollowsNextPagePast100(t *testing.T) {
+	const pageCount = 101
+	page := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page++
+		if page > pageCount || r.URL.Query().Get("page") != fmt.Sprint(page) {
+			http.Error(w, "unexpected directory page", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"100"},"has_next_page":%t,"list":[{"fid":"%d","pid":"100","fn":"目录%d"}]}}`, page < pageCount, 100+page, page)
+	}))
+	defer upstream.Close()
+	c := newTestShareClient()
+	c.WebURL = upstream.URL
+	entries, err := c.driveTreeDirectories(context.Background(), "100", "folder123", "fixed-cookie")
+	if err != nil || len(entries) != pageCount {
+		t.Fatalf("entries=%d, err=%v", len(entries), err)
+	}
+}
+
+func TestWalkDriveFilesAcceptsCountPastOneMillion(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/file":
+			fmt.Fprint(w, `{"state":true,"data":[{"file_id":"100","pick_code":"folder123","sha1":""}]}`)
+		case "/files/downfolders":
+			fmt.Fprint(w, `{"state":true,"data":{"root":{"fid":"100"},"has_next_page":false,"list":[]}}`)
+		case "/files":
+			if r.URL.Query().Get("offset") != "0" {
+				http.Error(w, "unexpected file offset", http.StatusBadRequest)
+				return
+			}
+			fmt.Fprintf(w, `{"state":true,"cid":"100","count":1000001,"offset":0,"data":[{"fid":"200","cid":"100","n":"01.mkv","s":123,"sha":"%s","pc":"pick1234"}]}`, strings.Repeat("A", 40))
+		}
+	}))
+	defer upstream.Close()
+	c := newTestShareClient()
+	c.WebURL = upstream.URL
+	stop := errors.New("已收到首批文件")
+	err := c.WalkDriveFiles(context.Background(), "100", "fixed", func(entries []DriveTreeEntry) error {
+		if len(entries) != 1 || entries[0].ID != "200" {
+			t.Errorf("entries=%+v", entries)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("读取首批文件: %v", err)
+	}
+}
+
 func TestWalkDriveFilesRejectsIncompleteOrForeignTree(t *testing.T) {
-	for _, mode := range []string{"wrong-root", "root-is-file", "folder-root", "folder-count", "folder-cycle", "foreign-folder", "folder-repeat", "folder-traversal", "folder-page", "folder-depth", "foreign-file", "foreign-file-page", "file-repeat", "file-count-change", "file-offset", "file-hash", "file-identity", "file-directory-collision", "file-traversal", "file-empty-page"} {
+	for _, mode := range []string{"wrong-root", "root-is-file", "folder-root", "folder-cycle", "foreign-folder", "folder-repeat", "folder-traversal", "folder-page", "folder-depth", "foreign-file", "foreign-file-page", "file-repeat", "file-count-change", "file-offset", "file-hash", "file-identity", "file-directory-collision", "file-traversal", "file-empty-page"} {
 		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -100,12 +157,9 @@ func TestWalkDriveFilesRejectsIncompleteOrForeignTree(t *testing.T) {
 						fmt.Fprint(w, `]}}`)
 						return
 					}
-					parent, name, tail, more, root, count := "100", "Season 01", "", "false", "100", 1
+					parent, name, tail, more, root := "100", "Season 01", "", "false", "100"
 					if mode == "folder-root" {
 						root = "999"
-					}
-					if mode == "folder-count" {
-						count = 2
 					}
 					if mode == "folder-cycle" {
 						parent = "200"
@@ -115,7 +169,6 @@ func TestWalkDriveFilesRejectsIncompleteOrForeignTree(t *testing.T) {
 					}
 					if mode == "folder-repeat" {
 						tail = `,{"fid":"200","pid":"100","fn":"duplicate"}`
-						count = 2
 					}
 					if mode == "folder-traversal" {
 						name = ".."
@@ -123,7 +176,7 @@ func TestWalkDriveFilesRejectsIncompleteOrForeignTree(t *testing.T) {
 					if mode == "folder-page" {
 						more = "null"
 					}
-					fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"count":%d,"has_next_page":%s,"list":[{"fid":"200","pid":"%s","fn":"%s"}%s]}}`, root, count, more, parent, name, tail)
+					fmt.Fprintf(w, `{"state":true,"data":{"root":{"fid":"%s"},"has_next_page":%s,"list":[{"fid":"200","pid":"%s","fn":"%s"}%s]}}`, root, more, parent, name, tail)
 				case "/files":
 					calls++
 					if mode == "foreign-file-page" {
