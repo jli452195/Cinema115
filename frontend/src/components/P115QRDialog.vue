@@ -7,13 +7,13 @@ import { p115LoginClients } from '../lib/p115-login-clients'
 import { p115Request } from '../lib/p115-api'
 import P115DirectoryDialog from './P115DirectoryDialog.vue'
 
-const props = withDefaults(defineProps<{ token: string; accountId: string; accountName: string; primary?: boolean; needsDirectory?: boolean; clientType?: string; revision?: number; mode?: 'qr' | 'cookie' }>(), { clientType: 'alipay-miniapp', mode: 'qr' })
+const props = withDefaults(defineProps<{ token: string; accountId: string; accountName: string; primary?: boolean; needsDirectory?: boolean; clientType?: string; revision?: number }>(), { clientType: 'alipay-miniapp' })
 const emit = defineEmits<{ close: []; connected: [client: string]; changed: [] }>()
 const snapshot = { ...props }
 interface Replacement { sessionId: string; oldUid: string; newUid: string; expiresAt: string }
 interface Result { status: string; connected: boolean; loginClient?: string; replacement?: Replacement }
 const client = ref(snapshot.clientType)
-const loginMode = ref(snapshot.mode)
+const loginMode = ref<'qr' | 'cookie'>('qr')
 const dialog = ref<HTMLDialogElement>()
 const title = ref<HTMLElement>()
 const qrImage = ref(''), cookie = ref(''), message = ref(''), error = ref('')
@@ -142,7 +142,7 @@ async function confirm() {
 }
 onMounted(() => {
   dialogLifecycle.acquire(); dialog.value?.showModal()
-  if (loginMode.value === 'cookie') phase.value = 'cookie'; else void createQRCode()
+  void createQRCode()
 })
 onBeforeUnmount(() => { stop(); clearSession(); cookie.value = ''; dialog.value?.close() })
 onUnmounted(() => { dialogLifecycle.release() })
@@ -182,7 +182,7 @@ onUnmounted(() => { dialogLifecycle.release() })
           <div class="text-center"><button type="button" :disabled="phase === 'loading'" class="rounded-lg bg-blue-600 px-6 py-2 text-sm text-white disabled:opacity-40" @click="createQRCode">{{ phase === 'failed' ? '重新获取二维码' : '刷新二维码' }}</button></div>
         </template>
         <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
-        <div v-if="primary && !replacement && phase !== 'success'" class="border-t border-slate-100 pt-1 text-center dark:border-slate-800">
+        <div v-if="!replacement && phase !== 'success'" class="border-t border-slate-100 pt-1 text-center dark:border-slate-800">
           <button type="button" :disabled="phase === 'saving'" class="min-h-11 rounded-md px-2 text-sm text-blue-700 enabled:hover:underline disabled:opacity-50 dark:text-blue-300" @click="switchLoginMode">{{ loginMode === 'cookie' ? '返回扫码登录' : '改用手动 Cookie 登录' }}</button>
         </div>
       </div>

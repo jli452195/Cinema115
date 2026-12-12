@@ -72,14 +72,3 @@ func ObservePoolAdmission(ctx context.Context, err error) {
 		d.mu.Unlock()
 	}
 }
-
-func (p *DynamicPool) ObserveAdmissionOutcome(outcome string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	switch outcome {
-	case "device_conflict":
-		p.metrics.DeviceConflicts++
-	case "uid_capacity_full":
-		p.metrics.CapacityDenials++
-	}
-}

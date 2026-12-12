@@ -19,7 +19,7 @@ func TestAccountSummaryFieldsAndFailures(t *testing.T) {
 		vip                string
 		bytes              int64
 	}{
-		{"vip-decimal", `{"state":true,"data":{"user_id":123,"vip":1}}`, `{"state":true,"data":{"space_info":{"all_remain":{"size":55260545842165.09}}}}`, true, true, false, "vip", 55260545842165},
+		{"vip-decimal", `{"state":true,"data":{"user_id":123,"vip":1}}`, `{"state":true,"data":{"space_info":{"all_remain":{"size":55260545842165.09},"all_total":{"size":"60000000000000"}}}}`, true, true, false, "vip", 55260545842165},
 		{"normal-zero", `{"state":1,"data":{"user_id":"123","vip":"0"}}`, `{"state":true,"data":{"space_info":{"all_remain":{"size":"0"}}}}`, true, true, false, "normal", 0},
 		{"unknown", `{"state":true,"data":{"user_id":123}}`, `{"state":true,"data":{}}`, true, false, false, "", 0},
 		{"space-error", `{"state":true,"data":{"user_id":123,"vip":1}}`, `{"state":false}`, true, false, false, "vip", 0},
@@ -45,6 +45,9 @@ func TestAccountSummaryFieldsAndFailures(t *testing.T) {
 			got, valid, err := c.QuerySummary(context.Background(), "config", "UID=123_A; SEID=test")
 			if valid != tc.valid || (err != nil) != tc.fail || got.VIP != tc.vip || got.SpaceKnown != tc.known || got.RemainingBytes != tc.bytes {
 				t.Fatalf("unexpected metadata: %+v valid=%v err=%v", got, valid, err)
+			}
+			if tc.name == "vip-decimal" && got.TotalBytes != 60000000000000 || tc.name != "vip-decimal" && got.TotalBytes != 0 {
+				t.Fatalf("unexpected total: %d", got.TotalBytes)
 			}
 			if !valid && calls != 1 {
 				t.Fatal("invalid identity queried space")

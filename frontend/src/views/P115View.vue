@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import '../styles/helper115.css'
 import { useRoute } from 'vue-router'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import RouteTabs from '../components/RouteTabs.vue'
@@ -29,7 +30,7 @@ const lifecycle = new AbortController()
 const primaryRead = shallowRef<AbortController>()
 const refreshing = computed(() => {
   if (activeTab.value === 'pool') return !!poolSection.value?.refreshing
-  return !!personalDrives.value?.busy
+  return activeTab.value === 'primary' ? !!primaryRead.value : !!personalDrives.value?.busy
 })
 
 async function loadPrimary() {
@@ -85,13 +86,16 @@ onBeforeUnmount(() => lifecycle.abort())
 </script>
 
 <template>
-  <ManagementLayout title="115 助手" description="主账号负责资源管理与默认播放；共享小号用于用户播放和秒传。" :parent="{ label: '115 网盘', to: '/115' }" @logout="$emit('logout')">
-    <template v-if="activeTab !== 'primary'" #actions><button type="button" :disabled="refreshing || adding" class="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300" @click="refresh"><P115Icon name="refresh" />{{ refreshing ? '刷新中…' : '刷新状态' }}</button></template>
-    <RouteTabs class="p115-tabs mb-3" label="115 助手导航" :active="activeTab" :tabs="tabs" fill-on-mobile>
-      <template #icon="{ tab }"><P115Icon :name="tab.name === 'primary' ? 'drive' : tab.name === 'pool' ? 'pool' : 'user'" class="!h-4 !w-4" /></template>
-    </RouteTabs>
+  <ManagementLayout class="helper115" title="115 助手" description="" mobile-section-heading mobile-centered-header mobile-back-fallback="/115" :parent="{ label: '115 网盘', to: '/115' }" @logout="$emit('logout')">
+    <template #mobile-actions>
+      <button type="button" class="grid size-[46px] place-items-center rounded-full disabled:opacity-50" :disabled="refreshing || adding" aria-label="刷新状态" @click="refresh"><P115Icon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" /></button>
+    </template>
+    <template #actions>
+      <button type="button" class="drive-more" :disabled="refreshing || adding" aria-label="刷新状态" title="刷新状态" @click="refresh"><P115Icon name="refresh" :class="{ 'motion-safe:animate-spin': refreshing }" /></button>
+    </template>
+    <RouteTabs class="p115-tabs mb-5" label="115 助手导航" :active="activeTab" :tabs="tabs" compact fill-on-mobile />
     <p v-if="actionError" role="alert" class="mb-5 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">{{ actionError }}</p>
-    <section v-if="activeTab === 'primary'" aria-label="主账号配置" class="max-w-3xl pt-3">
+    <section v-if="activeTab === 'primary'" aria-label="主账号配置" class="min-w-0">
       <div v-if="primaryError" class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-red-200 px-4 py-2 text-sm dark:border-red-900/70">
         <p role="alert" class="text-red-700 dark:text-red-300">{{ primaryError }}</p>
         <button type="button" :disabled="!!primaryRead" class="min-h-10 text-blue-700 hover:underline disabled:opacity-50 dark:text-blue-300" @click="loadPrimary">{{ primaryRead ? '读取中…' : '重试' }}</button>
@@ -108,9 +112,3 @@ onBeforeUnmount(() => lifecycle.abort())
     <PersonalDriveStatusSection v-else ref="personalDrives" :token="token" />
   </ManagementLayout>
 </template>
-
-<style scoped>
-@media (max-width: 639px) {
-  .p115-tabs { --route-tab-slot-width: 94px; }
-}
-</style>

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"strm115/backend/internal/client/p115"
 )
@@ -45,17 +44,11 @@ func TestPoolDiagnosticBoundedAndPrivate(t *testing.T) {
 		t.Fatal("mutable snapshot")
 	}
 	ObservePoolAdmission(ctx, ErrPlaybackDeviceConflict)
-	p.ObserveAdmissionOutcome(d.Snapshot().Outcome)
+	if d.Snapshot().Outcome != "device_conflict" {
+		t.Fatal(d.Snapshot())
+	}
 	ObservePoolAdmission(ctx, &PoolAdmissionError{Reason: PoolCapacityFull})
-	p.ObserveAdmissionOutcome(d.Snapshot().Outcome)
-	p.ObserveRedirect(time.Millisecond, false, 2)
-	p.ObserveRedirect(time.Millisecond, true, 0)
-	p.ObserveResolution(true, false, false) // New upload is not reuse.
-	p.ObserveResolution(true, false, true)
-	p.ObserveResolution(true, true, false) // Cached redirect avoids upload.
-	p.ObserveResolution(false, false, false)
-	m := p.Metrics()
-	if m.Requests != 2 || m.SwitchedRequests != 1 || m.Switches != 2 || m.DeviceConflicts != 1 || m.CapacityDenials != 1 || m.Resolved != 4 || m.CopyResolutions != 3 || m.CopyReuses != 2 {
-		t.Fatal(m)
+	if d.Snapshot().Outcome != "uid_capacity_full" {
+		t.Fatal(d.Snapshot())
 	}
 }

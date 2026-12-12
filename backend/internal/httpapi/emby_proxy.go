@@ -140,6 +140,7 @@ func NewEmbyProxyHandler(c service.EmbyProxyConfig, accounts *service.P115Accoun
 }
 
 type proxyRequestStartedKey struct{}
+type poolRedirectStartedKey struct{}
 
 // Only fixed endpoint categories are logged; raw paths can contain credentials.
 func proxyRequestDescription(r *http.Request) string {
@@ -518,7 +519,6 @@ func (h *embyProxyHandler) embyJSON(ctx context.Context, token, stage, path stri
 // No administrative API key is used: every redirect is authorized as the requesting Emby user.
 func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item string, fallback bool) {
 	started := time.Now()
-	switches := 0
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	ctx, userRequest := service.WithUserPlaybackRequest(ctx)
@@ -537,26 +537,21 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 		}
 		ctx = service.WithPoolAttempts(ctx, settings.MaxAttempts)
 		var diagnostic *service.PoolDiagnostic
-		ctx, diagnostic = service.WithPoolDiagnostic(ctx)
 		var apiTrace *p115.BudgetTrace
 		if service.ProxyDebugEnabled(ctx) {
+			ctx, diagnostic = service.WithPoolDiagnostic(ctx)
 			ctx, apiTrace = p115.WithBudgetTrace(ctx)
 		}
-		observed := &poolResponseWriter{ResponseWriter: w}
-		w = observed
 		defer func() {
 			if !h.cache.Members.IsPoolUser(h.config.URL, h.identities.UserID(h.config.URL, embyToken(r))) {
 				return
 			}
-			h.cache.Members.Pool.ObserveRedirect(time.Since(started), observed.status == http.StatusFound, max(switches, service.PoolAttemptSwitches(ctx)))
-			snapshot := diagnostic.Snapshot()
-			h.cache.Members.Pool.ObserveAdmissionOutcome(snapshot.Outcome)
 			if apiTrace != nil {
 				stages, origins := apiTrace.Snapshot()
 				if detail, err := json.Marshal(struct{ Stages, Origins map[string]uint64 }{stages, origins}); err == nil {
 					h.logs.Add(ctx, "DEBUG", "池请求 API 放行统计："+string(detail))
 				}
-				if detail, err := json.Marshal(snapshot); err == nil {
+				if detail, err := json.Marshal(diagnostic.Snapshot()); err == nil {
 					h.logs.Add(ctx, "DEBUG", "池候选诊断："+string(detail))
 				}
 			}
@@ -571,7 +566,6 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 			return
 		}
 		fallback = false
-		switches++
 	}
 }
 
@@ -929,9 +923,6 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 		if err := authorization.Commit(ctx); err != nil {
 			fail(playbackAuthorizationFailure(ctx, err))
 			return false
-		}
-		if h.cache.Members.IsPoolUser(h.config.URL, userID) {
-			h.cache.Members.Pool.ObserveResolution(report.FileCacheID != "", hit, report.ReusedCopy)
 		}
 	}
 	// Empty body prevents accidentally embedding signed CDN URLs into rendered HTML or logs.

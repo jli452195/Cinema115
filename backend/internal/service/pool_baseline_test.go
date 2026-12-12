@@ -216,12 +216,23 @@ func TestPoolSimulationBaseline(t *testing.T) {
 		latencies := make([]int64, workers)
 		var wg sync.WaitGroup
 		errs := make(chan error, workers)
+		// 仅在模拟中统计并发等待放行的调用，不让线上限流器维护峰值。
+		var mu sync.Mutex
+		waiting, peak := 0, 0
 		for i := 0; i < workers; i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
 				started := time.Now()
-				errs <- p115.WaitRequestBudget(ctx, "UID=7_A")
+				mu.Lock()
+				waiting++
+				peak = max(peak, waiting)
+				mu.Unlock()
+				err := p115.WaitRequestBudget(ctx, "UID=7_A")
+				mu.Lock()
+				waiting--
+				mu.Unlock()
+				errs <- err
 				latencies[i] = time.Since(started).Microseconds()
 			}(i)
 		}
@@ -232,6 +243,6 @@ func TestPoolSimulationBaseline(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		emitPoolBaseline(t, poolBaselineResult{Scenario: "api_queue", Concurrency: workers, PeakQueue: budget.Stats().PeakWaiting, Errors: map[string]int{}}, latencies)
+		emitPoolBaseline(t, poolBaselineResult{Scenario: "api_queue", Concurrency: workers, PeakQueue: peak, Errors: map[string]int{}}, latencies)
 	})
 }

@@ -19,6 +19,7 @@ func capacityPoolFixture(t *testing.T) (*DynamicPool, *memoryPoolStore, []P115Ac
 	p.now = func() time.Time { return now }
 	settings := p.Settings()
 	settings.MaxSessions = 1
+	settings.NotificationBotID = "bot"
 	if err := p.Configure(ctx, settings); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestPoolCapacityFallbackCommitsOnlyAfterSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = l.Close()
-	if p.doc.Health[accounts[0].ID] != health || len(p.Events()) != 0 {
+	if p.doc.Health[accounts[0].ID] != health || len(p.notificationEvents()) != 0 {
 		t.Fatal("capacity pressure marked a healthy account faulty")
 	}
 	if refresh.Current() || !errors.Is(refresh.Commit(ctx), ErrAccountChanged) {

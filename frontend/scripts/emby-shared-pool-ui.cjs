@@ -11,7 +11,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     let role = 'admin'
     const settings = { enabled: true, revision: 1, libraryIds: ['movies'], allowDownload: false }
     const members = ['reader', 'owner'].map((name, i) => ({ userId: name, embyId: name, embyName: name, username: name, embyState: 'active', embyCheckedAt: new Date().toISOString(), disabled: false, source: 'primary', administrator: !!i, playbackAllowed: true, personalDrive: { connected: true }, stage: 'ready' }))
-    const pool = [{ id: 'pool', uid: '501', name: '共享小号', configured: true, primary: false, revision: 1, playbackParentCid: '123', pool: { state:'ready',mode:'enabled',sessions:2,preparing:0,residual:0,retryAt:0 } }]
+    const pool = [{ id: 'pool', uid: '501', name: '共享小号', configured: true, primary: false, revision: 1, playbackParentCid: '123', pool: { state:'ready',mode:'enabled',sessions:2,retryAt:0 } }]
     await page.route('**/api/**', async route => {
       const request = route.request(), p = new URL(request.url()).pathname
       let data = {}
@@ -20,7 +20,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         const member = members.find(m => p.includes('/' + m.userId + '/'))
         const body = request.postDataJSON(); writes.push(body); member.source = body.source; data = { settings, members }
       } else if (p === '/api/admin/member-playback/accounts') data = { accounts: pool }
-      else if (p === '/api/admin/member-playback/pool') data = { settings:{maxSessions:3,maxAttempts:3,budgetSeconds:90,leaseMinutes:5,cooldownSeconds:30,uidIntervalMs:250,globalIntervalMs:50}, accounts:pool, metrics:{requests:0,succeeded:0,failed:0,switches:0,p50Ms:0,p95Ms:0,samples:0,peakUidSessions:2,resolved:0,copyResolutions:0,directLinkHits:0}, api:{requests:0,throttled:0,rejected:0,waitMs:0,waiting:0,sourceRequests:0} }
+      else if (p === '/api/admin/member-playback/pool') data = { settings:{maxSessions:3,maxAttempts:3,budgetSeconds:90,leaseMinutes:5,cooldownSeconds:30,uidIntervalMs:250,globalIntervalMs:50}, accounts:pool }
       else if (p.startsWith('/api/admin/member-playback')) data = { settings, members, proxy: { listening: true } }
       else if (p === '/api/admin/p115/accounts/pool' && request.method() === 'PUT') {
         const body = request.postDataJSON(); writes.push(body); pool[0].revision++; pool[0].name=body.name; data={accounts:pool}
@@ -50,7 +50,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     }
     assert.deepEqual(writes.slice(0, 2).map(({source,accountId})=>({source,accountId})), [{ source: 'assigned', accountId: '' }, { source: 'assigned', accountId: '' }])
     await page.goto(base + '/115/pool')
-    await page.locator('#pool .pool-stat-value').filter({ hasText: '2' }).waitFor()
+    await page.locator('#pool .slots').filter({ hasText: '2' }).waitFor()
     assert.equal(new URL(page.url()).hash, '#pool')
     assert.equal(await page.getByLabel('换号时的新网盘目录编号').count(), 0)
     await page.locator('#pool').getByRole('button', {name:'更多操作',exact:true}).click()
@@ -59,7 +59,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('button', {name:'保存名称',exact:true}).click()
     await page.getByRole('heading', {name:'共享小号 A',exact:true}).waitFor()
     assert.deepEqual(writes.at(-1), {name:'共享小号 A',revision:1})
-    await page.locator('#pool').getByRole('button', {name:'扫码登录',exact:true}).click()
+    await page.locator('#pool').getByRole('button', {name:'更多操作',exact:true}).click()
+    await page.locator('#pool').getByRole('button', {name:'重新登录',exact:true}).click()
     await selectOption(page.getByLabel('登录设备', {exact:true}), '115-ipad')
     await page.getByText('等待扫码',{exact:true}).waitFor()
     assert.deepEqual(writes.at(-1), {clientType:'115-ipad'})

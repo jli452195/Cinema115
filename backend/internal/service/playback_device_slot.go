@@ -218,9 +218,6 @@ func (a *MediaAuthorization) commitDevicePlayback(ctx context.Context) error {
 	}
 	a.retiredDevices = retiredDeviceCount(u.doc, ud, current)
 	u.doc, p.doc = ud, pd
-	if transfer && (a.retiredDevices > 0 || reserved.BorrowedKey != "") {
-		p.metrics.CapacityTransfers++
-	}
 	a.userLease.Record, a.poolLease.Record = current, lease
 	a.poolLease.assignment = pd.Assignments[lease.UserID]
 	a.userLease.handoff = nil

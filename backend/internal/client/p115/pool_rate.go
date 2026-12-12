@@ -19,7 +19,6 @@ type RequestBudget struct {
 	waiting                     int
 	uidInterval, globalInterval time.Duration
 	cooling                     time.Time
-	stats                       RequestBudgetStats
 	lastBackground              time.Time
 	clock                       func() time.Time
 	wait                        func(context.Context, time.Time) error
@@ -38,31 +37,13 @@ func (b *RequestBudget) waitUntil(ctx context.Context, at time.Time) error {
 	return waitRequest(ctx, at)
 }
 
-type RequestBudgetStats struct {
-	Requests           uint64            `json:"requests"`
-	Throttled          uint64            `json:"throttled"`
-	Rejected           uint64            `json:"rejected"`
-	WaitMS             int64             `json:"waitMs"`
-	Waiting            int               `json:"waiting"`
-	PeakWaiting        int               `json:"peakWaiting"`
-	CoolingUntil       int64             `json:"coolingUntil"`
-	BackgroundDeferred uint64            `json:"backgroundDeferred"`
-	SourceRequests     uint64            `json:"sourceRequests"`
-	Stages             map[string]uint64 `json:"stages"`
-	Origins            map[string]uint64 `json:"origins"`
-}
-
-func (b *RequestBudget) Stats() RequestBudgetStats {
+func (b *RequestBudget) CoolingUntil() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	v := b.stats
-	v.Stages = maps.Clone(b.stats.Stages)
-	v.Origins = maps.Clone(b.stats.Origins)
-	v.Waiting = b.waiting
 	if b.cooling.After(b.now()) {
-		v.CoolingUntil = b.cooling.UnixMilli()
+		return b.cooling.UnixMilli()
 	}
-	return v
+	return 0
 }
 
 type requestBudgetKey struct{}
@@ -88,12 +69,17 @@ func (b *BudgetTrace) Snapshot() (map[string]uint64, map[string]uint64) {
 }
 
 func WithDonorBudget(ctx context.Context) context.Context {
+	if ctx.Value(budgetTraceKey{}) == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, donorBudgetKey{}, true)
 }
 
-// Fixed categories only: endpoint queries, file IDs and credentials never
-// become metric keys. Counts measure API budget admissions, not CDN requests.
+// 仅反代调试日志需要请求内分类，不解析普通请求的地址，也不记录查询参数。
 func budgetEndpointContext(ctx context.Context, endpoint string) context.Context {
+	if ctx.Value(budgetTraceKey{}) == nil {
+		return ctx
+	}
 	stage := "metadata"
 	u, err := url.Parse(endpoint)
 	if err == nil {
@@ -110,7 +96,17 @@ func budgetEndpointContext(ctx context.Context, endpoint string) context.Context
 	return context.WithValue(ctx, budgetStageKey{}, stage)
 }
 
+func withBudgetStage(ctx context.Context, stage string) context.Context {
+	if ctx.Value(budgetTraceKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, budgetStageKey{}, stage)
+}
+
 func WithBudgetSource(ctx context.Context, uid string) context.Context {
+	if ctx.Value(budgetTraceKey{}) == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, sourceBudgetKey{}, uid)
 }
 
@@ -146,7 +142,6 @@ func ObserveRequestBudget(ctx context.Context, status int, retry time.Duration) 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	until := b.now().Add(max(retry, 5*time.Second))
-	b.stats.Throttled++
 	if until.After(b.cooling) {
 		b.cooling = until
 	}
@@ -169,12 +164,10 @@ func WaitRequestBudget(ctx context.Context, cookie string) error {
 	b.mu.Lock()
 	background, _ := ctx.Value(backgroundBudgetKey{}).(bool)
 	if background && b.waiting > 0 && b.now().Sub(b.lastBackground) < time.Minute {
-		b.stats.BackgroundDeferred++
 		b.mu.Unlock()
 		return ErrRateQueueFull
 	}
 	if b.waiting >= 64 {
-		b.stats.Rejected++
 		b.mu.Unlock()
 		return ErrRateQueueFull
 	}
@@ -192,7 +185,6 @@ func WaitRequestBudget(ctx context.Context, cookie string) error {
 		}
 	}
 	if len(b.next) >= 512 {
-		b.stats.Rejected++
 		b.mu.Unlock()
 		return ErrRateQueueFull
 	}
@@ -204,7 +196,6 @@ func WaitRequestBudget(ctx context.Context, cookie string) error {
 		at = b.global
 	}
 	if at.Sub(now) > 3*time.Second {
-		b.stats.Rejected++
 		b.mu.Unlock()
 		return ErrRateQueueFull
 	}
@@ -212,7 +203,7 @@ func WaitRequestBudget(ctx context.Context, cookie string) error {
 	if background {
 		b.lastBackground = now
 	}
-	b.stats.PeakWaiting = max(b.stats.PeakWaiting, b.waiting)
+
 	uidInterval, globalInterval := b.uidInterval, b.globalInterval
 	if uidInterval <= 0 {
 		uidInterval = 250 * time.Millisecond
@@ -223,45 +214,40 @@ func WaitRequestBudget(ctx context.Context, cookie string) error {
 	b.next[uid] = at.Add(uidInterval)
 	b.global = at.Add(globalInterval)
 	b.mu.Unlock()
-	defer func() { b.mu.Lock(); b.waiting--; b.stats.WaitMS += b.now().Sub(now).Milliseconds(); b.mu.Unlock() }()
+	defer func() { b.mu.Lock(); b.waiting--; b.mu.Unlock() }()
 	if err := b.waitUntil(ctx, at); err != nil {
 		return errors.Join(ErrRateQueueFull, err)
 	}
 	b.mu.Lock()
 	cooling := b.cooling.After(b.now())
-	if !cooling && ctx.Err() == nil {
-		b.stats.Requests++
-		stage, _ := ctx.Value(budgetStageKey{}).(string)
-		if stage == "" {
-			stage = "other"
-		}
-		origin := "target"
-		if source, _ := ctx.Value(sourceBudgetKey{}).(string); source == uid {
-			b.stats.SourceRequests++
-			origin = "source"
-		}
-		if donor, _ := ctx.Value(donorBudgetKey{}).(bool); donor {
-			origin = "donor"
-		}
-		if background {
-			origin = "probe"
-		}
-		if b.stats.Stages == nil {
-			b.stats.Stages = make(map[string]uint64)
-			b.stats.Origins = make(map[string]uint64)
-		}
-		b.stats.Stages[stage]++
-		b.stats.Origins[origin]++
-		if trace, _ := ctx.Value(budgetTraceKey{}).(*BudgetTrace); trace != nil {
-			trace.mu.Lock()
-			trace.stages[stage]++
-			trace.origins[origin]++
-			trace.mu.Unlock()
-		}
-	}
 	b.mu.Unlock()
 	if cooling {
 		return ErrShareThrottled
 	}
+	if trace, _ := ctx.Value(budgetTraceKey{}).(*BudgetTrace); trace != nil && ctx.Err() == nil {
+		trace.record(ctx, uid, background)
+	}
 	return ctx.Err()
+}
+
+func (b *BudgetTrace) record(ctx context.Context, uid string, background bool) {
+	stage, _ := ctx.Value(budgetStageKey{}).(string)
+	if stage == "" {
+		stage = "other"
+	}
+	source, _ := ctx.Value(sourceBudgetKey{}).(string)
+	donor, _ := ctx.Value(donorBudgetKey{}).(bool)
+	origin := "target"
+	switch {
+	case background:
+		origin = "probe"
+	case donor:
+		origin = "donor"
+	case source == uid:
+		origin = "source"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stages[stage]++
+	b.origins[origin]++
 }

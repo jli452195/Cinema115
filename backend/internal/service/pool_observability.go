@@ -3,94 +3,17 @@ package service
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"strm115/backend/internal/model"
 )
 
-// Counters reset on restart; latency keeps the latest 256 completed redirects.
-// No request identity, credential or URL is stored in metrics.
-type PoolMetrics struct {
-	StartedAt         int64  `json:"startedAt"`
-	Requests          uint64 `json:"requests"`
-	Succeeded         uint64 `json:"succeeded"`
-	Failed            uint64 `json:"failed"`
-	Switches          uint64 `json:"switches"`
-	SwitchedRequests  uint64 `json:"switchedRequests"`
-	DeviceConflicts   uint64 `json:"deviceConflicts"`
-	CapacityDenials   uint64 `json:"capacityDenials"`
-	CapacityTransfers uint64 `json:"capacityTransfers"`
-	CopyReuses        uint64 `json:"copyReuses"`
-	Allocations       uint64 `json:"allocations"`
-	Reused            uint64 `json:"reused"`
-	CopyPreferred     uint64 `json:"copyPreferred"`
-	PeakUIDSessions   int    `json:"peakUidSessions"`
-	P50MS             int64  `json:"p50Ms"`
-	P95MS             int64  `json:"p95Ms"`
-	Samples           int    `json:"samples"`
-	Waiting           int    `json:"waiting"`
-	CopyResolutions   uint64 `json:"copyResolutions"`
-	Resolved          uint64 `json:"resolved"`
-	DirectLinkHits    uint64 `json:"directLinkHits"`
-}
-
-func (p *DynamicPool) ObserveResolution(copyHit, linkHit bool, reused ...bool) {
+func (p *DynamicPool) notificationEvents() []model.PlaybackPoolEvent {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.metrics.Resolved++
-	if copyHit && (linkHit || len(reused) > 0 && reused[0]) {
-		p.metrics.CopyReuses++
-	}
-	if copyHit {
-		p.metrics.CopyResolutions++
-	}
-	if linkHit {
-		p.metrics.DirectLinkHits++
-	}
-}
-
-func (p *DynamicPool) ObserveRedirect(elapsed time.Duration, success bool, switches int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.metrics.Requests++
-	if success {
-		p.metrics.Succeeded++
-	} else {
-		p.metrics.Failed++
-	}
-	p.metrics.Switches += uint64(max(0, switches))
-	if switches > 0 {
-		p.metrics.SwitchedRequests++
-	}
-	if len(p.latencies) < 256 {
-		p.latencies = append(p.latencies, elapsed.Milliseconds())
-	} else {
-		p.latencies[p.latencyNext] = elapsed.Milliseconds()
-		p.latencyNext = (p.latencyNext + 1) % 256
-	}
-}
-
-func (p *DynamicPool) Metrics() PoolMetrics {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	v := p.metrics
-	v.Waiting = p.waiting
-	samples := append([]int64(nil), p.latencies...)
-	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-	v.Samples = len(samples)
-	if len(samples) > 0 {
-		v.P50MS = samples[(len(samples)*50+99)/100-1]
-		v.P95MS = samples[(len(samples)*95+99)/100-1]
-	}
-	return v
-}
-
-func (p *DynamicPool) Events() []model.PlaybackPoolEvent {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]model.PlaybackPoolEvent{}, p.doc.Events...)
+	return slices.Clone(p.doc.Events)
 }
 
 func poolHealthMessage(state string) string {
@@ -125,13 +48,17 @@ func (p *DynamicPool) recordHealthEvent(d *model.PlaybackPoolDocument, id string
 	if old.State == "" && current.State == "ready" {
 		return
 	}
-	now := p.now().UnixMilli()
+	// 未启用通知时只更新健康状态，移除该账号已过期的通知，避免重新绑定后误发。
+	if d.Settings.NotificationBotID == "" {
+		d.Events = slices.DeleteFunc(d.Events, func(event model.PlaybackPoolEvent) bool { return event.AccountID == id })
+		return
+	}
 	var recoveryOf uint64
 	if current.State == "ready" && current.AlertBotID == d.Settings.NotificationBotID {
 		recoveryOf = current.AlertEventID
 	}
 	d.EventSequence++
-	d.Events = append(d.Events, model.PlaybackPoolEvent{ID: d.EventSequence, AccountID: id, State: current.State, At: now, BotID: d.Settings.NotificationBotID, Since: current.FailureSince, RecoveryOf: recoveryOf})
+	d.Events = append(d.Events, model.PlaybackPoolEvent{ID: d.EventSequence, AccountID: id, State: current.State, BotID: d.Settings.NotificationBotID, Since: current.FailureSince, RecoveryOf: recoveryOf})
 	if len(d.Events) > 100 {
 		d.Events = append([]model.PlaybackPoolEvent(nil), d.Events[len(d.Events)-100:]...)
 	}
@@ -151,7 +78,7 @@ func (s *MemberPlaybackService) flushPoolNotifications(ctx context.Context) {
 	if settings.NotificationBotID == "" {
 		return
 	}
-	events := s.Pool.Events()
+	events := s.Pool.notificationEvents()
 	seen := make(map[string]bool, len(events))
 	for i := len(events) - 1; i >= 0; i-- {
 		event := events[i]

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -214,7 +215,7 @@ func (c personalMembershipChecker) QueryMembership(_ context.Context, cookie str
 	return c.query(cookie)
 }
 
-func TestPersonalDriveStatusUsesBoundAccountAndIssuedTargets(t *testing.T) {
+func TestPersonalDriveStatusUsesBoundAccountWithoutPlaybackDetails(t *testing.T) {
 	ctx := context.Background()
 	s, _, owner := memberFixture(t)
 	memberScan(t, s, owner)
@@ -256,8 +257,12 @@ func TestPersonalDriveStatusUsesBoundAccountAndIssuedTargets(t *testing.T) {
 	if view := s.View(owner); view.Source != "assigned" || view.VIP != "vip" || view.VIPCheckedAt == "" {
 		t.Fatalf("个人视图未显示绑定账号会员状态：%+v", view)
 	}
-	if len(rows) != 1 || rows[0].VIP != "vip" || rows[0].IssuedLinks != 1 || rows[0].DriveStatus.State != "ready" {
-		t.Fatalf("管理员快照与签发目标不一致：%+v", rows)
+	if len(rows) != 1 || rows[0].VIP != "vip" || rows[0].UserID != owner || rows[0].VIPCheckedAt == "" || rows[0].DriveStatus.State != "ready" {
+		t.Fatalf("管理员快照与个人绑定不一致：%+v", rows)
+	}
+	data, err := json.Marshal(rows)
+	if err != nil || strings.Contains(string(data), `"issuedLinks"`) || strings.Contains(string(data), a.ID) || strings.Contains(string(data), a.Cookie) {
+		t.Fatal("个人网盘状态泄露签发信息、完整账号编号或凭据", err)
 	}
 	updated, err := s.accounts.BindMember(ctx, r, r.EmbyName, renewed, a.Revision)
 	if err != nil {

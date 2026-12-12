@@ -1,4 +1,4 @@
-// All account operations are mocked; never modify actual 115 credentials.
+// 账号操作全部使用模拟接口，不修改真实凭据。
 const path = require('node:path'), os = require('node:os'), assert = require('node:assert/strict')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homedir(), '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'))
 ;(async () => {
@@ -21,10 +21,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const errors = [], writes = [], reads = [], passed = []
     page.on('pageerror', e => errors.push(e.message))
     let primary = { id: 'main', name: '历史名称', uid: '2461229', primary: true, configured: true, revision: 1, loginClient: 'tv', summary: {vip:'vip',spaceKnown:true,remainingBytes:1099511627776,checkedAt:'2026-10-01T00:00:00Z'} }
-    const pool = Array.from({ length: 6 }, (_, i) => ({ id: 'pool-' + i, name: '小号-' + (i + 1), uid: '121843' + i, primary: false, configured: true, revision: 1, loginClient: '115ipad', playbackParentCid: '3526857162909576292', users: ['reader', 'owner'], userCount: 2 }))
+    const pool = Array.from({ length: 6 }, (_, i) => ({ id: 'pool-' + i, name: '小号-' + (i + 1), uid: '121843' + i, primary: false, configured: true, revision: 1, loginClient: '115ipad', playbackParentCid: '3526857162909576292', pool: { state:i === 5 ? 'invalid_credentials' : 'ready', mode:'enabled', sessions:0 } }))
     const accountsPath = '/api/admin/p115/accounts', poolPath = '/api/admin/member-playback/pool', drivesPath = '/api/admin/member-playback/personal-drives'
     const sectionReads = () => reads.filter(p => [accountsPath, poolPath, drivesPath].includes(p))
-    const drives = [{ userId: 'viewer', username: '测试用户', binding: 'test-id', driveStatus: { state: 'ready', message: '最近检查通过' }, vip: 'vip', issuedLinks: 2 }]
+    const drives = [{ userId: 'viewer', username: '测试用户', driveStatus: { state: 'ready', message: '最近检查通过' }, vip: 'vip' }]
+    drives.push(
+      { userId:'waiting', username:'待检查用户', driveStatus:{state:'pending', message:'等待检查'} },
+      { userId:'invalid', username:'异常用户', driveStatus:{state:'invalid_login', message:'登录已失效，请重新登录'} },
+    )
     let rejectCookie = true, rejectDelete = false, rejectPool = false, rejectAccounts = false, statusResult = 'ready'
     await page.route('**/api/**', async route => {
       const req = route.request(), p = new URL(req.url()).pathname, method = req.method()
@@ -34,7 +38,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       if (p === '/api/auth/me') data = { user: { id: 'admin', role: 'admin', username: 'admin' } }
       else if (p === poolPath) {
         if (rejectPool) { status = 502; data = { error: '小号池读取失败' } }
-        else data = { accounts: pool, settings: { maxSessions: 3 }, metrics: { requests: 0, samples: 0, succeeded: 0, failed: 0 }, api: { waiting: 0 } }
+        else data = { accounts: pool, settings: { maxSessions: 3 } }
       } else if (p === drivesPath || p === drivesPath + '/viewer/check') data = { drives }
       else if (p === accountsPath) {
         if (method === 'POST') {
@@ -71,29 +75,33 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const refresh = page.getByRole('button', { name: '刷新状态', exact: true })
     const profile = main.getByRole('region', { name: '账号资料' })
     const connection = main.getByRole('status').filter({ has: page.locator('.primary-status') })
-    const checkButton = main.getByRole('button', { name: '检测可用性', exact: true })
-    const loginButton = main.getByRole('button', { name: '扫码登录', exact: true })
+    const checkButton = main.getByRole('button', { name: '检测登录状态', exact: true })
+    const loginButton = main.getByRole('button', { name: '重新登录', exact: true })
     async function active(name) {
       await page.locator('.p115-tabs [aria-current="page"]').filter({ hasText: name }).waitFor()
       assert.equal(await navigation.locator('[aria-current="page"]').count(), 1)
       assert.equal(await tab(name).getAttribute('aria-current'), 'page')
-      assert.equal(await page.evaluate(() => window.p115Polls.size), name === '主账号' ? 0 : 1)
+      assert.equal(await page.evaluate(() => window.p115Polls.size), name === '小号池' ? 1 : 0)
     }
     async function refreshOnly(pathname) {
       const before = sectionReads().length
-      const response = page.waitForResponse(response => new URL(response.url()).pathname === pathname)
-      await refresh.click()
-      await response
+      await page.waitForFunction(() => Array.from(document.querySelectorAll('[aria-label="刷新状态"]')).filter(el => el.getClientRects().length).length === 1)
+      await Promise.all([page.waitForResponse(response => new URL(response.url()).pathname === pathname), refresh.click()])
       await refresh.waitFor()
       assert.deepEqual(sectionReads().slice(before), [pathname])
     }
     await main.getByRole('heading', { name: '主账号', exact: true }).waitFor()
     await active('主账号')
     assert.deepEqual(sectionReads(), [accountsPath])
-    assert.equal(await refresh.count(), 0)
+    await refreshOnly(accountsPath)
+    await connection.getByText('尚未检测', {exact:true}).waitFor()
+    assert.equal(await profile.locator('progress').count(), 0)
+    primary.summary.totalBytes = 2199023255552
+    await refreshOnly(accountsPath)
+    await profile.getByText('50%', {exact:true}).waitFor()
     await profile.getByText('VIP', {exact:true}).waitFor()
     await profile.getByText('1 TB', { exact: true }).waitFor()
-    assert.equal(await profile.locator('time').getAttribute('datetime'), primary.summary.checkedAt)
+    assert.equal(await profile.locator('time').count(), 0)
     assert.equal(reads.filter(p=>p.endsWith('/status')).length,0)
     assert.equal(await shared.count(), 0)
     assert.equal(await personal.count(), 0)
@@ -107,7 +115,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await checkButton.click()
     await main.getByRole('alert').getByText('暂时无法验证 Cookie，请重试').waitFor()
     await connection.getByText('暂时无法验证', { exact: true }).waitFor()
-    assert.equal(await connection.locator('time').count(), 0)
+    assert.equal(await connection.locator('time').count(), 1)
     assert(await checkButton.evaluate(el => el.classList.contains('primary-button-accent')))
     statusResult = 'invalid'
     await checkButton.click()
@@ -116,44 +124,83 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     statusResult = 'ready'
     await checkButton.click()
     await connection.getByText('本次检测通过', { exact: true }).waitFor()
+    // 刷新后的服务器记录优先于浏览器上次检测结果，资料时间保持独立。
+    primary.summary.loginState = 'invalid'
+    primary.summary.loginCheckedAt = new Date(Date.now() - 60000).toISOString()
+    await refreshOnly(accountsPath)
+    await connection.getByText('登录失效', { exact: true }).waitFor()
+    assert.equal(await connection.locator('time').getAttribute('datetime'), primary.summary.loginCheckedAt)
+    primary.summary.loginState = 'ready'
+    primary.summary.loginCheckedAt = new Date().toISOString()
+    await refreshOnly(accountsPath)
+    await connection.getByText('最近检测通过', { exact: true }).waitFor()
+    assert.equal(await profile.locator('time').getAttribute('datetime'), primary.summary.loginCheckedAt)
     passed.push('probe-results-control-recovery-action-and-timestamp')
     for (const width of [1440, 390, 320]) {
-      await page.setViewportSize({ width, height: 900 })
+      await page.setViewportSize({ width, height: 844 })
       for (const dark of [false, true]) {
         await page.evaluate(d => document.documentElement.classList.toggle('dark', d), dark)
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
         assert(await navigation.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '三个标签应同时可见')
-        const icon = tab('主账号').locator('svg')
-        assert.equal(await icon.evaluate(el => getComputedStyle(el).width), '16px')
-        assert((await main.boundingBox()).width <= 768)
-        await page.screenshot({ path: path.join(os.tmpdir(), `cinema115-unified-${width}-${dark}.png`), fullPage: true })
+        assert.equal(await navigation.getByRole('link').count(), 3)
+        await page.waitForFunction(() => Array.from(document.querySelectorAll('[aria-label="刷新状态"]')).filter(el => el.getClientRects().length).length === 1)
+        assert((await refresh.boundingBox()).width >= 40)
+        assert.equal(await main.getByText(/常用功能|运行详情/).count(), 0)
+        await page.screenshot({ path: path.join(os.tmpdir(), `cinema115-unified-${width}-${dark}.png`), fullPage: false })
       }
     }
     await page.setViewportSize({ width: 1440, height: 900 })
+    // 局域网 HTTP 访问不一定提供 Clipboard API。
+    await page.evaluate(() => {
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined})
+      document.execCommand = command => { window.copiedUID = document.querySelector('textarea')?.value; return command === 'copy' }
+    })
+    await profile.getByRole('button',{ name:'复制 UID 2461229' }).click()
+    assert.equal(await page.evaluate(()=>window.copiedUID), primary.uid)
     await tab('小号池').click()
     await shared.getByRole('heading', { name: '小号-1', exact: true }).waitFor()
     await active('小号池')
     assert.equal(new URL(page.url()).hash, '#pool')
     assert.equal(await main.count(), 0)
-    assert.equal(await shared.getByText('会员未知',{exact:true}).count(), 6)
+    assert.equal(await shared.getByText(/会员未知|运行详情|链接数/).count(), 0)
     assert.equal(await shared.locator('article').count(), 6)
+    await shared.getByRole('searchbox').fill('1218432')
+    assert.equal(await shared.locator('article').count(), 1)
+    await shared.getByRole('searchbox').clear()
     await refreshOnly(poolPath)
-    await shared.getByRole('button', { name: '共享池更多操作' }).click()
-    await shared.getByRole('button', { name: '分配说明', exact: true }).click()
-    await page.getByRole('dialog').getByText(/不回退主网盘/).waitFor()
-    await page.getByRole('button', { name: '知道了' }).click()
+    await shared.getByText('还可分配 15 个名额').waitFor()
+    await shared.getByRole('button', { name: '只看异常 (1)' }).click()
+    assert.equal(await shared.locator('article').count(), 1)
+    await shared.getByText('登录失效').waitFor()
     await tab('个人网盘').click()
     await active('个人网盘')
     assert.equal(new URL(page.url()).hash, '#personal-drives')
     assert.equal(await shared.count(), 0)
     await personal.getByText('测试用户', { exact: true }).waitFor()
-    await personal.getByText('115 VIP', { exact: true }).waitFor()
-    assert.equal(await personal.getByRole('cell', { name: '2', exact: true }).count(), 1)
+    await personal.getByText('VIP', { exact: true }).waitFor()
+    await personal.getByText('已绑定 3 位用户').waitFor()
+    assert.equal(await personal.getByRole('searchbox').count(), 0)
+    assert.equal(await personal.getByText(/已签发|链接数|绑定编号/).count(), 0)
     await page.setViewportSize({ width: 320, height: 900 })
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert(await navigation.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
-    assert(await personal.getByRole('table').evaluate(table => table.parentElement.scrollWidth > table.parentElement.clientWidth))
+    assert.equal(await personal.getByRole('listitem').count(), 3)
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.evaluate(() => document.documentElement.classList.remove('dark'))
+    await page.getByText('已绑定 3 位用户').click()
+    await page.screenshot({ path: path.join(os.tmpdir(), 'cinema115-personal-mobile.png') })
+    await personal.getByRole('button', { name:'只看异常 (1)' }).click()
+    await personal.getByText('异常用户', {exact:true}).waitFor()
+    assert.equal(await personal.getByRole('listitem').count(), 1)
+    await personal.getByRole('button', { name:'显示全部' }).click()
+    await personal.getByText('待检查用户', {exact:true}).waitFor()
+    passed.push('personal-drive-filter-excludes-pending')
     await page.setViewportSize({ width: 1440, height: 900 })
+    drives.push(...[1,2,3].map(i => ({userId:'user'+i,username:'用户'+i,driveStatus:{state:'ready'}})))
+    await refreshOnly(drivesPath)
+    await personal.getByRole('searchbox').fill('不存在')
+    await personal.getByText('没有匹配的个人网盘').waitFor()
+    await personal.getByRole('button', {name:'清除筛选'}).click()
     await refreshOnly(drivesPath)
     const check = page.waitForResponse(response => new URL(response.url()).pathname === drivesPath + '/viewer/check')
     await personal.getByRole('button', { name: '检查 测试用户 的个人网盘' }).click()
@@ -182,19 +229,22 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert(reads.includes('/api/admin/p115/accounts/rotated-main/status'))
     assert.equal(pool[0].uid, '1218430')
     passed.push('cookie-failure-preserves-account-and-uid-change-refreshes-id')
-    assert.equal(await main.locator('details').getAttribute('open'), null)
-    await main.getByText('高级操作', { exact: true }).click()
+    const more = main.getByRole('button', { name: '主账号更多操作' })
+    await more.click()
     await main.getByRole('button', { name: '清除登录信息' }).click()
     const before = writes.length
     await page.getByRole('dialog').getByText(/资源管理与使用主网盘/).waitFor()
     await page.getByRole('button', { name: '取消', exact: true }).click()
     assert.equal(writes.length, before)
+    assert.equal(await main.getByRole('group', { name:'账号操作' }).count(), 0)
+    await more.click()
     await main.getByRole('button', { name: '清除登录信息' }).click()
     await page.getByRole('button', { name: '确认清除' }).click()
     await connection.getByText('未登录', { exact: true }).waitFor()
-    assert.equal(await profile.getByText('未知', {exact:true}).count(), 2)
+    assert.equal(await profile.getByText(/999|存储空间/).count(), 0)
     assert.equal(await checkButton.count(), 0)
     assert(pool.every(a => a.configured))
+    await more.click()
     await main.getByRole('button', { name: '删除主账号配置' }).click()
     rejectDelete = true
     await page.getByRole('button', { name: '确认删除' }).click()
@@ -218,7 +268,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert(await navigation.evaluate(el => el.getBoundingClientRect().top >= 0))
     await page.goto(base + '/helper115#personal-drives')
     await active('个人网盘')
-    await personal.getByText('115 VIP', { exact: true }).waitFor()
+    await personal.getByText('VIP', { exact: true }).waitFor()
     await tab('小号池').click()
     rejectPool = true
     await page.reload()

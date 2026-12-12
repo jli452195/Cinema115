@@ -153,14 +153,26 @@ func (a *p115AccountsAPI) status(c *gin.Context) {
 		QuerySummary(context.Context, string, string) (model.P115Summary, bool, error)
 	}); ok {
 		summary, valid, err = reader.QuerySummary(ctx, v.ID, v.Cookie)
-		if err == nil {
-			if saveErr := a.store.SaveSummary(v, summary); saveErr != nil {
-				a.fail(c, saveErr)
-				return
-			}
-		}
 	} else {
 		valid, err = a.checker.CheckCookie(ctx, v.Cookie)
+	}
+	// 仅记录管理员主动检测的结果，不把网络异常认作登录失效。
+	if v.Primary && c.Request.Context().Err() == nil {
+		state := "ready"
+		if err != nil || !valid {
+			summary, state = v.Summary, "invalid"
+			if err != nil {
+				state = "unavailable"
+			}
+		}
+		summary.LoginState = state
+		summary.LoginCheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if (err == nil || v.Primary) && c.Request.Context().Err() == nil {
+		if saveErr := a.store.SaveSummary(v, summary); saveErr != nil {
+			a.fail(c, saveErr)
+			return
+		}
 	}
 	if err != nil {
 		c.JSON(502, gin.H{"configured": true, "error": "暂时无法验证已保存的 Cookie，请重试"})

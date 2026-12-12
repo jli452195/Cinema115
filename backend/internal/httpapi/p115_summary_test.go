@@ -55,3 +55,32 @@ func TestAccountSummaryStatusAndLoginReuseVerification(t *testing.T) {
 		t.Fatal("stale summary saved across credential change")
 	}
 }
+
+func TestPrimaryStatusSeparatesSavedProfileAndHealth(t *testing.T) {
+	valid := true
+	var failure error
+	r, accounts, id := setupAccountsAPI(t, cookieCheckFunc(func(context.Context, string) (bool, error) { return valid, failure }), nil)
+	a, _ := accounts.Get(id)
+	profile := model.P115Summary{VIP: "vip", CheckedAt: "2026-10-01T00:00:00Z", SpaceKnown: true, TotalBytes: 200, RemainingBytes: 120}
+	if err := accounts.SaveSummary(a, profile); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		state string
+		code  int
+	}{{"ready", 200}, {"invalid", 200}, {"unavailable", 502}} {
+		valid = tc.state == "ready"
+		if tc.state == "unavailable" {
+			failure = context.DeadlineExceeded
+		}
+		accountRequest(t, r, "GET", "/accounts/"+id+"/status", "", tc.code)
+		got, _ := accounts.Get(id)
+		if got.Summary.LoginState != tc.state || got.Summary.LoginCheckedAt == "" || got.Revision != a.Revision {
+			t.Fatalf("unexpected status: %+v", got.Summary)
+		}
+		got.Summary.LoginState, got.Summary.LoginCheckedAt = "", ""
+		if got.Summary != profile {
+			t.Fatal("check overwrote saved profile")
+		}
+	}
+}

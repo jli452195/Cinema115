@@ -34,9 +34,6 @@ type DynamicPool struct {
 	waiting             int
 	changed             chan struct{}
 	now                 func() time.Time
-	metrics             PoolMetrics
-	latencies           []int64
-	latencyNext         int
 	probes              map[string]time.Time
 	lastBackgroundProbe time.Time
 	lastReconcile       time.Time
@@ -65,7 +62,7 @@ func NewDynamicPool(ctx context.Context, store poolStore) (*DynamicPool, error) 
 	if d.Assignments == nil {
 		d.Assignments = make(map[string]model.PlaybackPoolAssignment)
 	}
-	return &DynamicPool{store: store, doc: d, busy: make(map[string]bool), changed: make(chan struct{}), now: time.Now, probes: make(map[string]time.Time), metrics: PoolMetrics{StartedAt: time.Now().UnixMilli()}}, nil
+	return &DynamicPool{store: store, doc: d, busy: make(map[string]bool), changed: make(chan struct{}), now: time.Now, probes: make(map[string]time.Time)}, nil
 }
 
 func validatePoolSettings(s model.PlaybackPoolSettings) error {
@@ -147,11 +144,10 @@ type PoolAccountStatus struct {
 	State     string `json:"state"`
 	Mode      string `json:"mode"`
 	Sessions  int    `json:"sessions"`
-	Preparing int    `json:"preparing"`
-	Residual  int    `json:"residual"`
+	Preparing int    `json:"-"`
+	Residual  int    `json:"-"`
 	RetryAt   int64  `json:"retryAt"`
-	Active    int    `json:"active"`
-	Message   string `json:"message"`
+	Active    int    `json:"-"`
 	CheckedAt int64  `json:"checkedAt"`
 }
 
@@ -185,7 +181,6 @@ func (p *DynamicPool) AccountStatus(a P115Account) PoolAccountStatus {
 	}
 	occupancy := poolUIDOccupancy(p.doc, a.UID, p.now().UnixMilli())
 	v.Sessions, v.Active, v.Preparing, v.Residual = occupancy.total, occupancy.active, occupancy.preparing, occupancy.residual
-	v.Message = poolHealthMessage(v.State)
 	return v
 }
 
@@ -401,7 +396,6 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 					return nil, err
 				}
 			}
-			p.metrics.Reused++
 			recordPoolCandidate(ctx, a.UID, "selected", "existing_lease", previous.Generation)
 			return p.newLease(previous, a, assignment, trackAssignment), nil
 		}
@@ -497,7 +491,6 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 			recordPoolCandidate(ctx, option.UID, "eligible", "lower_rank", 0)
 		}
 	}
-	reusesSlot := sharesSlot(a)
 	if exists && previous.Issued {
 		// A previously issued CDN URL may remain in use even after failover.
 		previous.Stopped = true
@@ -524,16 +517,7 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 	if err := p.save(ctx, d); err != nil {
 		return nil, err
 	}
-	p.metrics.Allocations++
 	recordPoolCandidate(ctx, a.UID, "selected", "reserved", l.Generation)
-	additional := 1
-	if canBorrow(a) || reusesSlot {
-		additional = 0
-	}
-	p.metrics.PeakUIDSessions = max(p.metrics.PeakUIDSessions, counts[a.UID]+additional)
-	if copies[a.UID] {
-		p.metrics.CopyPreferred++
-	}
 	return p.newLease(l, a, assignment, trackAssignment), nil
 }
 

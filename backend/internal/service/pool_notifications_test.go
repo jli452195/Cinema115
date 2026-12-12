@@ -73,7 +73,7 @@ func TestPoolNotificationsConfirmPersistentFailureAndPairRecovery(t *testing.T) 
 	if fake.calls != 1 || !strings.Contains(fake.messages[0], a.Name+"（"+a.ID+"）") || !strings.Contains(fake.messages[0], "网络请求失败或超时") || !strings.Contains(fake.messages[0], "异常持续约 60 秒") {
 		t.Fatal("持续异常缺少账号、原因或持续时间", fake)
 	}
-	alertID := s.Pool.Events()[0].ID
+	alertID := s.Pool.notificationEvents()[0].ID
 	if err := s.Pool.report(ctx, a, p115.ErrPlaybackDirectory); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestPoolNotificationsConfirmPersistentFailureAndPairRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 	s.flushPoolNotifications(ctx)
-	if fake.calls != 2 || !strings.Contains(fake.messages[1], "已恢复") || !strings.Contains(fake.messages[1], "异常持续约 90 秒") || s.Pool.Events()[2].RecoveryOf != alertID {
+	if fake.calls != 2 || !strings.Contains(fake.messages[1], "已恢复") || !strings.Contains(fake.messages[1], "异常持续约 90 秒") || s.Pool.notificationEvents()[2].RecoveryOf != alertID {
 		t.Fatal("恢复未对应原异常", fake)
 	}
 	if err := s.Pool.report(ctx, a, p115.ErrShareLoginRequired); err != nil {
@@ -158,7 +158,7 @@ func TestPoolNotificationsMergeUnqueuedEventsAndSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.flushPoolNotifications(ctx)
-	if fake.calls != 2 || s.Pool.Events()[2].RecoveryOf != s.Pool.Events()[1].ID {
+	if fake.calls != 2 || s.Pool.notificationEvents()[2].RecoveryOf != s.Pool.notificationEvents()[1].ID {
 		t.Fatal("重启后丢失恢复配对", fake)
 	}
 	s.flushPoolNotifications(ctx)
@@ -193,8 +193,39 @@ func TestPoolNotificationEnqueueCannotLoseConcurrentRecovery(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("恢复提交没有完成")
 	}
-	events := s.Pool.Events()
+	events := s.Pool.notificationEvents()
 	if len(events) != 2 || events[1].RecoveryOf != events[0].ID {
 		t.Fatal("并发恢复丢失异常引用", events)
+	}
+}
+
+func TestPoolNotificationDisabledDuringRecovery(t *testing.T) {
+	s, a, fake, _ := poolNotificationFixture(t)
+	ctx := context.Background()
+	if err := s.Pool.report(ctx, a, p115.ErrShareLoginRequired); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pool.BindNotificationBot(ctx, "bot", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pool.report(ctx, a, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Pool.notificationEvents()) != 0 || s.Pool.AccountStatus(a).State != "ready" {
+		t.Fatal("关闭通知后恢复状态未更新或仍保留过期告警")
+	}
+	if err := s.Pool.BindNotificationBot(ctx, "", "bot"); err != nil {
+		t.Fatal(err)
+	}
+	s.flushPoolNotifications(ctx)
+	if fake.calls != 0 {
+		t.Fatal("重新启用后误发旧告警")
+	}
+	if err := s.Pool.report(ctx, a, p115.ErrShareLoginRequired); err != nil {
+		t.Fatal(err)
+	}
+	s.flushPoolNotifications(ctx)
+	if len(fake.keys) != 1 || fake.keys[0] != "pool-health:2" {
+		t.Fatal("后续异常未使用新的通知编号", fake.keys)
 	}
 }

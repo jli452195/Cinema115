@@ -288,7 +288,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		c.JSON(200, gin.H{"sessions": s.UserPlayback.List(), "serverTime": time.Now().UnixMilli()})
 	})
 	manage.GET("/pool", func(c *gin.Context) {
-		c.JSON(200, gin.H{"settings": s.Pool.Settings(), "accounts": s.AccountOptions(), "metrics": s.Pool.Metrics(), "api": s.PoolRequests.Stats(), "events": s.Pool.Events()})
+		c.JSON(200, gin.H{"settings": s.Pool.Settings(), "accounts": s.AccountOptions()})
 	})
 	manage.POST("/pool", func(c *gin.Context) {
 		var input model.PlaybackPoolSettings

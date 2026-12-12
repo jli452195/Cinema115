@@ -137,22 +137,33 @@ func (a *AccountClient) querySummary(ctx context.Context, cookie string) (model.
 	if err != nil || !valid {
 		return summary, valid, err
 	}
+	type spaceItem struct {
+		Size json.RawMessage `json:"size"`
+	}
 	var space struct {
 		State json.RawMessage `json:"state"`
 		Data  struct {
 			Space struct {
-				Remaining struct {
-					Size json.RawMessage `json:"size"`
-				} `json:"all_remain"`
+				Remaining spaceItem `json:"all_remain"`
+				Total     spaceItem `json:"all_total"`
 			} `json:"space_info"`
 		} `json:"data"`
 	}
 	// Space errors don't invalidate the independently verified login or VIP data.
 	if err := a.summaryJSON(ctx, a.SpaceURL, cookie, &space); err == nil && deviceFlag(space.State) {
-		value, err := strconv.ParseFloat(strings.Trim(string(space.Data.Space.Remaining.Size), `"`), 64)
-		if err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 && value < math.MaxInt64 {
-			summary.RemainingBytes, summary.SpaceKnown = int64(value), true
+		summary.RemainingBytes, summary.SpaceKnown = spaceBytes(space.Data.Space.Remaining.Size)
+		// 只有同一份响应中的总量和余量均可信时才计算使用率。
+		if total, ok := spaceBytes(space.Data.Space.Total.Size); ok && summary.SpaceKnown && total >= summary.RemainingBytes {
+			summary.TotalBytes = total
 		}
 	}
 	return summary, true, nil
+}
+
+func spaceBytes(raw json.RawMessage) (int64, bool) {
+	value, err := strconv.ParseFloat(strings.Trim(string(raw), `"`), 64)
+	if err != nil || math.IsNaN(value) || value < 0 || value >= math.MaxInt64 {
+		return 0, false
+	}
+	return int64(value), true
 }

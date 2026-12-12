@@ -7,6 +7,7 @@ import (
 	"strings"
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
+	"time"
 )
 
 var ErrAccountInvalidCookie = errors.New("Cookie 无效或已过期，原配置未修改")
@@ -62,6 +63,10 @@ func (s *P115Accounts) VerifyManagedCredential(ctx context.Context, id string, r
 	}
 	if err := ctx.Err(); err != nil {
 		return a, err
+	}
+	if a.Primary {
+		a.Summary.LoginState = "ready"
+		a.Summary.LoginCheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	return a, nil
 }

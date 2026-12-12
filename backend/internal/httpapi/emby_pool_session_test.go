@@ -220,9 +220,16 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 	if err = h.identities.Remember(upstream.URL, "token", uid); err != nil {
 		t.Fatal(err)
 	}
+	redirects, successes := 0, 0
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if strings.HasPrefix(path, "/cinema115/play?") {
+			redirects++
+			if w.Code == http.StatusFound {
+				successes++
+			}
+		}
 		return w
 	}
 	if fileReuse {
@@ -490,14 +497,20 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 			t.Fatal("pool fell back to primary")
 		}
 	}
-	metrics := members.Pool.Metrics()
-	if metrics.Requests != 10 || metrics.Succeeded != 5 || metrics.Failed != 5 || metrics.Switches != 2 || metrics.Samples != 10 {
-		t.Fatal("redirect metrics lost retries or double-counted", metrics)
+	if redirects != 10 || successes != 5 {
+		t.Fatal("取链响应次数不符", redirects, successes)
 	}
+	d, err = db.PlaybackPool(ctx)
+	if err != nil || d.Assignments[profileID].UID != drive.attempts[1] {
+		t.Fatal("故障切换未提交成功目标", err)
+	}
+	beforeChecks = drive.checks
+	beforeUsers := members.UserPlayback.List()
 	// Missing token identity still fails before pool admission; no budget change
 	// may turn client-supplied UserId into a recognized identity.
 	w = call("GET", strings.Replace(path, "api_key=token", "api_key=unknown&UserId="+uid, 1), "")
-	if w.Code != 401 || members.Pool.Metrics().Requests != 10 {
+	after, err := db.PlaybackPool(ctx)
+	if err != nil || w.Code != 401 || drive.checks != beforeChecks || len(drive.attempts) != 2 || !reflect.DeepEqual(d, after) || !reflect.DeepEqual(beforeUsers, members.UserPlayback.List()) {
 		t.Fatal("unrecognized identity reached pool", w.Code)
 	}
 	// A valid second playback by the same user is admitted when UID capacity

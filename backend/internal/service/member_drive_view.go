@@ -104,23 +104,14 @@ func (s *MemberPlaybackService) personalAccount(r model.MemberPlayback) P115Acco
 type PersonalDriveStatus struct {
 	UserID      string          `json:"userId"`
 	Username    string          `json:"username"`
-	Binding     string          `json:"binding"`
 	DriveStatus DriveHealthView `json:"driveStatus"`
-	IssuedLinks int             `json:"issuedLinks"`
 	DriveMembershipView
 }
 
 func (s *MemberPlaybackService) PersonalDriveStatuses() []PersonalDriveStatus {
-	counts := make(map[string]int)
-	if s.UserPlayback != nil {
-		for _, lease := range s.UserPlayback.List() {
-			if lease.Issued && lease.Target.AccountID != "" {
-				counts[lease.Target.AccountID]++
-			}
-		}
-	}
-	out := make([]PersonalDriveStatus, 0)
-	for _, r := range s.Records() {
+	records := s.Records()
+	out := make([]PersonalDriveStatus, 0, len(records))
+	for _, r := range records {
 		a := s.personalAccount(r)
 		if a.ID == "" {
 			continue
@@ -129,10 +120,9 @@ func (s *MemberPlaybackService) PersonalDriveStatuses() []PersonalDriveStatus {
 		if a.Cookie != "" {
 			snapshot = s.driveHealthSnapshot(a)
 		}
-		binding := strings.TrimPrefix(a.ID, "member_")
 		out = append(out, PersonalDriveStatus{
-			UserID: r.UserID, Username: r.EmbyName, Binding: binding[:min(8, len(binding))],
-			DriveStatus: snapshot.view, DriveMembershipView: snapshot.membership, IssuedLinks: counts[a.ID],
+			UserID: r.UserID, Username: r.EmbyName,
+			DriveStatus: snapshot.view, DriveMembershipView: snapshot.membership,
 		})
 	}
 	slices.SortFunc(out, func(a, b PersonalDriveStatus) int {

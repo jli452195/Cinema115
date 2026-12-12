@@ -50,10 +50,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     await page.goto(origin + '/helper115')
     const mainCard = page.getByRole('region', {name:'主账号配置'})
-    const identityClient = mainCard.getByText('登录客户端', { exact: true }).locator('..')
-    const check = () => mainCard.getByRole('button', {name:'检测可用性',exact:true}).click()
-    const openQR = () => mainCard.getByRole('button', {name:'扫码登录',exact:true}).click()
-    await identityClient.getByText('待识别', { exact: true }).waitFor()
+    const identityClient = mainCard
+    const check = () => mainCard.getByRole('button', {name:'检测登录状态',exact:true}).click()
+    const openQR = () => mainCard.getByRole('button', {name:'重新登录',exact:true}).click()
+    await identityClient.getByText('客户端待识别', { exact: true }).waitFor()
     assert.equal(await page.getByLabel('Cookie', { exact: true }).count(), 0)
     await check()
     await identityClient.getByText('115 iPad', { exact: true }).waitFor()
@@ -82,7 +82,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('dialog').waitFor({state:'detached'})
     detection = ''
     await check()
-    await identityClient.getByText('未识别', { exact: true }).waitFor()
+    await identityClient.getByText('客户端待识别', { exact: true }).waitFor()
     assert(await mainCard.getByText('本次检测通过', { exact: true }).isVisible())
     assert.equal(await mainCard.getByText('账号可用', {exact:true}).count(), 0)
     passed.push('draft-isolation-and-unidentified-valid-cookie')

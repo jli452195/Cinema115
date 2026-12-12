@@ -17,7 +17,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       const req = route.request(), url = new URL(req.url()), p = url.pathname
       let data = {}, status = 200
       if (p === '/api/auth/me') data = { user: { id: 'admin', role: 'admin', username: 'admin' } }
-      else if (p === '/api/admin/member-playback/pool') { poolReads++; data = { settings: { maxSessions:3,maxAttempts:3,budgetSeconds:90,leaseMinutes:5,cooldownSeconds:30,uidIntervalMs:250,globalIntervalMs:50,notificationBotId:'' }, accounts: pool.map(a => ({...a,pool:{state:a.configured&&a.playbackParentCid?'ready':'unconfigured',mode:'enabled',sessions:0,preparing:0,active:0,residual:0,retryAt:0}})),metrics:{requests:0,succeeded:0,failed:0,switches:0,p50Ms:0,p95Ms:0,samples:0,peakUidSessions:0,resolved:0,copyResolutions:0,directLinkHits:0},api:{requests:0,throttled:0,rejected:0,waitMs:0,waiting:0,sourceRequests:0},events:[] } }
+      else if (p === '/api/admin/member-playback/pool') { poolReads++; data = { settings: { maxSessions:3,maxAttempts:3,budgetSeconds:90,leaseMinutes:5,cooldownSeconds:30,uidIntervalMs:250,globalIntervalMs:50,notificationBotId:'' }, accounts: pool.map(a => ({...a,pool:{state:a.configured&&a.playbackParentCid?'ready':'unconfigured',mode:'enabled',sessions:0}})) } }
       else if (p === '/api/admin/member-playback/accounts') data = { accounts: pool }
       else if (p === '/api/admin/p115/accounts') {
         if (req.method() === 'POST') {
@@ -48,27 +48,36 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('dialog').getByText('先登录，再设置秒传目录。完成目录设置后，才能分配用户使用。', { exact: true }).waitFor()
     await page.getByRole('button', { name: '关闭登录弹窗' }).click()
     const card = page.locator('article').filter({ has: page.getByRole('heading', { name: '共享小号 1', exact: true }) })
-    await card.getByText('未设置（必填）', { exact: true }).waitFor()
-    assert(await card.getByRole('button', { name: '设置目录', exact: true }).isDisabled())
+    await card.getByText('未登录', { exact: true }).waitFor()
+    assert.equal(await card.getByRole('button', { name: '设置目录' }).count(), 0)
+    assert(await card.getByRole('button', { name:'扫码登录' }).isEnabled())
     passed.push('create-auto-login-and-cancel-resumable')
-    await card.getByRole('button', { name: '更多操作' }).click()
-    await card.getByRole('button', { name: '手动配置 Cookie' }).click()
+    await card.getByRole('button', { name: '扫码登录' }).click()
+    await page.getByRole('button', { name: '改用手动 Cookie 登录' }).click()
     await page.getByLabel('Cookie', { exact: true }).fill('UID=123_A; SEID=mock')
     await page.getByRole('button', { name: '验证并继续', exact: true }).click()
     await page.getByRole('dialog', { name: '设置 共享小号 1 的秒传目录' }).waitFor()
     await page.getByRole('button', { name: '关闭目录选择器' }).click()
     await card.getByText('待设置目录', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => document.body.style.overflow), '')
-    assert(await card.getByRole('button', { name: '重新检查', exact: true }).isDisabled())
+    await card.getByRole('button', { name: '更多操作' }).click()
+    assert.equal(await page.getByRole('button', { name: '检测账号', exact: true }).count(), 0)
+    assert.equal(await page.getByRole('button', { name: '设置秒传目录', exact: true }).count(), 0)
+    await page.keyboard.press('Escape')
     assert.equal(await card.getByText('已连接', { exact: true }).count(), 0)
     passed.push('cookie-login-next-step-and-missing-directory-status')
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 844 })
       for (const dark of [false, true]) {
         await page.evaluate(d => document.documentElement.classList.toggle('dark', d), dark)
-        const warning = card.getByText('未设置（必填）', { exact: true })
-        const color = await warning.evaluate(e => getComputedStyle(e).color)
-        assert.equal(color, dark ? 'rgb(248, 113, 113)' : 'rgb(220, 38, 38)')
+        const warning = card.getByText('待设置目录', { exact: true })
+        assert.equal(await warning.getAttribute('data-state'), 'invalid')
+        assert(await warning.evaluate(el => {
+          const test = document.createElement('span')
+          test.style.color = 'rgb(var(--status-danger))'; el.append(test)
+          const match = getComputedStyle(test).color === getComputedStyle(el).color
+          test.remove(); return match
+        }))
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
         await card.screenshot({ path: path.join(os.tmpdir(), `cinema115-setup-${width}-${dark ? 'dark' : 'light'}.png`) })
       }
@@ -83,15 +92,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     failSave = false
     await page.getByRole('button', { name: '保存目录并完成配置', exact: true }).click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
-    await card.getByText('秒传目录：55', { exact: true }).waitFor()
-    assert.equal(await card.getByText('未设置（必填）', { exact: true }).count(), 0)
+    await card.getByRole('button', { name: '更多操作', exact: true }).click()
+    await page.getByText('秒传目录：CID 55', { exact: true }).waitFor()
+    assert.equal(await card.getByText('待设置目录', { exact: true }).count(), 0)
     assert.equal(lastSave.parentCid, '55')
     passed.push('directory-save-failure-retry-and-complete')
     qrSuccess = true
-    await card.getByRole('button', { name: '扫码登录', exact: true }).click()
+    await page.getByRole('button', { name: '重新登录', exact: true }).click()
     await page.getByRole('dialog').waitFor({ state: 'visible' })
     await page.getByRole('dialog').waitFor({ state: 'detached' })
-    await card.getByText('检查通过', { exact: true }).waitFor()
+    await card.getByText('正常', { exact: true }).waitFor()
     assert.equal(pool[0].playbackParentCid, '55')
     passed.push('same-account-relogin-keeps-directory')
     await page.getByRole('button', { name: '添加共享小号', exact: true }).click()
@@ -100,11 +110,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('button', { name: '保存目录并完成配置', exact: true }).click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
     const second = page.locator('article').filter({ has: page.getByRole('heading', { name: '共享小号 2', exact: true }) })
-    await second.getByText('秒传目录：0', { exact: true }).waitFor()
+    await second.getByRole('button', { name: '更多操作', exact: true }).click()
+    await page.getByText('秒传目录：根目录', { exact: true }).waitFor()
     assert.equal(pool[1].playbackParentCid, '0')
     assert.equal(await page.evaluate(() => document.body.style.overflow), '')
     await page.reload()
-    await second.getByText('秒传目录：0', { exact: true }).waitFor()
+    await second.getByRole('button', { name: '更多操作', exact: true }).click()
+    await page.getByText('秒传目录：根目录', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog').count(), 0)
     passed.push('qr-login-next-step-explicit-root-and-refresh-during-passive-polling')
     assert.deepEqual(errors, [])

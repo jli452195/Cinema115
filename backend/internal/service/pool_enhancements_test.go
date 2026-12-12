@@ -45,8 +45,8 @@ func TestPoolNotificationOptInRetryAndDeduplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.flushPoolNotifications(ctx)
-	if fake.calls != 0 {
-		t.Fatal("notification without opt-in")
+	if fake.calls != 0 || len(s.Pool.notificationEvents()) != 0 || s.Pool.doc.EventSequence != 0 {
+		t.Fatal("未启用通知时不应记录事件或发送通知")
 	}
 	settings := s.Pool.Settings()
 	settings.NotificationBotID = "bot"
@@ -65,21 +65,45 @@ func TestPoolNotificationOptInRetryAndDeduplication(t *testing.T) {
 	}
 	fake.fail = true
 	s.flushPoolNotifications(ctx)
-	if s.Pool.Events()[2].Delivered {
+	if s.Pool.notificationEvents()[1].Delivered {
 		t.Fatal("failed enqueue marked delivered")
 	}
 	fake.fail = false
 	s.flushPoolNotifications(ctx)
 	s.flushPoolNotifications(ctx)
-	if fake.calls != 2 || len(fake.keys) != 1 || !s.Pool.Events()[2].Delivered {
+	if fake.calls != 2 || len(fake.keys) != 1 || !s.Pool.notificationEvents()[1].Delivered {
 		t.Fatal("duplicate or lost alert", fake)
 	}
 	if err := s.Pool.report(ctx, a, nil); err != nil {
 		t.Fatal(err)
 	}
 	s.flushPoolNotifications(ctx)
-	if fake.calls != 3 || !strings.Contains(fake.messages[1], "已恢复") || s.Pool.Events()[3].RecoveryOf != s.Pool.Events()[2].ID {
+	if fake.calls != 3 || !strings.Contains(fake.messages[1], "已恢复") || s.Pool.notificationEvents()[2].RecoveryOf != s.Pool.notificationEvents()[1].ID {
 		t.Fatal("missing paired recovery", fake)
+	}
+}
+
+func TestPoolBudgetCoolingPersistsWithoutDebugTrace(t *testing.T) {
+	p, store := poolTest(t)
+	s := &MemberPlaybackService{Pool: p}
+	ctx := p115.WithRequestBudget(context.Background(), &s.PoolRequests)
+	p115.ObserveRequestBudget(ctx, 429, time.Minute)
+	until := s.PoolRequests.CoolingUntil()
+	if err := s.PersistPoolCooling(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewDynamicPool(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if until == 0 || restarted.CoolingUntil().UnixMilli() != until {
+		t.Fatal("未启用调试时丢失全局冷却")
+	}
+	next := &MemberPlaybackService{Pool: restarted}
+	next.configurePoolRequests()
+	ctx = p115.WithRequestBudget(ctx, &next.PoolRequests)
+	if err := p115.WaitRequestBudget(ctx, "UID=2_A"); !errors.Is(err, p115.ErrShareThrottled) {
+		t.Fatal("重启后其他 UID 绕过全局冷却", err)
 	}
 }
 
@@ -133,6 +157,9 @@ func TestPoolSingleSecondaryIsolationAndRecovery(t *testing.T) {
 	now := time.Now()
 	p.now = func() time.Time { return now }
 	ctx := context.Background()
+	if err := p.BindNotificationBot(ctx, "", "bot"); err != nil {
+		t.Fatal(err)
+	}
 	main, child := poolTestAccount("main", "1"), poolTestAccount("secondary", "2")
 	main.Primary = true
 	calls := 0
@@ -161,8 +188,8 @@ func TestPoolSingleSecondaryIsolationAndRecovery(t *testing.T) {
 	if err := l.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Events()) != 2 || p.Events()[1].State != "ready" {
-		t.Fatal("missing recovery event", p.Events())
+	if len(p.notificationEvents()) != 2 || p.notificationEvents()[1].State != "ready" {
+		t.Fatal("missing recovery event", p.notificationEvents())
 	}
 }
 
@@ -171,6 +198,9 @@ func TestPoolHealthBackoffProbeDebounceAndStaleSuccess(t *testing.T) {
 	now := time.Now()
 	p.now = func() time.Time { return now }
 	ctx := context.Background()
+	if err := p.BindNotificationBot(ctx, "", "bot"); err != nil {
+		t.Fatal(err)
+	}
 	a := poolTestAccount("a", "1")
 	seq, done, err := p.beginProbe(a, true)
 	if err != nil {
@@ -201,7 +231,7 @@ func TestPoolHealthBackoffProbeDebounceAndStaleSuccess(t *testing.T) {
 	if err := p.reportChecked(ctx, a, nil, &seq); err == nil {
 		t.Fatal("failed save succeeded")
 	}
-	if len(p.Events()) != 1 {
+	if len(p.notificationEvents()) != 1 {
 		t.Fatal("uncommitted event published")
 	}
 	st.fail = false
@@ -224,8 +254,8 @@ func TestPoolHealthBackoffProbeDebounceAndStaleSuccess(t *testing.T) {
 	if second.Until-now.UnixMilli() <= first.Until-first.CheckedAt {
 		t.Fatal("no exponential backoff")
 	}
-	if len(p.Events()) != 3 {
-		t.Fatal("repeated failure spammed events", p.Events())
+	if len(p.notificationEvents()) != 3 {
+		t.Fatal("repeated failure spammed events", p.notificationEvents())
 	}
 }
 
@@ -289,17 +319,6 @@ func TestPoolCopyAffinityRejectsAmbiguousAndUnverifiedMaterial(t *testing.T) {
 	}
 }
 
-func TestPoolMetricsBoundedAndRecentQuantiles(t *testing.T) {
-	p, _ := poolTest(t)
-	for i := 0; i < 300; i++ {
-		p.ObserveRedirect(time.Duration(i)*time.Millisecond, i%2 == 0, 1)
-	}
-	m := p.Metrics()
-	if m.Requests != 300 || m.Succeeded != 150 || m.Failed != 150 || m.Switches != 300 || m.Samples != 256 || m.P50MS != 171 || m.P95MS != 287 {
-		t.Fatal(m)
-	}
-}
-
 func TestPoolOldCommitCannotClearFailureAndDirectoryIsolation(t *testing.T) {
 	p, _ := poolTest(t)
 	ctx := context.Background()
@@ -323,15 +342,18 @@ func TestPoolOldCommitCannotClearFailureAndDirectoryIsolation(t *testing.T) {
 	}
 }
 
-func TestPoolEventHistoryBoundedAndRestartDedupe(t *testing.T) {
+func TestPoolNotificationQueueBoundedAndRestartDedupe(t *testing.T) {
 	p, st := poolTest(t)
 	ctx := context.Background()
+	if err := p.BindNotificationBot(ctx, "", "bot"); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 120; i++ {
 		if err := p.report(ctx, poolTestAccount(fmt.Sprint(i), fmt.Sprint(i)), p115.ErrShareLoginRequired); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(p.Events()) != 100 {
+	if len(p.notificationEvents()) != 100 {
 		t.Fatal("unbounded event history")
 	}
 	restarted, err := NewDynamicPool(ctx, st)
@@ -344,15 +366,10 @@ func TestPoolEventHistoryBoundedAndRestartDedupe(t *testing.T) {
 	if restarted.doc.EventSequence != 120 {
 		t.Fatal("restart repeated alert")
 	}
-	settings := restarted.Settings()
-	settings.NotificationBotID = "bot"
-	if err := restarted.Configure(ctx, settings); err != nil {
-		t.Fatal(err)
-	}
 	if err := restarted.report(ctx, poolTestAccount("119", "119"), nil); err != nil {
 		t.Fatal(err)
 	}
-	last := restarted.Events()[99]
+	last := restarted.notificationEvents()[99]
 	if last.BotID != "bot" || last.State != "ready" {
 		t.Fatal(last)
 	}

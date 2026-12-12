@@ -69,14 +69,13 @@ type PlaybackPoolDocument struct {
 	Generation    uint64                            `json:"generation"`
 }
 
-// Bounded health history contains only configuration handles and safe enums.
+// 健康通知队列用于入队去重、发送前复核和恢复配对，不保存凭据。
 type PlaybackPoolEvent struct {
 	Since      int64  `json:"since,omitempty"`
 	RecoveryOf uint64 `json:"recoveryOf,omitempty"`
 	ID         uint64 `json:"id"`
 	AccountID  string `json:"accountId"`
 	State      string `json:"state"`
-	At         int64  `json:"at"`
 	BotID      string `json:"botId,omitempty"`
 	Delivered  bool   `json:"delivered,omitempty"`
 }

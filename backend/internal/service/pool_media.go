@@ -65,7 +65,7 @@ func (s *MemberPlaybackService) PersistPoolCooling() error {
 	if s.Pool == nil {
 		return nil
 	}
-	until := s.PoolRequests.Stats().CoolingUntil
+	until := s.PoolRequests.CoolingUntil()
 	if until == 0 {
 		return nil
 	}
