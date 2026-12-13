@@ -207,6 +207,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    assert.ok(layout.touchTargets.every(target => target.height >= 44 && target.width >= 44), `${reason}：所有切换和工具按钮至少44px点击区，${JSON.stringify(layout.touchTargets)}`)
   }
   await open()
+  assert.equal(await dialog.locator('.ed-missing-filter').count(), 0, '电影没有补集入口')
   assert.equal(await dialog.locator('.floating-dialog-footer').count(), 0, 'TG弹窗完全移除固定footer，把说明收进头部帮助')
   const help = dialog.getByRole('button', { name: '搜索说明', exact: true })
   await help.click()
@@ -375,7 +376,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.deepEqual(ed2kRequests.at(-1), originalPacket, '只能重放相同请求编号、目标和完整原文件集合')
   await dialog.getByRole('button', { name: '清空选择', exact: true }).click()
 
-  const screenshotDir = path.resolve(__dirname, '../../tests/browser')
+  const screenshotDir = process.env.CINEMA_UI_SCREENSHOTS || path.resolve(__dirname, '../../tests/browser')
   fs.mkdirSync(screenshotDir, { recursive: true })
   // 重新进入默认文件视图，验证用户首次查看结果时的常规信息密度。
   const beforeReopen = resolves.length
@@ -876,6 +877,68 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   releaseSearch(); holdSearch = false
   assert.deepEqual(errors, [])
   assert.ok(searches.every(search => search.tmdbId === '42' && search.kind === 'movie'))
-   console.log('TG 文件列表 UI 通过：清单读取、两路并发、暂停和重试、跨帖分页去重、取消和刷新、规格筛选、545 项批量操作、纯分享和混合清单、分享转存和 STRM，以及 320/390/1440 深浅主题。')
+
+  // 从电影切换到剧集，复用详情页已有索引和播出缓存；第一季有多版本，第二季整季未入库。
+  const tvFiles = [...links, anotherVersion, makeFilterLink(10, 'River', 2, 13, '1080p', 'SDR', 'NF', 'HHWEB')]
+  const tvSeasons = [1, 2].map(number => ({ id: number, number, name: '', episodeCount: 24, date: '2020-01-01' }))
+  await page.route('**/api/**/tmdb/detail/tv/42*', route => route.fulfill({ json: { id: 42, kind: 'tv', title: '测试剧集', originalTitle: '', overview: '', date: '2020-01-01', genres: [], countries: [], cast: [], seasons: tvSeasons, rating: 0, votes: 0, runtime: 20, episodeCount: 48, status: 'Returning Series', tmdbUrl: '', imdbUrl: '', posterUrl: '', backdropUrl: '' } }))
+  let libraryState = 'present'
+  await page.clock.install()
+  await page.route('**/api/**/emby/media/tv/42*', route => {
+   if (libraryState === 'error') return route.fulfill({ status: 503, json: { error: '索引不可用' } })
+   const items = libraryState === 'absent' ? [] : [{ id: 'ep', type: 'Episode', season: 1, episode: 14, endEpisode: 15 }]
+   return route.fulfill({ json: { media: { state: libraryState, items } } })
+  })
+  const schedule = number => ({ number, episodes: [12, 13, 14, 15, 22, 24].map(number => ({ number, date: number === 22 ? '2099-01-01' : number === 24 ? '' : '2020-01-01' })) })
+  await page.route('**/api/**/tmdb/tv/42/schedules*', route => route.fulfill({ json: { seasons: [schedule(1), schedule(2)] } }))
+  await page.route('**/api/**/tmdb/tv/42/schedule/1*', route => route.fulfill({ json: schedule(1) }))
+  await page.route('**/api/**/telegram-user/channels/search', route => route.fulfill({ json: { items: [message('11:70', channels[0], tvFiles)], warnings: [], hasMore: false } }))
+  await page.goto(new URL('/tv/42', page.url()).href)
+  await open()
+  const toggleMissing = dialog.locator('.ed-missing-filter')
+  await toggleMissing.filter({ hasText: '只看可补 2 集' }).waitFor()
+  assert.deepEqual(await dialog.locator('.ed-episode.is-missing').allTextContents(), ['S01E13', 'S01E13', 'S02E13'])
+  const requests = []
+  page.on('request', req => { if (req.url().includes('/api/')) requests.push(req.url()) })
+  for (const [width, dark] of [[1440, false], [390, true], [320, false]]) {
+   await page.setViewportSize({ width, height: 900 })
+   await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark)
+   await page.waitForTimeout(350)
+   const highlighted = row('13').locator('.ed-episode')
+   assert.equal(await highlighted.evaluate(el => getComputedStyle(el).color), dark ? 'rgb(252, 211, 77)' : 'rgb(146, 64, 14)')
+   assert.ok(await dialog.locator('.ed-selection').evaluate(el => {
+    const delta = el.querySelector('label').offsetTop - el.querySelector('.ed-missing-filter').offsetTop
+    return el.scrollWidth <= el.clientWidth && Math.abs(delta) < 8
+   }), '可补入口与全选同一行且不溢出')
+   if (process.env.CINEMA_UI_SCREENSHOTS) await page.screenshot({ path: path.join(screenshotDir, 'telegram-coverage-' + width + '.png') })
+  }
+  await row('14').getByRole('checkbox').click()
+  await toggleMissing.click()
+  assert.equal(await dialog.locator('.ed-file').count(), 3)
+  assert.equal(await dialog.locator('.ed-file input:checked').count(), 0, '只筛选，不自动选择')
+  await dialog.getByText('（1 项在其他筛选中）', { exact: true }).waitFor()
+  await query.fill('E14')
+  await dialog.getByText('当前筛选下没有可补的文件').waitFor()
+  await query.fill('S01E13')
+  assert.equal(await toggleMissing.locator('strong').textContent(), '1')
+  await query.fill('')
+  await toggleMissing.click()
+  assert.equal(await row('14').getByRole('checkbox').isChecked(), true)
+  await viewControl.getByRole('button', { name: '按版本', exact: true }).click()
+  assert.deepEqual(await dialog.locator('.ed-group-missing').allTextContents(), ['可补 1 集', '可补 1 集', '可补 1 集'])
+  await dialog.locator('.ed-group-toggle').first().click()
+  assert.equal(await dialog.locator('.ed-episode.is-missing').count(), 1)
+  assert.deepEqual(requests, [], '可补筛选、版本切换和勾选不发请求')
+  if (process.env.CINEMA_UI_SCREENSHOTS) await page.screenshot({ path: path.join(screenshotDir, 'telegram-coverage-versions.png') })
+  await toggleMissing.click()
+  for (const state of ['error', 'present', 'stale', 'present', 'absent']) {
+   libraryState = state
+   await page.clock.fastForward(31000)
+   await toggleMissing.waitFor({ state: state === 'present' ? 'visible' : 'hidden' })
+   assert.equal(await dialog.locator('.ed-group-missing').count(), state === 'present' ? 3 : 0, '刷新后只使用可靠索引：' + state)
+   assert.equal(await dialog.locator('.ed-episode.is-missing').count(), state === 'present' ? 1 : 0)
+  }
+  assert.deepEqual(errors, [])
+  console.log('TG 文件列表 UI 通过：缺集高亮及去重筛选、清单读取、两路并发、暂停和重试、跨帖分页去重、取消和刷新、规格筛选、545 项批量操作、纯分享和混合清单、分享转存和 STRM，以及 320/390/1440 深浅主题。')
  } finally { await browser.close() }
 })().catch(error => { console.error(error); process.exitCode = 1 })

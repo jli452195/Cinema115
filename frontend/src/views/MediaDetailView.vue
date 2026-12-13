@@ -17,7 +17,7 @@ import { useMediaColors } from '../composables/useMediaColors'
 import { useToast } from '../composables/useToast'
 import { useTMDBSeasons, type CacheInfo } from '../composables/useTMDBSeasons'
 import { provideEmbyVersionCache } from '../composables/useEmbyVersionCache'
-import { formatEpisodeRanges, localDateKey, seasonLibraryProgress } from '../types/seasonLibrary'
+import { episodeHasAired, formatEpisodeRanges, localDateKey, seasonLibraryProgress, type MissingEpisodes } from '../types/seasonLibrary'
 import { copyText } from '../utils/clipboard'
 import { formatScrapeName } from '../utils/mediaNaming'
 import { tmdbDetailPosterThumbnail, tmdbImageURL } from '../utils/tmdbImage'
@@ -176,14 +176,30 @@ let namingNoticeTimer: number | undefined
 const metadataBusy = computed(() => metadataRefreshing.value || Object.values(schedules.value).some(state => state.loading) || Object.values(seasons.value).some(state => state.loading))
 const today = ref(localDateKey())
 const dateTimer = window.setInterval(() => { today.value = localDateKey() }, 60000)
+function seasonEpisodes(number: number) {
+  return schedules.value[number]?.data?.episodes || seasons.value[number]?.data?.episodes
+}
 const seasonProgress = computed(() => Object.fromEntries((detail.value?.seasons || []).flatMap(season => {
   if (seasonState(season.number) !== 'present') return []
-  const episodes = schedules.value[season.number]?.data?.episodes || seasons.value[season.number]?.data?.episodes
+  const episodes = seasonEpisodes(season.number)
   return episodes ? [[season.number, seasonLibraryProgress(episodes, embyEpisodes.value[season.number] || new Set<number>(), season.episodeCount, today.value)]] : []
 })))
 const reliableLibrary = computed(() => embyMedia.value?.state === 'present' || embyMedia.value?.state === 'absent')
 const hasIndexedEpisodes = computed(() => embyMedia.value?.state === 'present' && Object.values(embyEpisodes.value).some(episodes => episodes.size > 0))
-// 先用本地入库集号判断该季是否有媒体，无媒体时不读取或计算播出进度。
+// 只比对已确认播出的分集。自定义剧集组与资源编号没有可靠映射时不推断。
+const missingEpisodes = computed<MissingEpisodes | undefined>(() => {
+  if (props.kind !== 'tv' || !detail.value || detail.value.numbering?.groupId || !embyReadSucceeded.value || !hasIndexedEpisodes.value) return
+  const missing = new Map<number, Set<number>>()
+  for (const { number } of detail.value.seasons) {
+    const episodes = seasonEpisodes(number)
+    if (!episodes?.length) continue
+    // 整季未入库时详情页没有进度条，仍可用已有分集缓存判断，不额外请求。
+    const gaps = seasonProgress.value[number]?.missing ?? episodes.filter(ep => episodeHasAired(ep, today.value)).map(ep => ep.number)
+    if (gaps.length) missing.set(number, new Set(gaps))
+  }
+  return missing
+})
+// 详情页只为已有媒体的季加载播出进度。
 function seasonState(number: number) {
   if (!reliableLibrary.value) return embyMedia.value?.state
   return embyMedia.value?.state === 'present' && embyEpisodes.value[number]?.size ? 'present' : 'absent'
@@ -343,7 +359,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
   <div class="media-detail flex min-h-screen flex-col" :style="mediaColorStyle">
     <TMDBEpisodeGroupDialog v-if="isPortalAdmin && kind === 'tv' && numberingOpen && detail" :token="token" :tmdb-id="tmdbId" :title="detail.title" @close="numberingOpen = false" @saved="numberingSaved" />
     <BotSearchDialog v-if="isPortalAdmin && searchConfigured.bot && botSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :theme-colors="mediaColorStyle" @close="botSearchOpen = false" />
-    <TelegramChannelSearchDialog v-if="isPortalAdmin && searchConfigured.channels && channelSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" @close="channelSearchOpen = false" />
+    <TelegramChannelSearchDialog v-if="isPortalAdmin && searchConfigured.channels && channelSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :missing-episodes="missingEpisodes" @close="channelSearchOpen = false" />
     <RE0SearchDialog v-if="isPortalAdmin && searchConfigured.re0 && re0SearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :theme-colors="mediaColorStyle" @close="re0SearchOpen = false" />
     <GyingSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.gying && gyingSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :imdb-id="detail.imdbId" :date="detail.date" :seasons="detail.seasons" :theme-colors="mediaColorStyle" @close="gyingSearchOpen = false" />
     <WoniuSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.woniu && woniuSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :theme-colors="mediaColorStyle" @close="woniuSearchOpen = false" />

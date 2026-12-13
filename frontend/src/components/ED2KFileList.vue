@@ -4,6 +4,7 @@ import { IconChevronDown, IconChevronRight, IconCloudDownload, IconFile, IconAdj
 import SelectMenu from './SelectMenu.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileRow from './ED2KFileRow.vue'
+import { episodeCoverage, type MissingEpisodes } from '../types/seasonLibrary'
 import { applyRangeSelection } from '../utils/organizeSelection'
 import { filterTelegramFiles, groupTelegramFiles, type TelegramFile, type TelegramFileGroup } from '../utils/telegramFiles'
 import { defaultTelegramFileFilters, resolveTelegramFileFilters, type TelegramFileFilterField } from '../utils/telegramFileFilters'
@@ -13,7 +14,7 @@ import { copyText } from '../utils/clipboard'
 import { useToast } from '../composables/useToast'
 import { useHorizontalScrollTrack } from '../composables/useHorizontalScrollTrack'
 
-const props = defineProps<{ files: TelegramFile[]; query: string; token: string; signal: AbortSignal; share: TelegramED2KShareController }>()
+const props = defineProps<{ files: TelegramFile[]; missingEpisodes?: MissingEpisodes; query: string; token: string; signal: AbortSignal; share: TelegramED2KShareController }>()
 const emit = defineEmits<{ settings: [] }>()
 const actions = useTelegramFileActions(props.token, props.signal), toast = useToast()
 const anyBusy = computed(() => actions.busy.value || props.share.busy.value)
@@ -37,8 +38,20 @@ const cloudReady = actions.cloudTarget.canSubmit
 const cloudTargetLabel = computed(() => actions.cloudTarget.target.value?.name)
 const cloudSingleLocked = computed(() => actions.cloudTarget.targets.value.length === 1 && !!actions.cloudTarget.selectedID.value && !actions.cloudTarget.reconfirmMessage.value)
 const strmSingleLocked = computed(() => actions.targets.value.length === 1 && !!actions.targetID.value)
-const visible = computed(() => filterTelegramFiles(filtering.value.files, { sort: sort.value }))
-const groups = computed(() => view.value === 'versions' ? groupTelegramFiles(visible.value) : [{ id: 'files', title: '', files: visible.value }])
+const onlyMissing = ref(false)
+// 关键词暂时没有命中时保留筛选，只有媒体库依据失效或已补齐时才自动退出。
+watch(() => props.missingEpisodes?.size, size => { if (!size) onlyMissing.value = false })
+const coverage = computed(() => episodeCoverage(filtering.value.files, props.missingEpisodes))
+const visible = computed(() => {
+  const files = onlyMissing.value ? filtering.value.files.filter(file => coverage.value.matches.has(file.id)) : filtering.value.files
+  return filterTelegramFiles(files, { sort: sort.value })
+})
+const groups = computed(() => {
+  if (view.value === 'files') return [{ id: 'files', title: '', files: visible.value, missingCount: 0 }]
+  return groupTelegramFiles(visible.value).map(group => ({
+    ...group, missingCount: coverage.value.count ? episodeCoverage(group.files, props.missingEpisodes).count : 0,
+  }))
+})
 // 当前屏幕渲染且可见的行顺序：按版本视图只包含已展开分组，避免 Shift 连选跨入折叠组。
 const renderedRows = computed(() => view.value === 'versions' ? groups.value.flatMap(group => expandedGroups.value.has(group.id) ? group.files : []) : visible.value)
 const chosen = computed(() => props.files.filter(file => selected.value.has(file.id)))
@@ -184,6 +197,10 @@ defineExpose({ batchBar })
     </div>
     <div class="ed-selection">
       <label :title="`全选当前筛选的 ${visible.length} 个文件`"><input type="checkbox" :checked="allSelected" :indeterminate.prop="partiallySelected" :disabled="anyBusy || !visible.length" aria-label="选择当前筛选文件" @change="selectVisible(($event.target as HTMLInputElement).checked)" /><span>全选</span><span>显示 {{ visible.length }} / {{ files.length }} 个文件</span></label>
+      <button v-if="coverage.count || onlyMissing" type="button" class="ed-missing-filter" :aria-pressed="onlyMissing"
+        title="只显示媒体库缺少且已播出的剧集，按季集去重统计" @click="onlyMissing = !onlyMissing">
+        只看可补 <strong>{{ coverage.count }}</strong> 集
+      </button>
       <div class="ed-target-controls">
         <span v-if="actions.cloudTarget.loading.value && !actions.cloudTarget.loaded.value" class="ed-target-static"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载</span><span>读取中…</span></span>
         <button v-else-if="actions.cloudTarget.error.value" type="button" class="ed-target-action is-error" :disabled="anyBusy || actions.cloudTarget.loading.value" :title="actions.cloudTarget.error.value" @click="actions.cloudTarget.load()"><IconCloudDownload :size="15" aria-hidden="true" /><span>云下载目录重试</span></button>
@@ -235,20 +252,31 @@ defineExpose({ batchBar })
       <button type="button" class="ed-notice-action" :disabled="anyBusy" @click="share.retrySingle(hiddenShareRetryFile)">核实原批次</button>
       <RouterLink to="/115/ed2k-share" @click="emit('settings')">查看分享任务</RouterLink>
     </p>
-    <div v-if="!visible.length" class="ed-empty"><p>{{ files.length ? '没有匹配的文件' : '暂未找到 ED2K 文件' }}</p><button v-if="files.length" type="button" @click="reset">重置规格筛选</button></div>
-    <div v-for="group in groups" v-else :key="group.id" class="ed-group">
-      <section v-if="view === 'versions'" class="ed-group-card" :class="{ 'is-expanded': isGroupExpanded(group.id) }">
-        <div class="ed-group-header">
-          <label class="ed-group-check" @click.stop><input type="checkbox" :checked="groupChecked(group)" :indeterminate.prop="groupPartial(group)" :disabled="anyBusy || !group.files.length" :aria-label="`选择版本 ${group.title}`" @change="toggleGroupSelection(group)" /></label>
-          <button type="button" class="ed-group-toggle" :aria-expanded="isGroupExpanded(group.id)" :aria-controls="groupPanelID(group.id)" @click="toggleGroupExpanded(group.id)">
-            <component :is="isGroupExpanded(group.id) ? IconChevronDown : IconChevronRight" :size="15" class="ed-group-chevron" aria-hidden="true" />
-            <strong class="ed-group-name">{{ group.title }}</strong>
+    <div v-if="!visible.length" class="ed-empty">
+      <p>{{ onlyMissing ? '当前筛选下没有可补的文件' : files.length ? '没有匹配的文件' : '暂未找到 ED2K 文件' }}</p>
+      <button v-if="onlyMissing" type="button" @click="onlyMissing = false">取消只看可补</button>
+      <button v-else-if="files.length" type="button" @click="reset">重置规格筛选</button>
+    </div>
+    <div v-for="group in groups" v-else :key="group.id" class="ed-group" :class="{ 'ed-group-card': view === 'versions', 'is-expanded': isGroupExpanded(group.id) }">
+      <div v-if="view === 'versions'" class="ed-group-header">
+        <label class="ed-group-check" @click.stop><input type="checkbox" :checked="groupChecked(group)" :indeterminate.prop="groupPartial(group)" :disabled="anyBusy || !group.files.length" :aria-label="`选择版本 ${group.title}`" @change="toggleGroupSelection(group)" /></label>
+        <button type="button" class="ed-group-toggle" :aria-expanded="isGroupExpanded(group.id)" :aria-controls="groupPanelID(group.id)" @click="toggleGroupExpanded(group.id)">
+          <component :is="isGroupExpanded(group.id) ? IconChevronDown : IconChevronRight" :size="15" class="ed-group-chevron" aria-hidden="true" />
+          <strong class="ed-group-name">{{ group.title }}</strong>
+          <span class="ed-group-summary">
+            <span v-if="group.missingCount" class="ed-group-missing">可补 <strong>{{ group.missingCount }}</strong> 集</span>
             <span class="ed-group-count"><template v-if="groupSelectedCount(group)">已选 {{ groupSelectedCount(group) }} / </template>{{ group.files.length }} 个文件</span>
-          </button>
-        </div>
-        <ul v-if="isGroupExpanded(group.id)" :id="groupPanelID(group.id)" class="ed-files ed-group-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="anyBusy" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :share="share.rowStatus(file)" :share-disabled="share.rowDisabled(file)" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @share="share.submitSingle(file)" @retry-share="share.retrySingle(file)" @generate="actions.generate([file])" @settings="emit('settings')" /></ul>
-      </section>
-      <ul v-else class="ed-files" aria-label="ED2K 文件列表"><ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :selected="selected.has(file.id)" :disabled="anyBusy" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady" :share="share.rowStatus(file)" :share-disabled="share.rowDisabled(file)" :strm="actions.strmStatus(file)" @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @share="share.submitSingle(file)" @retry-share="share.retrySingle(file)" @generate="actions.generate([file])" @settings="emit('settings')" /></ul>
+          </span>
+        </button>
+      </div>
+      <ul v-if="view === 'files' || isGroupExpanded(group.id)" :id="view === 'versions' ? groupPanelID(group.id) : undefined"
+        class="ed-files" :class="{ 'ed-group-files': view === 'versions' }" aria-label="ED2K 文件列表">
+        <ED2KFileRow v-for="file in group.files" :key="file.id" :file="file" :can-fill="coverage.matches.has(file.id)"
+          :selected="selected.has(file.id)" :disabled="anyBusy" :cloud="actions.cloudStatus(file)" :cloud-disabled="!cloudReady"
+          :share="share.rowStatus(file)" :share-disabled="share.rowDisabled(file)" :strm="actions.strmStatus(file)"
+          @select="toggle(file, $event)" @copy="copy([file])" @download="actions.download([file])" @share="share.submitSingle(file)"
+          @retry-share="share.retrySingle(file)" @generate="actions.generate([file])" @settings="emit('settings')" />
+      </ul>
     </div>
   </section>
 </template>
@@ -260,6 +288,9 @@ defineExpose({ batchBar })
 .dark .ed-workspace { --ed-seg-indicator: rgb(255 255 255 / 14%); --ed-seg-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%); }
 .ed-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 36px; font-size: 12px; color: var(--search-dialog-muted); }
 .ed-selection label { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; }
+.ed-missing-filter { min-height: 34px; padding-inline: 8px; border-radius: 8px; color: var(--search-dialog-text); }
+.ed-missing-filter[aria-pressed="true"] { color: var(--search-dialog-primary); background: var(--search-dialog-action-background); text-decoration: underline; text-underline-offset: 3px; }
+.ed-missing-filter strong, .ed-group-missing strong { color: rgb(var(--status-warning)); }
 .ed-selection input { width: 15px; height: 15px; accent-color: var(--search-dialog-primary); }
 button:disabled { opacity: .45; cursor: default; }
 /* 统一规格筛选、排序下拉与文件/版本分段器为全站低饱和灰蓝圆胶囊体系，消除方圆混杂与框套框。 */
@@ -317,7 +348,7 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-group-toggle { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; min-height: 36px; padding: 4px 2px; border: 0; border-radius: 8px; background: transparent; color: var(--search-dialog-text); font-size: 12px; text-align: left; cursor: pointer; }
 .ed-group-chevron { flex: none; color: var(--search-dialog-muted); }
 .ed-group-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
-.ed-group-count { flex: none; font-size: 11px; color: var(--search-dialog-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ed-group-summary { display: flex; flex: none; align-items: flex-end; gap: 10px; font-size: 11px; color: var(--search-dialog-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ed-group-files { border: 0; border-radius: 0; background: transparent; }
 .ed-notice { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; padding: 10px; margin-bottom: 8px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; overflow-wrap: anywhere; }
 .ed-notice.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
@@ -331,7 +362,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
 @media (hover: hover) {
   .ed-tool-button:hover:not(:disabled), .ed-target-action:hover:not(:disabled), .ed-group-toggle:hover { background: var(--search-dialog-secondary-hover); }
   .ed-tool-button.is-active:hover:not(:disabled) { background: var(--search-dialog-action-hover); }
-  .ed-reset:hover:not(:disabled) { background: var(--search-dialog-action-background); }
+  .ed-missing-filter:hover, .ed-reset:hover:not(:disabled) { background: var(--search-dialog-action-background); }
 }
 @media (min-width: 640px) and (max-width: 760px) {
   .ed-filterbar :deep(.select-menu) { max-width: calc(50% - 3px); flex: 1 1 125px; }
@@ -371,6 +402,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
   .ed-filterbar :deep(.select-menu-control:focus-visible), .ed-filterbar .ed-reset:focus-visible, .ed-target-controls :deep(.select-menu-control:is(:focus-visible, [aria-expanded="true"])), .ed-target-action:focus-visible { outline-offset: -2px; }
   .ed-reset { flex: none; min-height: 44px; padding-inline: 10px; }
   .ed-selection { gap: 4px 8px; }
+  .ed-missing-filter { min-height: 44px; margin-left: auto; padding-inline: 5px; }
+  .ed-group-summary { flex-direction: column; gap: 0; }
   .ed-selection label { min-height: 36px; }
   .ed-target-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; gap: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
   .ed-target-controls > :nth-child(2) { border-left: 1px solid var(--search-dialog-card-border); }

@@ -1,6 +1,25 @@
 export interface ScheduledEpisode { number: number; date: string }
 export interface DisplayProgressSegment { state: 'owned' | 'missing' | 'unknown'; count: number }
 
+export type MissingEpisodes = ReadonlyMap<number, ReadonlySet<number>>
+
+interface EpisodeCandidate { id: string; season?: number; episodeNumber?: number; ambiguousEpisode?: boolean }
+
+// 同集多个版本都可选，但统计覆盖时同一季集只记一次。
+export function episodeCoverage(files: readonly EpisodeCandidate[], missing?: MissingEpisodes) {
+  const matches = new Set<string>(), episodes = new Set<string>()
+  if (missing?.size) {
+    for (const { id, season, episodeNumber, ambiguousEpisode } of files) {
+      if (ambiguousEpisode || season === undefined || episodeNumber === undefined) continue
+      if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episodeNumber) || episodeNumber < 0) continue
+      if (!missing.get(season)?.has(episodeNumber)) continue
+      matches.add(id)
+      episodes.add(`${season}:${episodeNumber}`)
+    }
+  }
+  return { matches, count: episodes.size }
+}
+
 // TMDB 只提供播出日期，按浏览器当地日期判断。
 export function localDateKey(now = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`

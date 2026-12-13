@@ -38,6 +38,7 @@ export interface TelegramFile {
   sources: TelegramFileSource[]
   season?: number
   episodeNumber?: number
+  ambiguousEpisode?: boolean
   version: string
   versionKey: string
 }
@@ -74,18 +75,20 @@ function ed2kFile(link: FileLink): { name: string; hash: string; sizeBytes: stri
   return { name, hash, sizeBytes }
 }
 
-function numbering(name: string, metadata: TelegramFileMetadata): { season?: number; episodeNumber?: number } {
+function numbering(name: string, metadata: TelegramFileMetadata): Pick<TelegramFile, 'season' | 'episodeNumber' | 'ambiguousEpisode'> {
   const ranges = [...name.matchAll(episodeRangePattern), ...(metadata.episode || '').matchAll(episodeRangePattern)]
   if (ranges.length) {
     // 范围表示包含多个发布集数，不能取起点冒充单集编号。
-    return { season: Number.isFinite(metadata.season) ? metadata.season : Number(ranges[0]![1]), episodeNumber: undefined }
+    return { season: Number.isFinite(metadata.season) ? metadata.season : Number(ranges[0]![1]), episodeNumber: undefined, ambiguousEpisode: true }
   }
   const matches = [...name.matchAll(episodePattern)]
   const declared = [...(metadata.episode || '').matchAll(episodePattern)]
   const explicit = matches.length === 1 ? matches[0] : declared.length === 1 ? declared[0] : undefined
   const season = Number.isFinite(metadata.season) ? metadata.season : explicit ? Number(explicit[1]) : undefined
   const episodeNumber = Number.isFinite(metadata.episodeNumber) ? metadata.episodeNumber : explicit ? Number(explicit[2]) : undefined
-  return { season, episodeNumber }
+  // 保留原有排序与展示，但不把文件名和帖子声明互相冲突的编号用于补集。
+  const ambiguousEpisode = [...matches, ...declared].some(match => Number(match[1]) !== season || Number(match[2]) !== episodeNumber)
+  return { season, episodeNumber, ambiguousEpisode }
 }
 
 function metadataFor(link: TelegramChannelLink, item: TelegramChannelResource): TelegramFileMetadata {
@@ -137,8 +140,14 @@ export function telegramFiles(resources: readonly TelegramFileResource[]): Teleg
     const previous = byFile.get(id)
     if (previous) {
       appendSources(previous.sources, sources)
-      previous.metadata = completeMetadata(previous.metadata, metadataFor(link, item))
+      const incoming = metadataFor(link, item)
+      const coordinate = numbering(parsed.name, incoming)
+      const conflict = previous.ambiguousEpisode || coordinate.ambiguousEpisode ||
+        (previous.season !== undefined && coordinate.season !== undefined && previous.season !== coordinate.season) ||
+        (previous.episodeNumber !== undefined && coordinate.episodeNumber !== undefined && previous.episodeNumber !== coordinate.episodeNumber)
+      previous.metadata = completeMetadata(previous.metadata, incoming)
       Object.assign(previous, numbering(previous.name, previous.metadata))
+      if (conflict) previous.ambiguousEpisode = true
       previous.versionKey = versionIdentity(previous.version, previous.metadata)
       continue
     }

@@ -12,11 +12,26 @@ const require = createRequire(import.meta.url)
 const dataModule = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
 const compile = source => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
 const libraryURL = dataModule(compile(await readFile(new URL('../src/types/seasonLibrary.ts', import.meta.url), 'utf8')))
-const { seasonLibraryProgress } = await import(libraryURL)
+const { episodeCoverage, seasonLibraryProgress } = await import(libraryURL)
 const namingURL = dataModule(compile(await readFile(new URL('../src/utils/mediaNaming.ts', import.meta.url), 'utf8')))
 const { formatScrapeName } = await import(namingURL)
 const today = '2026-09-20'
 const episodes = (count, date = '') => Array.from({ length: count }, (_, i) => ({ number: i + 1, date }))
+
+test('可补按季集去重，保留同集所有文件，不把未加载的缺集、冲突和不确定编号计入', () => {
+  const files = [
+    { id: 'a', season: 1, episodeNumber: 7 }, { id: 'b', season: 1, episodeNumber: 7 },
+    { id: 'c', season: 2, episodeNumber: 7 }, { id: 'owned', season: 2, episodeNumber: 8 },
+    { id: 'absolute', episodeNumber: 7 }, { id: 'range', season: 1 },
+    { id: 'conflict', season: 1, episodeNumber: 8, ambiguousEpisode: true },
+    { id: 'decimal', season: 1, episodeNumber: 7.5 },
+  ]
+  const missing = new Map([[1, new Set([7, 8, 9, 7.5])], [2, new Set([7])]])
+  assert.deepEqual(episodeCoverage(files, missing), { matches: new Set(['a', 'b', 'c']), count: 2 })
+  assert.equal(episodeCoverage(files.slice(0, 2), missing).count, 1)
+  assert.equal(episodeCoverage(files).count, 0)
+  assert.equal(episodeCoverage(files, new Map()).matches.size, 0)
+})
 
 test('详情页标题使用 TMDB 刮削命名格式', () => {
   assert.equal(formatScrapeName('暗杀教室', '2015-01-09', '62110'), '暗杀教室 (2015) {tmdb-62110}')

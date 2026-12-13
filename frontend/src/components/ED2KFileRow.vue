@@ -6,6 +6,7 @@ import type { TelegramFileActionStatus } from '../composables/useTelegramFileAct
 
 const props = defineProps<{
   file: TelegramFile
+  canFill?: boolean
   selected: boolean
   disabled?: boolean
   cloudDisabled?: boolean
@@ -25,6 +26,7 @@ function onCheckboxClick(event: MouseEvent) {
   if (props.disabled) return
   emit('select', event.shiftKey)
 }
+const missingHint = '媒体库缺少此集，可用此文件补集'
 const expanded = ref(false), detailsID = useId()
 const specs = computed(() => {
   const metadata = props.file.metadata
@@ -52,9 +54,9 @@ const sizeText = computed(() => {
 
 <template>
   <li class="ed-file" :class="{ 'is-selected': selected, 'is-disabled': disabled }" @click="onRowClick" @mousedown="event => { if (event.shiftKey && !(event.target as HTMLElement).closest('input')) event.preventDefault() }">
-    <label class="ed-check" @click.stop><input type="checkbox" :checked="selected" :disabled="disabled" :aria-label="`选择 ${file.metadata.episode || file.name}`" @click.stop="onCheckboxClick" /></label>
+    <label class="ed-check" @click.stop><input type="checkbox" :checked="selected" :disabled="disabled" :aria-label="`选择 ${file.metadata.episode || file.name}`" :aria-description="canFill ? missingHint : undefined" @click.stop="onCheckboxClick" /></label>
     <div class="ed-information" :title="file.name">
-      <span class="ed-headline"><strong :class="{ 'ed-episode': file.metadata.episode }">{{ file.metadata.episode || file.name }}</strong><span v-if="specs.length" class="ed-specs">{{ specs.join(' · ') }}</span></span>
+      <span class="ed-headline"><strong :class="{ 'ed-episode': file.metadata.episode, 'is-missing': canFill }" :title="canFill ? missingHint : undefined">{{ file.metadata.episode || file.name }}</strong><span v-if="specs.length" class="ed-specs">{{ specs.join(' · ') }}</span></span>
       <span v-if="secondaryText || sizeText" class="ed-secondary" :class="{ 'is-size-only': !secondaryText }"><span v-if="secondaryText" class="ed-secondary-text">{{ secondaryText }}</span><span class="ed-inline-size" :title="`${file.sizeBytes} 字节`">{{ sizeText }}</span></span>
     </div>
     <button type="button" class="ed-expand-toggle" :aria-expanded="expanded" :aria-controls="detailsID" :aria-label="`${expanded ? '收起' : '展开'} ${file.metadata.episode || file.name} 完整文件名与来源`" :title="expanded ? '收起详情' : '查看完整文件名与来源'" @click.stop="expanded = !expanded"><IconChevronDown :size="15" class="ed-chevron" :class="{ expanded }" aria-hidden="true" /></button>
@@ -71,6 +73,7 @@ const sizeText = computed(() => {
       <RouterLink v-if="share?.uncertain || share?.needsConfig" to="/115/ed2k-share" class="ed-issue-link" @click="$emit('settings')">{{ share?.needsConfig ? '前往配置' : '查看分享任务' }}</RouterLink>
     </p>
     <div v-if="expanded" :id="detailsID" class="ed-details">
+      <p v-if="canFill">{{ missingHint }}</p>
       <p class="ed-filename">{{ file.name }}</p>
       <p>{{ file.sizeBytes }} 字节<span class="ed-hash">ED2K {{ file.hash }}</span></p>
       <p>版本：{{ file.version }}</p>
@@ -85,6 +88,8 @@ const sizeText = computed(() => {
 .ed-file:last-child { border-bottom: 0; }.ed-file.is-selected { background: var(--search-dialog-tonal); }
 .ed-check { display: grid; place-items: center; min-height: 36px; cursor: pointer; }.ed-check input { width: 15px; height: 15px; accent-color: var(--search-dialog-primary); }
 .ed-information { min-width: 0; text-align: left; }.ed-headline { display: flex; align-items: center; gap: 9px; min-width: 0; }.ed-headline strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }.ed-headline strong.ed-episode { flex-shrink: 0; font-variant-numeric: tabular-nums; color: var(--search-dialog-on-tonal); }
+.ed-headline strong.ed-episode.is-missing { color: rgb(var(--status-warning)); font-weight: 700; }
+@media (forced-colors: active) { .ed-headline strong.is-missing { text-decoration: underline; } }
 .ed-specs { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .ed-expand-toggle { display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 999px; background: transparent; color: var(--search-dialog-muted); cursor: pointer; transition: background-color .15s ease, color .15s ease; }
 .ed-expand-toggle[aria-expanded="true"] { color: var(--search-dialog-primary); background: var(--search-dialog-action-background); }

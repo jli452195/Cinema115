@@ -12,12 +12,13 @@ import { telegramChannelSearch, telegramUserRequest, TelegramSearchError, type T
 import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShareSTRMRun'
 import { useTelegramChannelSources } from '../composables/useTelegramChannelSources'
 import { useTelegramED2KShare } from '../composables/useTelegramED2KShare'
+import type { MissingEpisodes } from '../types/seasonLibrary'
 import { telegramFiles } from '../utils/telegramFiles'
 import { telegramShareCards, telegramShareIdentities, type TelegramShareCard, type TelegramShareLink } from '../utils/telegramShares'
 import { copyText } from '../utils/clipboard'
 import telegramIcon from '../assets/telegram/telegram.svg'
 
-const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string }>()
+const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string; missingEpisodes?: MissingEpisodes }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
 const config = ref<TelegramChannelConfig>(), result = shallowRef<TelegramChannelSearchResult>()
@@ -187,7 +188,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
           <button v-if="sourceProgress.failed" type="button" class="tg-text" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.retryFailed()">重试失败清单</button>
         </div>
       </div>
-      <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
+      <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :missing-episodes="missingEpisodes" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
       <div v-if="result.items.length" v-show="tab === '115'">
         <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="emit('close')" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
         <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>

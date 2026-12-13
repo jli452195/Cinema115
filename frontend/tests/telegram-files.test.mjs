@@ -72,6 +72,18 @@ test('单文件保留卡片元数据，链接字段覆盖父级字段且不修�
   assert.deepEqual(parent.specs, ['1080p', 'HDR'])
 })
 
+test('单文件声明冲突或相同哈希来源编号不同，保留展示但不作为明确补集依据', () => {
+  const files = telegramFiles([
+    resource('a', [link('Show.S01E01.mkv', hashA, '1000', { episode: 'S01E02', season: 1, episodeNumber: 2 })]),
+    resource('b', [link('Show.S01E03.mkv', hashB)]),
+    resource('c', [link('Show.S02E03.mkv', hashB)]),
+    resource('d', [link('Show.S01E03.mkv', hashB)]),
+  ])
+  assert.deepEqual(files.map(file => file.ambiguousEpisode), [true, true])
+  assert.equal(files[1].metadata.episode, 'S01E03')
+  assert.equal(files[1].sources.length, 3)
+})
+
 test('范围发布保留范围展示，不能把起点当单集，文件名中的年份也不当小数集号', () => {
   const files = telegramFiles([resource('range', [link('Show.S01E01-E02.1080p-NF.mkv', hashA, '1000', { episode: 'S01E01-E02' })]), resource('one', [link('Show.S01E01.2026.1080p-NF.mkv', hashB, '2000')])])
   assert.equal(files[0].metadata.episode, 'S01E01-E02')
