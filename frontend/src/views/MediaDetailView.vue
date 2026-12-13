@@ -396,7 +396,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
               <div class="h-5 w-1/2 rounded bg-slate-200 dark:bg-slate-700"></div>
               <div class="h-32 rounded-xl bg-slate-200 dark:bg-slate-700/60"></div>
             </div>
-            <div v-else-if="detail" class="min-w-0 py-1">
+            <div v-else-if="detail" class="detail-summary min-w-0 py-1">
               <div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs detail-muted"><span class="rounded-full detail-kind px-3 py-1 text-[11px] font-bold">{{ mediaLabel }}</span><span>{{ detail.date || '日期待定' }}</span><span v-if="detail.genres.length" class="detail-divider border-l pl-3 font-semibold detail-muted">{{ detail.genres.map(item => item.name).join(' / ') }}</span></div>
               <div class="mt-4 flex items-start gap-3">
                 <HistoryBackButton :fallback="`/${kind}`" icon-only class="detail-back-button hidden sm:inline-flex lg:mt-2" />
@@ -499,6 +499,11 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
   --detail-media-chip: rgb(226 232 240);
   --detail-media-outline: rgb(226 232 240);
   --detail-media-muted: rgb(100 116 139);
+  --backdrop-poster: 62%;
+  --backdrop-text: 76%;
+  --backdrop-edge: 38%;
+  --backdrop-title: 14%;
+  --backdrop-muted: color-mix(in srgb, var(--md-sys-color-on-surface-variant) 70%, var(--md-sys-color-on-surface));
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
 }
@@ -524,6 +529,11 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
   --detail-media-chip: rgb(45 49 54);
   --detail-media-outline: rgb(54 59 65);
   --detail-media-muted: rgb(156 163 170);
+  --backdrop-poster: 55%;
+  --backdrop-text: 72%;
+  --backdrop-edge: 32%;
+  --backdrop-title: 10%;
+  --backdrop-muted: color-mix(in srgb, var(--md-sys-color-on-surface-variant) 35%, var(--md-sys-color-on-surface));
 }
 .detail-page { background: var(--md-sys-color-surface); }
 .detail-content { padding-top: calc(var(--workbench-header-height) + 24px); }
@@ -545,7 +555,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
   /* 覆盖预设最大宽度，让扩展区域同时覆盖左右两侧。 */
   max-width: none;
   height: calc(100% + 24px);
-  filter: blur(5px);
+  filter: blur(3px);
 }
 .detail-backdrop.is-poster-backdrop img {
   inset: -32px;
@@ -561,7 +571,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
 }
 .detail-backdrop::before {
   z-index: 1;
-  /* 渐变覆盖整个阅读区域，保证右侧简介同样清晰。 */
+  /* 海报回退没有独立横图，继续压低放大后的图案。 */
   background: linear-gradient(90deg,
     color-mix(in srgb, var(--md-sys-color-surface) 64%, transparent) 0%,
     color-mix(in srgb, var(--md-sys-color-surface) 80%, transparent) 18%,
@@ -578,6 +588,31 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
     color-mix(in srgb, var(--md-sys-color-surface) 86%, transparent) 72%,
     color-mix(in srgb, var(--md-sys-color-surface) 98%, transparent) 92%,
     var(--md-sys-color-surface) 96%);
+}
+@media (min-width: 640px) {
+  .detail-backdrop:not(.is-poster-backdrop) {
+    height: clamp(38rem, 84vh, 60rem);
+  }
+  .detail-backdrop:not(.is-poster-backdrop)::before {
+    /* 窄屏右侧仍是文字区，只在宽屏留白处逐渐露出横图。 */
+    background: linear-gradient(90deg,
+      var(--md-sys-color-surface) 0%,
+      color-mix(in srgb, var(--md-sys-color-surface) var(--backdrop-poster), transparent) 9%,
+      color-mix(in srgb, var(--md-sys-color-surface) var(--backdrop-text), transparent) 28% max(62%, 56rem),
+      color-mix(in srgb, var(--md-sys-color-surface) var(--backdrop-edge), transparent) 100%);
+  }
+  .detail-backdrop:not(.is-poster-backdrop)::after {
+    /* 顶栏和简介位置相对固定，避免高屏把淡出起点推到正文下方。 */
+    background: linear-gradient(to bottom,
+      color-mix(in srgb, var(--md-sys-color-surface) 84%, transparent) 2.75rem,
+      color-mix(in srgb, var(--md-sys-color-surface) var(--backdrop-title), transparent) 9rem 14rem,
+      color-mix(in srgb, var(--md-sys-color-surface) 42%, transparent) min(52%, 22rem),
+      color-mix(in srgb, var(--md-sys-color-surface) 80%, transparent) min(76%, 34rem),
+      var(--md-sys-color-surface) 96%);
+  }
+  .detail-backdrop:not(.is-poster-backdrop) + .detail-content .detail-summary .detail-muted {
+    color: var(--backdrop-muted);
+  }
 }
 @media (min-width: 1024px) {
   /* 背景延伸至透明侧栏下方，正文仍保留原有缩进。 */
@@ -599,10 +634,13 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
   .detail-backdrop {
     height: calc(var(--workbench-header-height) + 380px);
   }
-  .detail-backdrop img { filter: blur(12px) saturate(1.1); }
+  .detail-backdrop img { filter: blur(9px) saturate(1.1); }
   .detail-backdrop.is-poster-backdrop img { filter: blur(24px) saturate(1.15); }
   .detail-backdrop::before {
     background: color-mix(in srgb, var(--md-sys-color-surface) 38%, transparent);
+  }
+  .detail-backdrop:not(.is-poster-backdrop)::before {
+    background: color-mix(in srgb, var(--md-sys-color-surface) var(--backdrop-edge), transparent);
   }
 }
 .detail-poster {

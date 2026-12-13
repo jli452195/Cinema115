@@ -58,9 +58,16 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     }
     const checkBounds = async () => {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, '页面无横向溢出')
-      const controls = await page.locator('.detail-nav-back, .header-actions > a[aria-label="搜索影视"], .header-actions > button[aria-controls]').evaluateAll(elements => elements.map(element => { const r = element.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }))
-      assert.equal(controls.length, 3)
+      const controls = await page.locator('.detail-nav-back, .header-actions > a[aria-label="搜索影视"]').evaluateAll(elements => elements.map(element => { const r = element.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }))
+      assert.equal(controls.length, 2, '手机详情顶栏保留返回和搜索')
+      assert.equal(await trigger().count(), 0, '手机账户入口仅在首页显示')
       assert(controls.every(r => r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidthForTest + 1), JSON.stringify(controls))
+    }
+    const setTheme = async theme => page.evaluate(async theme => { const { useTheme } = await import('/src/composables/useTheme.ts'); await useTheme().setTheme(theme) }, theme)
+    const checkTitleBounds = async () => {
+      const box = await title().boundingBox(), slot = await page.locator('.detail-nav-title-slot').boundingBox()
+      const back = await page.locator('.detail-nav-back').boundingBox()
+      assert(Math.abs(box.width - slot.width) <= 1 && Math.abs(box.height - back.height) <= .5, '片名胶囊填满中间区域，与返回按钮同高')
     }
     let innerWidthForTest = 390
     await page.goto(origin + '/tv/1'); await ready()
@@ -75,8 +82,7 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     assert.deepEqual(await page.locator('.detail-search-buttons').evaluate(el => ({ display: getComputedStyle(el).display, wrap: getComputedStyle(el).flexWrap })), { display: 'flex', wrap: 'wrap' })
     await page.screenshot({ path: 'test-results/detail-navigation-mobile-light.png', animations: 'disabled' })
     await positionTitle(true)
-    const shortTitleBox = await title().boundingBox(), shortTitleSlot = await page.locator('.detail-nav-title-slot').boundingBox()
-    assert(Math.abs(shortTitleBox.width - shortTitleSlot.width) <= 1 && Math.abs(shortTitleBox.height - 44) <= .5, '短片名胶囊填满中间区域，与两侧按钮同高')
+    await checkTitleBounds()
     assert.equal(await title().textContent(), '山海之间2026')
     assert.equal(await page.locator('.detail-nav-title-slot').getAttribute('aria-hidden'), 'true')
     await page.screenshot({ path: 'test-results/detail-navigation-scrolled.png', animations: 'disabled' })
@@ -91,19 +97,32 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     await titleVisible(false)
     passed.push('安全区单独改变 padding 时，标题切换边界随顶栏实际高度更新')
 
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const backdrop = page.locator('.detail-backdrop')
+    const masks = []
+    for (const theme of ['light', 'dark']) {
+      await setTheme(theme)
+      const mask = await backdrop.evaluate(el => ['::before', '::after'].map(p => getComputedStyle(el, p).backgroundImage))
+      assert(mask.every(value => value.includes('linear-gradient')), '独立横图保留横向阅读遮罩和纵向淡出')
+      masks.push(mask)
+    }
+    assert.notDeepEqual(masks[0], masks[1], '横图遮罩随主题切换')
+    const blur = () => backdrop.locator('img').evaluate(el => parseFloat(getComputedStyle(el).filter.match(/blur\(([\d.]+)px/)[1]))
+    const landscapeBlur = await blur()
     await navigate('/tv/2'); await ready()
     await page.locator('.detail-backdrop.is-poster-backdrop').waitFor()
+    assert(await blur() > landscapeBlur, '回退海报比横图更模糊')
+    passed.push('桌面横图深浅主题渐变、横图加载失败回退模糊海报')
     for (const width of [320, 390]) {
       innerWidthForTest = width
       await page.setViewportSize({ width, height: 844 })
       await positionTitle(true)
       await checkBounds()
-      const titleBox = await title().boundingBox(), slotBox = await page.locator('.detail-nav-title-slot').boundingBox()
-      assert(Math.abs(titleBox.width - slotBox.width) <= 1 && Math.abs(titleBox.height - 44) <= .5, '不同屏宽下片名胶囊均填满中间可用空间，不挤压左右按钮')
+      await checkTitleBounds()
       const text = await page.locator('.detail-nav-name').evaluate(el => ({ width: el.clientWidth, content: el.scrollWidth, overflow: getComputedStyle(el).textOverflow }))
       assert(text.width > 0 && text.content > text.width && text.overflow === 'ellipsis')
       for (const theme of ['light', 'dark']) {
-        await page.evaluate(async theme => { const { useTheme } = await import('/src/composables/useTheme.ts'); await useTheme().setTheme(theme) }, theme)
+        await setTheme(theme)
         await page.screenshot({ path: `test-results/detail-navigation-${width}-${theme}.png`, animations: 'disabled' })
       }
     }
@@ -111,14 +130,14 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     await title().waitFor({ state: 'detached' })
     assert.equal(await page.getByRole('navigation', { name: '影视导航' }).isVisible(), true)
     assert.equal(await page.getByRole('button', { name: '返回上一页', exact: true }).count(), 1)
-    await page.setViewportSize({ width: 390, height: 844 }); innerWidthForTest = 390
-    await positionTitle(true)
     await trigger().click()
     await page.getByRole('navigation', { name: '账户菜单' }).waitFor()
     await page.keyboard.press('Escape')
     await page.locator('#header-management').waitFor({ state: 'detached' })
     assert.equal(await trigger().evaluate(el => document.activeElement === el), true)
-    passed.push('320/390 深浅主题长片名省略、44px 热区、横屏导航恢复、单一更多菜单及 Escape 焦点')
+    await page.setViewportSize({ width: 390, height: 844 }); innerWidthForTest = 390
+    await positionTitle(true)
+    passed.push('320/390 深浅主题长片名省略、至少 44px 热区、横屏导航及账户菜单 Escape 焦点')
 
     await page.evaluate(() => {
       window.detailHeaderWrites = 0
@@ -153,7 +172,8 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     await page.evaluate(() => history.replaceState({ ...history.state, back: 'https://outside.invalid/path' }, ''))
     await page.locator('.detail-nav-back').click()
     await page.waitForURL('**/movie')
-    assert.equal(await page.getByRole('navigation', { name: '影视分类' }).isVisible(), true)
+    await page.getByRole('heading', { name: '电影看板' }).waitFor()
+    await page.getByRole('region', { name: '看板筛选' }).waitFor()
     await navigate('/tv/1'); await ready()
     await navigate('/tv/2'); await ready()
     await page.locator('.detail-nav-back').click()
