@@ -15,11 +15,12 @@ import (
 )
 
 type channelTransport struct {
-	userID    int64
-	list      func(*tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error)
-	calls     int
-	logoutErr error
-	search    func(context.Context, *tg.MessagesSearchRequest) (tg.MessagesMessagesClass, error)
+	userID      int64
+	list        func(*tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error)
+	calls       int
+	statusCalls int
+	logoutErr   error
+	search      func(context.Context, *tg.MessagesSearchRequest) (tg.MessagesMessagesClass, error)
 }
 
 func channelClient(t *testing.T) (*Client, *channelTransport) {
@@ -40,6 +41,7 @@ func channelClient(t *testing.T) (*Client, *channelTransport) {
 				}
 				switch request := in.(type) {
 				case *tg.UsersGetUsersRequest:
+					f.statusCalls++
 					out.(*tg.UserClassVector).Elems = []tg.UserClass{&tg.User{ID: f.userID, FirstName: "test"}}
 				case *tg.MessagesGetDialogsRequest:
 					f.calls++

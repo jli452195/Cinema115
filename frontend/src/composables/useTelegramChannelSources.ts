@@ -14,9 +14,18 @@ export interface TelegramChannelSourcesOptions {
   onExpired?: (error: unknown) => void
 }
 interface SourceTask { url: string; generation: number; promise: Promise<void>; finish: () => void }
+const autoPageLimit = 5
 
 export function useTelegramChannelSources(options: TelegramChannelSourcesOptions) {
   const candidates = computed(() => telegramSourceCandidates(options.resources()))
+  // 只调整后台读取顺序，保留列表和同一网址的原帖引用顺序。
+  const prioritized = computed(() => candidates.value.map(candidate => ({
+    candidate,
+    verified: candidate.references.some(({ item }) => item.verified),
+    time: Date.parse(candidate.item.postedAt),
+  })).sort((a, b) => Number(b.verified) - Number(a.verified) || b.time - a.time))
+  // 按不同网址计数，刷新失败恢复被取消的在途页时不重复扣额度。
+  const batchURLs = new Set<string>()
   const pages = ref<Record<string, TelegramChannelSourceResult>>({})
   const statuses = ref<Record<string, TelegramSourceStatus>>({})
   const paused = ref(false)
@@ -96,8 +105,11 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
       let request = queue.shift()
       if (request) queued.delete(request.url)
       if (!request && !paused.value && options.enabled()) {
-        const candidate = candidates.value.find(candidate => !pages.value[candidate.url] && !statuses.value[candidate.url]?.error && !statuses.value[candidate.url]?.skipped && !active.has(candidate.url) && !queued.has(candidate.url))
-        if (candidate) request = task(candidate.url)
+        const next = prioritized.value.find(({ candidate: { url } }) => !pages.value[url] && !statuses.value[url]?.error && !statuses.value[url]?.skipped && !active.has(url) && !queued.has(url))
+        if (!next) return
+        if (batchURLs.size >= autoPageLimit && !batchURLs.has(next.candidate.url)) { pause(); return }
+        batchURLs.add(next.candidate.url)
+        request = task(next.candidate.url)
       }
       if (!request) return
       const candidate = candidates.value.find(candidate => candidate.url === request.url)
@@ -118,7 +130,10 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
     return request.promise
   }
   function pause() { paused.value = true }
-  function resume() { paused.value = false; schedule() }
+  function resume() {
+    if (batchURLs.size >= autoPageLimit) batchURLs.clear()
+    paused.value = false; schedule()
+  }
   async function retryFailed() {
     await Promise.all(candidates.value.filter(candidate => statuses.value[candidate.url]?.error).map(resolve))
   }
@@ -130,6 +145,7 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
   }
   function reset() {
     cancel(); controller = new AbortController()
+    batchURLs.clear()
     pages.value = {}; statuses.value = {}; paused.value = false
     schedule()
   }

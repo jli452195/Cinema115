@@ -357,6 +357,27 @@ test('搜索开始 cancelPending 隔离旧回执并保留已加载页和失败�
   assert.equal(context.state.progress.value.failed, 1)
 })
 
+test('自动清单每批只请求五个不同网址，失败和跳过占用名额，手动继续保留原有结果', async t => {
+  const records = Array.from({ length: 6 }, (_, i) => resource(`page-${i}`))
+  const { state, requests, lifecycle } = harness([...records, { ...resource('extra', records[5].sources[0].url), verified: true }])
+  t.after(() => lifecycle.abort())
+  await flush()
+  assert.equal(requests[0].body.resourceId, 'page-5')
+  requests[0].reject(new TelegramSearchError('不匹配', 'channel_source_mismatch'))
+  requests[1].reject(new Error('读取失败'))
+  await flush()
+  for (let i = 2; i < 5; i++) { requests[i].resolve(page()); await flush() }
+  assert.equal(requests.length, 5)
+  assert.equal(state.paused.value, true)
+  assert.equal(state.progress.value.pending, 1)
+  state.resume()
+  await flush()
+  assert.equal(requests.length, 6)
+  requests[5].resolve(page()); await flush()
+  assert.equal(state.progress.value.loaded, 4)
+  assert.equal(state.paused.value, false)
+})
+
 test('生命周期取消后回执、错误回调及后续自动调度均不得迟到更新', async () => {
   const context = harness([resource('a'), resource('b'), resource('c')])
   await flush()

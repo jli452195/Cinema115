@@ -64,6 +64,7 @@ type Client struct {
 	relayConnection                 *relayConnection
 	temporaryConnection             *relayConnection
 	channelSearches                 map[string]*channelSearch
+	channelHints                    map[string]channelIDHistory
 	channelRetryAt                  time.Time
 	telegraphHTTP                   *http.Client
 	telegraphCache                  map[string]telegraphCacheEntry
@@ -193,7 +194,8 @@ func (c *Client) Save(ctx context.Context, input Config) error {
 	if err := c.saveSettingsLocked(input, c.channels); err != nil {
 		return err
 	}
-	c.clearSearchLocked()
+	// 已登录时只能修改 Bot 配置，不影响当前账号的频道进度。
+	c.clearBotSearchLocked()
 	return nil
 }
 
@@ -241,6 +243,7 @@ func (c *Client) status(ctx context.Context, client *telegram.Client) error {
 	}
 	if c.channels.OwnerID != 0 && c.channels.OwnerID != c.userID {
 		c.channelSearches = nil
+		c.channelHints = nil
 		c.channelRetryAt = time.Time{}
 		if err := c.saveSettingsLocked(c.config, channelSettings{}); err != nil {
 			c.channelCatalog = nil
@@ -378,7 +381,6 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	c.userID = 0
 	c.channelCatalog = nil
 	c.relayCatalog = nil
-	c.channelSearches = nil
 	c.channelRetryAt = time.Time{}
 	c.name = ""
 	c.username = ""

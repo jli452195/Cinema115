@@ -149,19 +149,18 @@ func TestChannelRefreshIDQueryKeepsTargetAndPagination(t *testing.T) {
 		return &tg.MessagesMessages{Messages: []tg.MessageClass{mediaSearchPost(20, "怪奇物语\nhttps://115.com/s/next")}}, nil
 	}
 	first, err := c.SearchChannelsForMedia(context.Background(), target, "", false)
-	if err != nil || !first.HasMore || first.AutoNext != "id" || first.Scanned != 1 || first.Filtered != 1 || len(queries) != 1 {
+	if err != nil || !first.HasMore || len(first.Items) != 1 || first.Items[0].ID != "1:40" || first.Scanned != 21 || first.Filtered != 20 || len(queries) != 2 {
 		t.Fatalf("片名已查完，应安排独立的编号补查：%v %v", queries, err)
 	}
 	refreshed, err := c.SearchChannelsForMedia(context.Background(), target, "", true)
-	if err != nil || refreshed.AutoNext != "id" || refreshed.Cursor == first.Cursor || len(queries) != 2 {
+	if err != nil || !refreshed.HasMore || refreshed.Cursor == first.Cursor || len(queries) != 4 {
 		t.Fatalf("刷新没有重建补查进度：%+v %v", refreshed, err)
 	}
-	refreshed, err = c.SearchChannelsForMedia(context.Background(), target, refreshed.Cursor, false)
-	if err != nil || !refreshed.HasMore || len(refreshed.Items) != 1 || refreshed.Items[0].ID != "1:40" {
+	if len(refreshed.Items) != 1 || refreshed.Items[0].ID != "1:40" {
 		t.Fatalf("补查结果错误：%+v %v", refreshed, err)
 	}
 	next, err := c.SearchChannelsForMedia(context.Background(), target, refreshed.Cursor, false)
-	if err != nil || next.HasMore || len(next.Items) != 2 || next.Scanned != 22 || next.Filtered != 20 || next.IDQueries != 2 || !slices.Equal(queries, []string{target.Title, target.Title, target.TMDBID, target.TMDBID}) {
+	if err != nil || next.HasMore || len(next.Items) != 2 || next.Scanned != 22 || next.Filtered != 20 || next.IDQueries != 2 || !slices.Equal(queries, []string{target.Title, target.TMDBID, target.Title, target.TMDBID, target.TMDBID}) {
 		t.Fatalf("分页或统计错误：%+v %v %v", next, queries, err)
 	}
 }

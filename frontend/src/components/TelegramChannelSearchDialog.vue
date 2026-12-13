@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconShare, IconX } from '@tabler/icons-vue'
 import FloatingDialog from './FloatingDialog.vue'
@@ -8,7 +8,7 @@ import ShareTransferButton from './ShareTransferButton.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileList from './ED2KFileList.vue'
 import { useShareTransfer } from '../composables/useShareTransfer'
-import { telegramUserRequest, TelegramSearchError, type TelegramChannelConfig, type TelegramChannelLink, type TelegramChannelSearchResult, type TelegramChannelSourceResult } from '../types/telegramUser'
+import { telegramChannelSearch, telegramUserRequest, TelegramSearchError, type TelegramChannelConfig, type TelegramChannelLink, type TelegramChannelSearchResult, type TelegramChannelSourceResult } from '../types/telegramUser'
 import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShareSTRMRun'
 import { useTelegramChannelSources } from '../composables/useTelegramChannelSources'
 import { useTelegramED2KShare } from '../composables/useTelegramED2KShare'
@@ -20,7 +20,7 @@ import telegramIcon from '../assets/telegram/telegram.svg'
 const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
-const config = ref<TelegramChannelConfig>(), result = ref<TelegramChannelSearchResult>()
+const config = ref<TelegramChannelConfig>(), result = shallowRef<TelegramChannelSearchResult>()
 const phase = ref('config'), error = ref(''), errorCode = ref(''), query = ref(''), copied = ref('')
 const searchHint = ref('')
 const tab = ref<'ed2k' | '115'>('ed2k')
@@ -61,7 +61,7 @@ const emptyShareMessage = computed(() => {
   if (failed) return '已读取的资源中没有匹配的分享，可重试失败清单。'
   return query.value.trim() ? '没有匹配的分享' : '暂未找到 115 分享'
 })
-watch([() => files.value.length, shareCount, () => !sourceProgress.value.pending && !sourceProgress.value.loading], ([fileCount, count, sourcesSettled]) => {
+watch([() => files.value.length, shareCount, () => (!sourceProgress.value.pending || sourcesPaused.value) && !sourceProgress.value.loading], ([fileCount, count, sourcesSettled]) => {
   if (tabChosen.value) return
   if (tab.value === 'ed2k' && !fileCount && count && sourcesSettled) tab.value = '115'
   else if (tab.value === '115' && !count && fileCount) tab.value = 'ed2k'
@@ -119,17 +119,19 @@ async function search(more = false, refresh = false) {
     sourcePages.cancelPending()
   }
   try {
-    let cursor = more ? result.value?.cursor : undefined
-    // 自动搜索至多三批片名和一批编号。每批保存进度，手动加载只走一批。
-    for (let step = 0; step < 4; step++) {
-      const value: TelegramChannelSearchResult = await request<TelegramChannelSearchResult>('channels/search', { kind: props.kind, tmdbId: props.tmdbId, ...(cursor ? { cursor } : { refresh }) })
+    const cursor = more ? result.value?.cursor : undefined
+    const body = { kind: props.kind, tmdbId: props.tmdbId, ...(cursor ? { cursor, incremental: true } : { refresh }) }
+    const value = await telegramChannelSearch(props.token, lifecycle.signal, body, ({ stage }) => {
       if (lifecycle.signal.aborted || revision !== searchRevision) return
-      if (!more && !step) sourcePages.reset()
-      result.value = value; cooldown(value.retryAt)
-      if (more || value.items.length || !value.autoNext || !value.hasMore || !value.cursor || value.cursor === cursor || value.partial || value.retryAt || value.truncated) break
-      cursor = value.cursor
-      searchHint.value = value.autoNext === 'id' ? '正在按作品编号补查…' : '正在继续查找匹配资源…'
+      searchHint.value = stage === 'id' ? '正在按作品编号补查…' : '正在继续查找匹配资源…'
+    })
+    if (lifecycle.signal.aborted || revision !== searchRevision) return
+    if (value.baseCount !== undefined) {
+      if (!cursor || !result.value || value.baseCount !== result.value.items.length) throw new TelegramSearchError('频道搜索进度已改变，请重新搜索', 'channel_search_expired')
+      value.items = result.value.items.concat(value.items)
     }
+    if (!more) sourcePages.reset()
+    result.value = value; cooldown(value.retryAt)
   } catch (reason) { if (!lifecycle.signal.aborted) showError(reason) }
   finally { phase.value = '' }
 }
@@ -162,7 +164,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
     <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
     <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
     <template #header>
-      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>片名搜索没有匹配时，最多自动再查两批，仍未找到则按作品编号补查一次。</p><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
+      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>片名搜索最多自动查三批，仍未找到时按需补查作品编号。清单每批自动读取 5 页，可点击「继续读取清单」。</p><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
       <div class="tg-toolbar"><label class="tg-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选频道资源" :placeholder="tab === 'ed2k' ? '筛选文件名、季集或规格' : '筛选分享资源'" /></label><button class="tg-button tg-refresh" aria-label="刷新搜索" :disabled="!!phase || !enabled || retrySeconds > 0" @click="search(false, true)"><IconRefresh :size="16" aria-hidden="true" /><span>刷新搜索</span></button></div>
       <div v-if="result?.items.length" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
     </template>

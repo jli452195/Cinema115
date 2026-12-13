@@ -12,9 +12,15 @@ type cachedSearch struct {
 
 // 调用方持有 mu；登录身份变化时同时作废缓存与资源操作标识。
 func (c *Client) clearSearchLocked() {
+	c.clearBotSearchLocked()
+	c.channelHints = nil
+	c.channelSearches = nil
+	c.telegraphCache = nil
+}
+
+func (c *Client) clearBotSearchLocked() {
 	c.searchCache = make(map[string]cachedSearch)
 	c.results = make(map[string]storedAction)
-	c.telegraphCache = nil
 }
 
 // 缓存独立副本，避免调用方修改链接或配额指针后污染下次响应。

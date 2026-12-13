@@ -33,6 +33,27 @@ func channelTitleAmbiguous(ctx context.Context, reader TMDBReader, target tguser
 	return false, nil
 }
 
+// 只裁剪本次响应。缓存、重新打开及未声明增量能力的客户端仍使用完整结果。
+func channelSearchPage(result tguser.ChannelSearchResult, incremental bool) tguser.ChannelSearchResult {
+	if incremental && result.PreviousItems > 0 && result.PreviousItems <= len(result.Items) {
+		result.BaseCount = result.PreviousItems
+		result.Items = result.Items[result.BaseCount:]
+	}
+	return result
+}
+
+func telegramStreamError(c *gin.Context, err error) {
+	c.Set("operationLogFailed", true)
+	var detail *tguser.OperationError
+	if errors.As(err, &detail) {
+		c.Set("operationLogSummary", "未完成（"+detail.Code+"）："+detail.Message)
+		c.SSEvent("error", detail)
+	} else {
+		c.SSEvent("error", gin.H{"error": err.Error()})
+	}
+	c.Writer.Flush()
+}
+
 func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbReader TMDBReader, sinks ...*service.GenerationLogs) {
 	group := admin.Group("/telegram-user")
 	if len(sinks) > 0 {
@@ -217,7 +238,8 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 	group.POST("/channels/search", func(c *gin.Context) {
 		var input struct {
 			searchInput
-			Cursor string `json:"cursor"`
+			Cursor      string `json:"cursor"`
+			Incremental bool   `json:"incremental"`
 		}
 		if c.ShouldBindJSON(&input) != nil || len(input.Cursor) > 64 || (input.Cursor != "" && input.Refresh) {
 			fail(c, tguser.ErrInput)
@@ -234,19 +256,54 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		target := tguser.ChannelSearchTarget{Title: detail.Title, OriginalTitle: detail.OriginalTitle, Year: year, Kind: input.Kind, TMDBID: input.TMDBID}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 35*time.Second)
 		defer cancel()
+		// 只有实际进入自动补查时才开启流，缓存、首批命中和手动翻页直接返回 JSON。
+		streaming := false
+		var progress func(string)
+		if c.GetHeader("Accept") == "text/event-stream" {
+			progress = func(stage string) {
+				if ctx.Err() != nil {
+					return
+				}
+				if !streaming {
+					c.Header("Content-Type", "text/event-stream; charset=utf-8")
+					c.Header("X-Accel-Buffering", "no")
+					streaming = true
+				}
+				c.SSEvent("status", gin.H{"stage": stage})
+				c.Writer.Flush()
+			}
+		}
 		result, err := account.SearchChannelsWithLookup(ctx, target, input.Cursor, input.Refresh, tguser.ChannelMediaLookup{
-			Names: alternativeNames,
+			Names: alternativeNames, Progress: progress,
 			Ambiguous: func(ctx context.Context, target tguser.ChannelSearchTarget) (bool, error) {
 				return channelTitleAmbiguous(ctx, tmdbReader, target)
 			},
 		})
 		if err != nil {
-			fail(c, err)
+			if errors.Is(err, context.Canceled) {
+				c.Set("operationLogSummary", "已取消频道搜索")
+				return
+			}
+			if streaming {
+				telegramStreamError(c, err)
+			} else {
+				fail(c, err)
+			}
 			return
 		}
 		c.Set("operationLogCached", result.Cached)
-		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，检查消息 %d 条，过滤 %d 条，保留资源 %d 项，编号查询 %d 次，频道异常 %d 项；帖子冲突 %d 条、归属未确认 %d 条、无有效链接 %d 条", input.Kind, input.TMDBID, result.Scanned, result.Filtered, len(result.Items), result.IDQueries, len(result.Warnings), result.Conflicts, result.Unverified, result.Filtered-result.Conflicts-result.Unverified))
-		c.JSON(200, result)
+		if result.Cached {
+			c.Set("operationLogSummary", fmt.Sprintf("%s/%s，复用频道缓存 %d 项，未发送频道查询", input.Kind, input.TMDBID, len(result.Items)))
+		} else {
+			c.Set("operationLogSummary", fmt.Sprintf("%s/%s，本次频道查询 %d 次，编号新增 %d 项、延后 %d 个频道；累计检查消息 %d 条，过滤 %d 条，保留资源 %d 项，编号查询 %d 次，频道异常 %d 项；帖子冲突 %d 条、归属未确认 %d 条、无有效链接 %d 条", input.Kind, input.TMDBID, result.Queries, result.IDHits, result.Deferred, result.Scanned, result.Filtered, len(result.Items), result.IDQueries, len(result.Warnings), result.Conflicts, result.Unverified, result.Filtered-result.Conflicts-result.Unverified))
+		}
+		page := channelSearchPage(result, input.Cursor != "" && input.Incremental)
+		if streaming {
+			c.SSEvent("result", gin.H{"complete": true, "result": page})
+			c.Writer.Flush()
+			return
+		}
+		c.JSON(200, page)
 	})
 	group.POST("/channels/resolve", func(c *gin.Context) {
 		var input struct {
@@ -341,18 +398,10 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 				c.Set("operationLogSummary", "页面停止等待；已开始的 Bot 查询继续限时收尾，未开始的查询退出排队")
 				return
 			}
-			c.Set("operationLogFailed", true)
 			if result.Partial {
 				push(result, false)
 			}
-			var detail *tguser.OperationError
-			if errors.As(err, &detail) {
-				c.Set("operationLogSummary", "未完成（"+detail.Code+"）："+detail.Message)
-				c.SSEvent("error", detail)
-			} else {
-				c.SSEvent("error", gin.H{"error": err.Error()})
-			}
-			flusher.Flush()
+			telegramStreamError(c, err)
 			return
 		}
 		setSearchSummary(c, input, result)

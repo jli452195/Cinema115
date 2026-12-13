@@ -32,7 +32,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const telegraphShare = { type: '115', url: 'https://115cdn.com/s/telegraphSample?password=efgh' }
   const pureShare = { type: '115', url: 'https://115cdn.com/s/shareOnlySample?password=ijkl' }
   const shareTarget = { id: 'incoming', name: '频道接收', accountId: 'main', targetCID: '456', targetPath: '/频道接收' }
-  const queueCandidates = [1, 2, 3].map(index => message(`11:${30 + index}`, channels[0], [], { title: '相同片名的不同页面', sources: [{ id: `queue-${index}`, type: 'telegraph', url: `${pageURL}-${index}`, label: 'ED2K链接' }] }))
+  let budgetMode = false
+  const queueCandidates = [1, 2, 3, 4, 5, 6, 7].map(index => message(`11:${30 + index}`, channels[0], [], { verified: index === 7, title: '相同片名的不同页面', sources: [{ id: `queue-${index}`, type: 'telegraph', url: `${pageURL}-${index}`, label: 'ED2K链接' }] }))
   const extraVersion = message('12:20', channels[1], [anotherVersion])
   const selectionLinks = Array.from({ length: 545 }, (_, index) => makeLink(String(index + 1).padStart(3, '0'), 1000 + index, index < 500 ? '2160p' : '1080p'))
   const appendedSelectionLinks = [makeLink('546', 1545), makeLink('547', 1546, '1080p')]
@@ -73,7 +74,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const baseResult = () => {
    const standalone = queueMode || selectionMode || filterMode || !!shareSourceMode
    const shareItems = { pure: [pureShareCandidate], mixed: [share, candidate, duplicateCandidate], parallel: [pureShareCandidate, candidate], mismatch: [candidate] }
-   const items = shareItems[shareSourceMode] || (filterMode ? [filterMessage, filterCandidate] : selectionMode ? [selectionMessage, selectionCandidate] : queueMode ? [multi, ...queueCandidates] : [share, multi, duplicate, candidate])
+   const items = shareItems[shareSourceMode] || (filterMode ? [filterMessage, filterCandidate] : selectionMode ? [selectionMessage, selectionCandidate] : queueMode ? [multi, ...queueCandidates.slice(0, budgetMode ? 7 : 3)] : [share, multi, duplicate, candidate])
    return { items, warnings: standalone ? [] : [{ channel: channels[1], error: '频道读取超时，可加载更多重试' }], hasMore: !standalone, cursor: standalone ? '' : 'page2', partial: !standalone, cached: false, expiresAt: '2099-11-17T02:00:00Z' }
   }
   await page.route('**/api/**', async route => {
@@ -85,16 +86,21 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    if (endpoint.endsWith('/telegram-user/config')) return route.fulfill({ json: { configured: true, hasSession: true, botConfigured: false, bot: '' } })
    if (endpoint.endsWith('/telegram-user/channels/search')) {
     const body = req.postDataJSON(); searches.push(body)
-    assert.deepEqual(Object.keys(body).sort(), (body.cursor ? ['cursor', 'kind', 'tmdbId'] : ['kind', 'refresh', 'tmdbId']).sort())
+    assert.deepEqual(Object.keys(body).sort(), (body.cursor ? ['cursor', 'incremental', 'kind', 'tmdbId'] : ['kind', 'refresh', 'tmdbId']).sort())
+    if (body.cursor) assert.equal(body.incremental, true)
     if (holdSearch) await new Promise(resolve => { releaseSearch = resolve })
     if (shareSourceMode === 'auto') {
-     const step = { start: 'second', second: 'third', third: 'id', id: 'manual', manual: 'next' }[body.cursor || 'start']
-     return route.fulfill({ json: { ...baseResult(), items: [], hasMore: true, cursor: step, autoNext: step === 'id' ? 'id' : step === 'manual' ? undefined : 'more' } })
+     const result = { ...baseResult(), items: [], hasMore: true, cursor: body.cursor ? 'next' : 'manual' }
+     if (body.cursor) return route.fulfill({ json: result })
+     assert.equal(req.headers().accept, 'text/event-stream')
+     const event = (name, data) => `event:${name}\ndata:${JSON.stringify(data)}\n\n`
+     return route.fulfill({ contentType: 'text/event-stream', body: event('status', { stage: 'more' }) + event('status', { stage: 'id' }) + event('result', { complete: true, result }) })
     }
     if (body.cursor && expired) return route.fulfill({ status: 409, json: { error: '频道搜索已过期，请重新搜索', code: 'channel_search_expired' } })
     if (body.cursor && failMore) return route.fulfill({ status: 502, json: { error: '网络暂时不可用' } })
     if (body.refresh) moreLoaded = false
     if (body.cursor) moreLoaded = true
+    if (body.cursor) return route.fulfill({ json: { ...baseResult(), baseCount: baseResult().items.length, items: [duplicateCandidate, extraVersion], warnings: [], partial: false, hasMore: false, cursor: '', cached: false } })
     return route.fulfill({ json: moreLoaded ? { ...baseResult(), items: [...baseResult().items, duplicateCandidate, extraVersion], warnings: [], partial: false, hasMore: false, cursor: '', cached: !body.cursor && !body.refresh } : baseResult() })
    }
    if (endpoint.endsWith('/telegram-user/channels/resolve')) {
@@ -487,6 +493,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await sourceProgress.filter({ hasText: /^清单已载入 3 \/ 3 页$/ }).waitFor()
   await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
 
+  budgetMode = true
+  const budgetStart = resolves.length
+  await open()
+  await sourceProgress.filter({ hasText: /清单已载入 5 \/ 7 页，已暂停/ }).waitFor()
+  assert.equal(resolves.length - budgetStart, 5)
+  assert.ok(resolves.slice(budgetStart).some(body => body.sourceId === 'queue-7'), '明确匹配的清单优先')
+  await dialog.getByRole('button', { name: '继续读取清单' }).click()
+  await sourceProgress.filter({ hasText: /^清单已载入 7 \/ 7 页$/ }).waitFor()
+  assert.equal(resolves.length - budgetStart, 7)
+  assert.ok(maximumResolves <= 2)
+  await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
+  budgetMode = false
+
   // 真实点击原生复选框，验证超过旧上限的大列表及异步追加时的最终选择状态。
   queueMode = false; selectionMode = true; moreLoaded = false; holdResolves = true
   const selectionStart = resolves.length, selectionWrites = writes.length, selectionImports = ed2kRequests.length
@@ -843,11 +862,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    const startAuto = searches.length
    await trigger.click()
    await dialog.getByText('暂未找到匹配资源', { exact: true }).waitFor()
-   assert.deepEqual(searches.slice(startAuto).map(body => body.cursor), [undefined, 'second', 'third', 'id'])
+   assert.deepEqual(searches.slice(startAuto).map(body => body.cursor), [undefined])
    assert.equal(await dialog.getByText('暂未找到 ED2K 文件', { exact: true }).count(), 0)
    await dialog.getByRole('button', { name: '加载更多资源' }).click()
    await dialog.getByRole('button', { name: '加载更多资源' }).waitFor()
-   assert.deepEqual(searches.slice(startAuto + 4).map(body => body.cursor), ['manual'])
+   assert.deepEqual(searches.slice(startAuto + 1).map(body => body.cursor), ['manual'])
    await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
    shareSourceMode = ''
 

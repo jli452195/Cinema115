@@ -10,10 +10,11 @@ export interface TelegramChannelMetadata {
 }
 export interface TelegramChannelLink { type: '115' | 'ed2k'; url: string; metadata?: TelegramChannelMetadata; file?: { name: string; hash: string; sizeBytes: string } }
 export interface TelegramChannelSource { id: string; type: 'telegraph'; url: string; label: string }
-export interface TelegramChannelResource { id: string; title: string; text: string; channel: TelegramChannel; sourceUrl: string; postedAt: string; links: TelegramChannelLink[]; metadata?: TelegramChannelMetadata; version?: string; sources?: TelegramChannelSource[] }
+export interface TelegramChannelResource { id: string; title: string; text: string; channel: TelegramChannel; sourceUrl: string; postedAt: string; links: TelegramChannelLink[]; metadata?: TelegramChannelMetadata; version?: string; sources?: TelegramChannelSource[]; verified?: boolean }
 export interface TelegramChannelSourceGroup { id: string; title: string; links: TelegramChannelLink[] }
 export interface TelegramChannelSourceResult { sourceId: string; pageTitle: string; groups: TelegramChannelSourceGroup[]; shareGroups?: TelegramChannelSourceGroup[]; cached: boolean; expiresAt?: string }
-export interface TelegramChannelSearchResult { autoNext?: 'more' | 'id'; items: TelegramChannelResource[]; warnings: { channel: TelegramChannel; error: string }[]; cursor: string; hasMore: boolean; partial: boolean; cached: boolean; expiresAt: string; retryAt?: string; truncated?: boolean }
+export interface TelegramChannelSearchResult { baseCount?: number; items: TelegramChannelResource[]; warnings: { channel: TelegramChannel; error: string }[]; cursor: string; hasMore: boolean; partial: boolean; cached: boolean; expiresAt: string; retryAt?: string; truncated?: boolean }
+interface ChannelProgress { stage: 'more' | 'id' }
 export interface BotSearchResult { text: string; items: { id: string; title: string; tmdbId?: string; size?: string; kind: 'resource' | 'page' }[]; links: string[]; remaining?: number; page?: number; empty: boolean; allLoaded?: boolean; cached?: boolean; expiresAt?: string; partial?: boolean; warning?: string }
 export interface BotSearchStreamEvent { complete: boolean; result: BotSearchResult }
 export interface BotSearchProgress { stage: 'queued' | 'waiting' | 'collecting'; position?: number }
@@ -32,6 +33,25 @@ export async function telegramUserRequest<T>(token: string, path: string, signal
 export async function telegramUserSearchStream(token: string, signal: AbortSignal, body: object, onResult: (event: BotSearchStreamEvent) => void, onProgress?: (progress: BotSearchProgress) => void): Promise<void> {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(140000)])
   const response = await fetch('/api/admin/telegram-user/search-stream', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' }, signal: requestSignal, body: JSON.stringify(body) })
+  return readTelegramStream(response, onResult, onProgress, '页面连接已中断；已开始的搜索仍在后台收尾，可重新打开查看')
+}
+
+export async function telegramChannelSearch(token: string, signal: AbortSignal, body: object, onProgress: (progress: ChannelProgress) => void): Promise<TelegramChannelSearchResult> {
+  const response = await fetch('/api/admin/telegram-user/channels/search', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(75000)]), body: JSON.stringify(body),
+  })
+  if (response.ok && !response.headers.get('Content-Type')?.startsWith('text/event-stream')) return response.json()
+  const interrupted = '频道搜索已中断，请重试'
+  let result: TelegramChannelSearchResult | undefined
+  await readTelegramStream(response, (event: { complete: boolean; result: TelegramChannelSearchResult }) => {
+    if (event.complete) result = event.result
+  }, onProgress, interrupted)
+  if (!result) throw new TelegramSearchError(interrupted, 'stream_interrupted')
+  return result
+}
+
+async function readTelegramStream<T extends { complete: boolean }, P>(response: Response, onResult: (event: T) => void, onProgress: ((progress: P) => void) | undefined, interrupted: string) {
   if (!response.ok || !response.body) {
     const data = await response.json().catch(() => null)
     throw responseError(response.status === 401 ? null : data, response.status === 401 ? '管理员登录已过期，请重新登录' : 'Telegram 搜索请求失败')
@@ -50,9 +70,9 @@ export async function telegramUserSearchStream(token: string, signal: AbortSigna
     if (!data.length) return
     const value = JSON.parse(data.join('\n'))
     if (event === 'error') throw responseError(value, 'Telegram 搜索请求失败')
-    if (event === 'status') onProgress?.(value as BotSearchProgress)
+    if (event === 'status') onProgress?.(value as P)
     if (event === 'result') {
-      const update = value as BotSearchStreamEvent
+      const update = value as T
       complete ||= update.complete
       onResult(update)
     }
@@ -71,7 +91,7 @@ export async function telegramUserSearchStream(token: string, signal: AbortSigna
       if (done) break
     }
     if (!complete && buffer.trim()) consume(buffer)
-    if (!complete) throw new TelegramSearchError('页面连接已中断；已开始的搜索仍在后台收尾，可重新打开查看', 'stream_interrupted')
+    if (!complete) throw new TelegramSearchError(interrupted, 'stream_interrupted')
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()

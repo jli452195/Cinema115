@@ -130,3 +130,22 @@ func TestChannelTitleAmbiguous(t *testing.T) {
 		t.Fatalf("未检出同名剧集：%v %v", ok, err)
 	}
 }
+
+func TestChannelSearchIncrementalResponse(t *testing.T) {
+	r := tguser.ChannelSearchResult{Items: []tguser.ChannelResource{{ID: "1:10"}, {ID: "1:9"}}, PreviousItems: 1, Cursor: "next"}
+	for _, cached := range []bool{false, true} {
+		r.Cached = cached
+		page := channelSearchPage(r, true)
+		if page.BaseCount != 1 || len(page.Items) != 1 || page.Items[0].ID != "1:9" || page.Cursor != "next" || page.Cached != cached {
+			t.Fatalf("增量响应不正确：%+v", page)
+		}
+		all := channelSearchPage(r, false)
+		if all.BaseCount != 0 || len(all.Items) != 2 || all.Items[0].ID != "1:10" {
+			t.Fatal("不应裁剪完整缓存")
+		}
+	}
+	r.PreviousItems = 2
+	if page := channelSearchPage(r, true); page.Items == nil || len(page.Items) != 0 || page.BaseCount != 2 {
+		t.Fatal("空增量应保留前页")
+	}
+}

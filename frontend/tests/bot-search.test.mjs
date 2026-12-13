@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source = await readFile(new URL('../src/types/telegramUser.ts', import.meta.url), 'utf8')
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
-const { telegramUserSearchStream, telegramUserRequest, TelegramSearchError } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
+const { telegramChannelSearch, telegramUserSearchStream, telegramUserRequest, TelegramSearchError } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
 const result = { text: '资源列表', items: [], links: ['https://115cdn.com/s/test'], empty: false }
 const event = (name, value) => `event:${name}\ndata:${JSON.stringify(value)}\n\n`
 
@@ -43,6 +43,18 @@ test('cooldown error preserves deadline and partial results', async t => {
 test('stream EOF without complete is not silently reported as success', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(event('result', { complete: false, result })))
   await assert.rejects(telegramUserSearchStream('test', new AbortController().signal, {}, () => {}), error => error.code === 'stream_interrupted')
+})
+
+test('频道搜索同一请求内接收补查进度，断流和流内错误都不能当作空结果', async t => {
+  const status = event('status', { stage: 'id' })
+  const streams = [status + event('result', { complete: true, result: { items: [] } }), status, status + event('error', { code: 'channel_search_expired', error: '已过期' })]
+  t.mock.method(globalThis, 'fetch', async () => new Response(streams.shift(), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }))
+  const stages = []
+  const search = () => telegramChannelSearch('test', new AbortController().signal, {}, progress => stages.push(progress.stage))
+  assert.deepEqual(await search(), { items: [] })
+  assert.deepEqual(stages, ['id'])
+  await assert.rejects(search(), error => error.code === 'stream_interrupted')
+  await assert.rejects(search(), error => error.code === 'channel_search_expired')
 })
 
 test('select uses the same structured cooldown error', async t => {
