@@ -151,7 +151,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
     <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
     <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
     <template #header>
-      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
+      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>刷新搜索时，已搜完但没有匹配资源的频道会按 TMDB 编号再查一次。</p><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
       <div class="tg-toolbar"><label class="tg-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选频道资源" :placeholder="tab === 'ed2k' ? '筛选文件名、季集或规格' : '筛选分享资源'" /></label><button class="tg-button tg-refresh" aria-label="刷新搜索" :disabled="!!phase || !enabled || retrySeconds > 0" @click="search(false, true)"><IconRefresh :size="16" aria-hidden="true" /><span>刷新搜索</span></button></div>
       <div v-if="result" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
     </template>
@@ -164,7 +164,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
       <details v-if="result.warnings.length" class="tg-warnings"><summary>部分频道暂不可用（{{ result.warnings.length }}）</summary><p v-for="warning in result.warnings" :key="warning.channel.id">{{ warning.channel.title }}：{{ warning.error }}</p></details>
       <p v-if="result.truncated" class="tg-notice">本次频道消息已达到加载上限，可到来源频道查看更多。</p>
       <div v-if="candidates.length || canContinue" class="tg-load-status">
-        <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
+        <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.skipped">，作品不匹配，已跳过 {{ sourceProgress.skipped }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
         <span v-if="sourceProgress.references > sourceProgress.total" class="tg-merged-hint">{{ sourceProgress.references }} 个入口已合并为 {{ sourceProgress.total }} 页</span>
         <span v-if="canContinue" class="tg-more-hint">频道还有更多结果</span>
         <div class="tg-load-actions">
@@ -205,12 +205,13 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
           <div><strong>{{ candidate.item.title }}</strong><span>{{ candidate.item.channel.title }}</span><span v-if="candidate.references.length > 1">合并 {{ candidate.references.length }} 个入口</span><a :href="candidate.url" target="_blank" rel="noopener noreferrer">查看清单<IconExternalLink :size="12" aria-hidden="true" /></a><a :href="candidate.item.sourceUrl" target="_blank" rel="noopener noreferrer">原帖</a></div>
           <span v-if="pages[candidate.url]">{{ sourceSummary(pages[candidate.url]!) }}</span>
           <span v-else-if="pageStatus[candidate.url]?.busy">正在读取…</span>
+          <span v-else-if="pageStatus[candidate.url]?.skipped">作品不匹配，已跳过</span>
           <button v-else-if="pageStatus[candidate.url]?.error" type="button" class="tg-button" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.resolve(candidate)">重试读取</button>
           <span v-else>{{ sourcesPaused ? '已暂停，等待继续' : '等待读取' }}</span>
           <p v-if="pageStatus[candidate.url]?.error" role="status">{{ pageStatus[candidate.url]!.error }}</p>
         </div>
       </details>
-      <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="!phase && !error && !result.partial && !result.truncated">{{ sourceProgress.loaded < sourceProgress.total ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
+      <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="!phase && !error && !result.partial && !result.truncated">{{ sourceProgress.pending || sourceProgress.loading || sourceProgress.failed ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
     </template>
     <template v-if="showEd2kFooter" #footer>
       <div class="tg-footer-stack">

@@ -189,6 +189,12 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		}
 		c.Set("operationLogSummary", summary)
 	}
+	var alternativeNames tguser.ChannelAlternativeNames
+	if reader, ok := tmdbReader.(interface {
+		CurrentAlternativeNames(context.Context, string, int) ([]string, error)
+	}); ok {
+		alternativeNames = reader.CurrentAlternativeNames
+	}
 	group.POST("/channels/search", func(c *gin.Context) {
 		var input struct {
 			searchInput
@@ -209,21 +215,15 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		target := tguser.ChannelSearchTarget{Title: detail.Title, OriginalTitle: detail.OriginalTitle, Year: year, Kind: input.Kind, TMDBID: input.TMDBID}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 35*time.Second)
 		defer cancel()
-		result, err := account.SearchChannelsForMedia(ctx, target, input.Cursor, input.Refresh)
+		result, err := account.SearchChannelsForMediaWithNames(ctx, target, input.Cursor, input.Refresh, alternativeNames)
 		if err != nil {
 			fail(c, err)
 			return
 		}
 		c.Set("operationLogCached", result.Cached)
-		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，已加载资源 %d 项，频道异常 %d 项", input.Kind, input.TMDBID, len(result.Items), len(result.Warnings)))
+		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，检查消息 %d 条，过滤 %d 条，保留资源 %d 项，编号查询 %d 次，频道异常 %d 项", input.Kind, input.TMDBID, result.Scanned, result.Filtered, len(result.Items), result.IDQueries, len(result.Warnings)))
 		c.JSON(200, result)
 	})
-	var alternativeNames tguser.ChannelAlternativeNames
-	if reader, ok := tmdbReader.(interface {
-		CurrentAlternativeNames(context.Context, string, int) ([]string, error)
-	}); ok {
-		alternativeNames = reader.CurrentAlternativeNames
-	}
 	group.POST("/channels/resolve", func(c *gin.Context) {
 		var input struct {
 			ResourceID string `json:"resourceId" binding:"required"`

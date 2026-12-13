@@ -3,7 +3,7 @@ import { telegramUserRequest, TelegramSearchError, type TelegramChannelResource,
 import { telegramFileSource, type TelegramFileResource } from '../utils/telegramFiles'
 import { canonicalTelegramSourceURL, telegramSourceCandidates, type TelegramSourceCandidate } from '../utils/telegramSources'
 
-export interface TelegramSourceStatus { busy?: boolean; error?: string }
+export interface TelegramSourceStatus { busy?: boolean; skipped?: boolean; error?: string }
 export interface TelegramChannelSourcesOptions {
   token: string
   signal: AbortSignal
@@ -42,15 +42,16 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
     }))
   }))
   const progress = computed(() => {
-    let loaded = 0, failed = 0, loading = 0, references = 0
+    let loaded = 0, skipped = 0, failed = 0, loading = 0, references = 0
     for (const candidate of candidates.value) {
       references += candidate.references.length
       if (pages.value[candidate.url]) loaded++
       else if (statuses.value[candidate.url]?.busy) loading++
+      else if (statuses.value[candidate.url]?.skipped) skipped++
       else if (statuses.value[candidate.url]?.error) failed++
     }
     const total = candidates.value.length
-    return { total, loaded, failed, loading, pending: total - loaded - failed - loading, references }
+    return { total, loaded, skipped, failed, loading, pending: total - loaded - skipped - failed - loading, references }
   })
 
   function task(url: string): SourceTask {
@@ -78,7 +79,9 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
       statuses.value[request.url] = {}
     } catch (reason) {
       if (!owns(request)) return
-      statuses.value[request.url] = { error: reason instanceof Error && reason.message ? reason.message : '读取资源清单失败' }
+      statuses.value[request.url] = reason instanceof TelegramSearchError && reason.code === 'channel_source_mismatch'
+        ? { skipped: true }
+        : { error: reason instanceof Error && reason.message ? reason.message : '读取资源清单失败' }
       if (reason instanceof TelegramSearchError && reason.code === 'channel_search_expired') options.onExpired?.(reason)
     } finally {
       if (active.get(request.url) === request) active.delete(request.url)
@@ -93,7 +96,7 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
       let request = queue.shift()
       if (request) queued.delete(request.url)
       if (!request && !paused.value && options.enabled()) {
-        const candidate = candidates.value.find(candidate => !pages.value[candidate.url] && !statuses.value[candidate.url]?.error && !active.has(candidate.url) && !queued.has(candidate.url))
+        const candidate = candidates.value.find(candidate => !pages.value[candidate.url] && !statuses.value[candidate.url]?.error && !statuses.value[candidate.url]?.skipped && !active.has(candidate.url) && !queued.has(candidate.url))
         if (candidate) request = task(candidate.url)
       }
       if (!request) return
@@ -105,7 +108,7 @@ export function useTelegramChannelSources(options: TelegramChannelSourcesOptions
 
   function resolve(candidate: TelegramSourceCandidate): Promise<void> {
     const url = canonicalTelegramSourceURL(candidate.url)
-    if (!url || options.signal.aborted || !candidates.value.some(entry => entry.url === url) || pages.value[url]) return Promise.resolve()
+    if (!url || options.signal.aborted || !candidates.value.some(entry => entry.url === url) || pages.value[url] || statuses.value[url]?.skipped) return Promise.resolve()
     const existing = active.get(url) || queued.get(url)
     if (existing) return existing.promise
     const request = task(url)

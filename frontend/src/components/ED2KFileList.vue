@@ -235,7 +235,7 @@ defineExpose({ batchBar })
       <button type="button" class="ed-notice-action" :disabled="anyBusy" @click="share.retrySingle(hiddenShareRetryFile)">核实原批次</button>
       <RouterLink to="/115/ed2k-share" @click="emit('settings')">查看分享任务</RouterLink>
     </p>
-    <div v-if="!visible.length" class="ed-empty"><p>{{ files.length ? '没有匹配的文件' : '暂未取得 ED2K 文件，可继续加载或查看下方清单。' }}</p><button v-if="files.length" type="button" @click="reset">重置规格筛选</button></div>
+    <div v-if="!visible.length" class="ed-empty"><p>{{ files.length ? '没有匹配的文件' : '暂未找到 ED2K 文件' }}</p><button v-if="files.length" type="button" @click="reset">重置规格筛选</button></div>
     <div v-for="group in groups" v-else :key="group.id" class="ed-group">
       <section v-if="view === 'versions'" class="ed-group-card" :class="{ 'is-expanded': isGroupExpanded(group.id) }">
         <div class="ed-group-header">

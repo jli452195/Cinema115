@@ -389,6 +389,12 @@ func TestTelegraphResolverVerifiesOfficialAlternativeNames(t *testing.T) {
 			if (err == nil) != tt.accepted || aliasCalls != tt.aliasCalls {
 				t.Fatalf("读取结果 %v，查询别名 %d 次，期望成功=%v，查询 %d 次", err, aliasCalls, tt.accepted, tt.aliasCalls)
 			}
+			if !tt.accepted {
+				var operation *OperationError
+				if !errors.As(err, &operation) || operation.Code != "channel_source_mismatch" {
+					t.Fatalf("作品不匹配不应作为临时错误重试：%v", err)
+				}
+			}
 			if tt.accepted && (result.PageTitle != tt.title || len(result.Groups) != 1 || len(result.Groups[0].Links) != 1 || result.Groups[0].Links[0].URL != channelED2K) {
 				t.Fatalf("已核验的清单没有保留原始标题和文件: %+v", result)
 			}

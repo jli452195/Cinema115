@@ -63,12 +63,11 @@ type channelSourceContext struct {
 }
 
 var telegraphPathPattern = regexp.MustCompile(`^[\pL\pN_.-]{1,256}$`)
-var telegraphTMDBID = regexp.MustCompile(`(?i)\{?tmdb(?:id)?\s*[-=:：]\s*([0-9]+)\}?`)
 var telegraphTMDBURL = regexp.MustCompile(`(?i)^https?://(?:www\.)?themoviedb\.org/(movie|tv)/([0-9]+)(?:[/?#-]|$)`)
 var telegraphED2K = regexp.MustCompile(`(?i)ed2k://\|file\|[^\r\n<>]+?\|/`)
-var telegraphTitleYear = regexp.MustCompile(`\s*[(（]\s*((?:19|20)[0-9]{2})\s*[)）]\s*$`)
-var telegraphTitleProgress = regexp.MustCompile(`\s+(?:全\s*[0-9]{1,5}\s*集(?:\s+·\s+S[0-9]{1,2}E[0-9]{1,5}-E[0-9]{1,5})?|更新至\s*(?:第\s*)?[0-9]{1,5}\s*集)\s*$`)
+var telegraphTitleYear = regexp.MustCompile(`\s*[(（]\s*((?:19|20)[0-9]{2})(?:-[0-9]{2}-[0-9]{2})?\s*[)）]\s*$`)
 var errTelegraphTitleMismatch = errors.New("Telegraph 页面作品与当前条目不匹配，请查看原帖")
+var errTelegraphIDMismatch = errors.New("Telegraph 页面 TMDB 身份与当前条目不匹配")
 
 func channelTelegraphSource(raw string) (ChannelSource, bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -238,6 +237,9 @@ func (c *Client) resolveTelegraph(ctx context.Context, client *http.Client, scop
 	}
 	result, err := parseTelegraph(ctx, data, scope.target, alternativeNames)
 	if err != nil {
+		if errors.Is(err, errTelegraphTitleMismatch) || errors.Is(err, errTelegraphIDMismatch) {
+			return ChannelSourceResult{}, &OperationError{Code: "channel_source_mismatch", Message: err.Error()}
+		}
 		return ChannelSourceResult{}, &OperationError{Code: "channel_source_failed", Message: err.Error()}
 	}
 	result.SourceID = source.ID
@@ -314,7 +316,7 @@ func parseTelegraph(ctx context.Context, data []byte, target ChannelSearchTarget
 	}
 	if !titleMatches {
 		// 别名需要清单本身提供 TMDB 佐证，原帖匹配不代表外链内容也匹配。
-		if !hasMatchingTMDBLink && !telegraphTMDBID.MatchString(page.Title) {
+		if !hasMatchingTMDBLink && !channelTMDBID.MatchString(page.Title) {
 			return ChannelSourceResult{}, errTelegraphTitleMismatch
 		}
 		if err := verifyTelegraphAlias(ctx, names, target, alternativeNames); err != nil {
@@ -340,7 +342,7 @@ func parseTelegraph(ctx context.Context, data []byte, target ChannelSearchTarget
 	add := func(text string) error {
 		for _, raw := range telegraphED2K.FindAllString(text, -1) {
 			file, err := channelED2KIdentity(raw)
-			if err != nil {
+			if err != nil || channelMatchBareTMDBConflict(file.Name, target) {
 				continue
 			}
 			key := file.Hash + "/" + file.SizeBytes
@@ -467,7 +469,7 @@ func decodeTelegraphNodes(rawNodes []json.RawMessage, target ChannelSearchTarget
 			node.href = object.Attrs["href"]
 			matched, conflict := channelMatchTMDBURL(node.href, target)
 			if conflict {
-				return nil, errors.New("Telegraph 页面 TMDB 身份与当前条目不匹配")
+				return nil, errTelegraphIDMismatch
 			}
 			*hasMatchingTMDBLink = *hasMatchingTMDBLink || matched
 		}
@@ -598,7 +600,7 @@ func telegraphTitleCandidates(title string, target ChannelSearchTarget) []string
 		return nil
 	}
 	// TMDB 数字没有媒体类型信息；即使数字相同，也须匹配页面声明的片名。
-	name := strings.TrimSpace(telegraphTMDBID.ReplaceAllString(title, ""))
+	name := strings.TrimSpace(channelTMDBID.ReplaceAllString(title, ""))
 	name, year := splitTelegraphTitleYear(name)
 	if mediafacts.NameKey(name) == "" || !channelYearMatches(year, target) {
 		return nil
@@ -607,7 +609,7 @@ func telegraphTitleCandidates(title string, target ChannelSearchTarget) []string
 		return []string{name}
 	}
 	// 仅剥离有空白边界的尾部集数说明，片名仍须精确一致，不能按包含关系归入续作。
-	trimmed := telegraphTitleProgress.ReplaceAllString(name, "")
+	trimmed := channelTrimTVProgress(name)
 	if trimmed == name {
 		return []string{name}
 	}

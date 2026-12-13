@@ -1,6 +1,7 @@
 package tguser
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -155,19 +156,79 @@ func channelEpisode(text string) string {
 	return ""
 }
 
+var channelEpisodeField = regexp.MustCompile(`(?i)^(?:文件|季\s*集|集\s*[数數])\s*[:：]?\s*(?:第\s*(\d{1,2})\s*季[ ·・,，/]*第\s*(\d{1,5})\s*集|S(\d{1,2})\s*E(\d{1,5}))\s*$`)
+
+// 只接受独立的单季单集声明，不能从简介、更新进度或集数范围推断文件身份。
+func channelHeaderEpisode(title, header string) (string, bool) {
+	episode := ""
+	for _, raw := range strings.Split(header, "\n") {
+		line := channelHeaderText(raw)
+		if channelMatchBody.MatchString(line) || strings.HasPrefix(line, "#") {
+			break
+		}
+		m := channelEpisodeField.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		season, _ := strconv.Atoi(m[1] + m[3])
+		number, _ := strconv.Atoi(m[2] + m[4])
+		current := fmt.Sprintf("S%02dE%02d", season, number)
+		if episode != "" && current != episode {
+			return "", true
+		}
+		episode = current
+	}
+	if channelSeasonEpisode.MatchString(title) {
+		fromTitle := channelEpisode(title)
+		parts := channelSingleEpisode.FindStringSubmatch(fromTitle)
+		if parts == nil {
+			return "", episode != ""
+		}
+		if episode != "" && !channelEpisodeAgrees(fromTitle, episode) {
+			return "", true
+		}
+		season, _ := strconv.Atoi(parts[1])
+		number, _ := strconv.Atoi(parts[2])
+		return fmt.Sprintf("S%02dE%02d", season, number), false
+	}
+	return episode, false
+}
+
+func channelEpisodeAgrees(file, post string) bool {
+	p := channelSingleEpisode.FindStringSubmatch(post)
+	if p == nil {
+		return false
+	}
+	same := func(a, b string) bool { return strings.TrimLeft(a, "0") == strings.TrimLeft(b, "0") }
+	if f := channelSingleEpisode.FindStringSubmatch(file); f != nil {
+		return same(f[1], p[1]) && same(f[2], p[2])
+	}
+	f := channelNumberEpisode.FindStringSubmatch(file)
+	return f != nil && same(f[1], p[2])
+}
+
+// 文件明确写出的规格优先，只有缺失且合并后无歧义的字段才可从帖子或清单补充。
+func channelFileFacts(name, specs string) map[naming.Field]string {
+	facts := channelFacts(name)
+	if strings.TrimSpace(specs) == "" {
+		return facts
+	}
+	extra := channelFacts(specs)
+	combined := channelFacts(name + "\n[" + specs + "]")
+	for field, value := range extra {
+		if value != "" && facts[field] == "" && combined[field] == value {
+			facts[field] = value
+		}
+	}
+	return facts
+}
+
 // 外链版本只补充本组明确字段；真实文件的规格、季集和大小始终优先。
 func channelGroupMetadata(link *ChannelLink, version, fields, subtitles string) {
 	if link.File == nil {
 		return
 	}
-	fileFacts := channelFacts(link.File.Name)
-	groupFacts := channelFacts(version + "\n" + fields)
-	combined := channelFacts(link.File.Name + "\n[" + version + "]\n" + fields)
-	for field, value := range groupFacts {
-		if value != "" && fileFacts[field] == "" && combined[field] == value {
-			fileFacts[field] = value
-		}
-	}
+	fileFacts := channelFileFacts(link.File.Name, version+"\n"+fields)
 	if subtitles != "" && (link.Metadata == nil || link.Metadata.Subtitles == "") {
 		fileFacts[naming.Languages] = subtitles
 	}
@@ -179,7 +240,7 @@ func channelGroupMetadata(link *ChannelLink, version, fields, subtitles string) 
 }
 
 func channelMetadata(title, text string, links []ChannelLink) *ChannelMetadata {
-	// Only explicit header/quality fields participate, never synopsis or adverts.
+	// 仅使用明确的标题、季集或规格字段。
 	episodeText, specs, size := title, title, ""
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimLeftFunc(strings.TrimSpace(line), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
@@ -198,7 +259,7 @@ func channelMetadata(title, text string, links []ChannelLink) *ChannelMetadata {
 		switch strings.Join(strings.Fields(label), "") {
 		case "季集", "集数", "集數":
 			episodeText += "\n" + value
-		case "质量", "質量", "画质", "畫質", "版本", "规格", "規格", "字幕", "音轨", "音軌":
+		case "质量", "質量", "画质", "畫質", "版本", "规格", "規格", "字幕", "音轨", "音軌", "平台":
 			specs += "\n[" + value + "]"
 		case "大小", "体积", "體積", "文件大小":
 			if match := channelDeclaredSize.FindStringSubmatch(value); match != nil {
@@ -213,6 +274,15 @@ func channelMetadata(title, text string, links []ChannelLink) *ChannelMetadata {
 			}
 		}
 	}
+	// 多文件只共享明确的整帖规格，不能把单集编号或总大小分配给每一集。
+	declared, conflict := channelHeaderEpisode(title, text)
+	if conflict {
+		episodeText = ""
+	}
+	shared := len(links) > 1 && title != "" && !conflict && declared == "" && !channelMatchTVProgress.MatchString(title)
+	for _, link := range links {
+		shared = shared && link.Type == "ed2k"
+	}
 	for i := range links {
 		if links[i].Type == "ed2k" && links[i].File == nil {
 			links[i].File, _ = channelED2KIdentity(links[i].URL)
@@ -221,25 +291,30 @@ func channelMetadata(title, text string, links []ChannelLink) *ChannelMetadata {
 		facts := make(map[naming.Field]string)
 		episode := ""
 		if len(links) == 1 {
-			combined := specs
-			if name != "" {
-				combined = name + "\n[" + specs + "]"
-			}
-			facts = channelFacts(combined)
-			fileEpisode, postEpisode := channelEpisode(name), channelEpisode(episodeText)
-			switch {
-			case fileEpisode != "" && postEpisode != "" && fileEpisode != postEpisode:
-				// Conflicting numbering is deliberately left unknown.
-			case name != "" && channelSeasonEpisode.MatchString(name) && fileEpisode == "":
-				// Multiple season/episode expressions in a filename are
-				// ambiguous; do not fall back to the post's single number.
-			case fileEpisode != "":
-				episode = fileEpisode
-			default:
-				episode = postEpisode
+			if name == "" {
+				facts, episode = channelFacts(specs), channelEpisode(episodeText)
+			} else {
+				facts = channelFileFacts(name, specs)
+				episode = channelEpisode(name)
+				if declared != "" && episode == "" {
+					episode = channelFileEpisode(name)
+				}
+				switch {
+				case episode == "" && channelSeasonEpisode.MatchString(name):
+					// 文件自身含多个互相矛盾的季集，保持未知。
+				case declared != "" && (episode == "" || channelEpisodeAgrees(episode, declared)):
+					episode = declared
+				case episode == "":
+					episode = channelEpisode(episodeText)
+				}
 			}
 			if fileSize == "" {
 				fileSize = size
+			}
+		} else if name != "" && shared {
+			facts, episode = channelFileFacts(name, specs), channelEpisode(name)
+			if episode == "" && channelNumberedFile.MatchString(name) {
+				episode = channelFileEpisode(name)
 			}
 		} else if name != "" {
 			facts, episode = channelFacts(name), channelEpisode(name)

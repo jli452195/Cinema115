@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,6 +59,10 @@ type ChannelSearchWarning struct {
 	Error   string  `json:"error"`
 }
 type ChannelSearchResult struct {
+	// 仅供操作日志区分没有搜到与匹配过滤，不保存消息正文或链接。
+	Scanned   int                    `json:"-"`
+	Filtered  int                    `json:"-"`
+	IDQueries int                    `json:"-"`
 	Items     []ChannelResource      `json:"items"`
 	Warnings  []ChannelSearchWarning `json:"warnings"`
 	Cursor    string                 `json:"cursor"`
@@ -71,6 +76,7 @@ type ChannelSearchResult struct {
 type channelPosition struct {
 	peer    channelPeer
 	offset  int
+	byID    bool
 	done    bool
 	warning string
 }
@@ -83,6 +89,7 @@ type channelSearch struct {
 	cursor, previousCursor string
 	result                 ChannelSearchResult
 	target                 ChannelSearchTarget
+	fileNames              *channelNameIndex
 }
 
 // ChannelSearchTarget 保留作品身份，外链详情解析不能丢失电影与剧集的区别。
@@ -143,6 +150,11 @@ func (c *Client) SearchChannels(ctx context.Context, title, cursor string, refre
 }
 
 func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearchTarget, cursor string, refresh bool) (ChannelSearchResult, error) {
+	return c.SearchChannelsForMediaWithNames(ctx, target, cursor, refresh, nil)
+}
+
+// SearchChannelsForMediaWithNames 仅在文件名需要核验时读取当前作品的译名和别名。
+func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target ChannelSearchTarget, cursor string, refresh bool, names ChannelAlternativeNames) (ChannelSearchResult, error) {
 	title := target.Title
 	title = strings.TrimSpace(title)
 	target.Title = title
@@ -236,14 +248,24 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 			}
 		}
 		type page struct {
-			items    []ChannelResource
-			position channelPosition
-			retry    time.Time
+			items     []ChannelResource
+			position  channelPosition
+			retry     time.Time
+			scanned   int
+			idQueries int
 		}
 		pages := make([]page, len(indices))
 		var limited atomic.Bool
 		group, groupCtx := errgroup.WithContext(ctx)
 		group.SetLimit(3)
+		// 并发频道共享一次查询。分页只复用成功的名称集合，不缓存请求上下文或临时错误。
+		matcher := channelMediaMatcher{target: target}
+		matcher.aliases = sync.OnceValue(func() *channelNameIndex {
+			if next.fileNames == nil && names != nil && target.TMDBID != "" {
+				next.fileNames = channelFileNames(groupCtx, target, names)
+			}
+			return next.fileNames
+		})
 		for j, index := range indices {
 			group.Go(func() error {
 				position := next.positions[index]
@@ -253,7 +275,18 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 				}
 				requestCtx, cancel := context.WithTimeout(groupCtx, 8*time.Second)
 				defer cancel()
-				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, target, position.offset)
+				// 仅手动刷新且该频道首轮已搜完仍无匹配时补查编号，不给每次打开弹窗翻倍发请求。
+				query := target.Title
+				if position.byID {
+					query = target.TMDBID
+					pages[j].idQueries++
+				}
+				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, matcher, query, position.offset, &pages[j].scanned)
+				if err == nil && refresh && done && len(items) == 0 && target.TMDBID != "" && target.TMDBID != query && !limited.Load() && requestCtx.Err() == nil {
+					position.byID = true
+					pages[j].idQueries++
+					items, offset, done, err = searchChannelPage(requestCtx, client.API(), position.peer, matcher, target.TMDBID, 0, &pages[j].scanned)
+				}
 				if groupCtx.Err() != nil {
 					return groupCtx.Err()
 				}
@@ -291,7 +324,11 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 			seen[item.ID] = true
 		}
 		var retryAt time.Time
+		scanned, filtered, idQueries := next.result.Scanned, next.result.Filtered, next.result.IDQueries
 		for j, page := range pages {
+			scanned += page.scanned
+			filtered += page.scanned - len(page.items)
+			idQueries += page.idQueries
 			next.positions[indices[j]] = page.position
 			if page.retry.After(retryAt) {
 				retryAt = page.retry
@@ -333,6 +370,7 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 			next.cursor = token
 		}
 		next.result = ChannelSearchResult{Items: items, Warnings: warnings, Cursor: next.cursor, HasMore: hasMore, Partial: len(warnings) > 0, ExpiresAt: next.expires, Truncated: truncated}
+		next.result.Scanned, next.result.Filtered, next.result.IDQueries = scanned, filtered, idQueries
 		if !retryAt.IsZero() {
 			next.result.RetryAt = &retryAt
 		}
@@ -372,12 +410,12 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 	return result, publicError(err)
 }
 
-func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer, target ChannelSearchTarget, offset int) ([]ChannelResource, int, bool, error) {
+func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer, matcher channelMediaMatcher, query string, offset int, scanned *int) ([]ChannelResource, int, bool, error) {
 	id, err := strconv.ParseInt(channel.ID, 10, 64)
 	if err != nil || id <= 0 {
 		return nil, offset, false, ErrInput
 	}
-	response, err := api.MessagesSearch(ctx, &tg.MessagesSearchRequest{Peer: &tg.InputPeerChannel{ChannelID: id, AccessHash: channel.AccessHash}, Q: target.Title, Filter: &tg.InputMessagesFilterEmpty{}, OffsetID: offset, Limit: channelSearchPageSize})
+	response, err := api.MessagesSearch(ctx, &tg.MessagesSearchRequest{Peer: &tg.InputPeerChannel{ChannelID: id, AccessHash: channel.AccessHash}, Q: query, Filter: &tg.InputMessagesFilterEmpty{}, OffsetID: offset, Limit: channelSearchPageSize})
 	if err != nil {
 		return nil, offset, false, err
 	}
@@ -398,7 +436,8 @@ func searchChannelPage(ctx context.Context, api *tg.Client, channel channelPeer,
 		if last == 0 || message.ID < last {
 			last = message.ID
 		}
-		if item, ok := channelMessageForTarget(message, channel.Channel, target); ok {
+		(*scanned)++
+		if item, ok := matcher.message(message, channel.Channel); ok {
 			items = append(items, item)
 		}
 	}
@@ -423,6 +462,11 @@ func channelMessage(message *tg.Message, channel Channel, query string) (Channel
 }
 
 func channelMessageForTarget(message *tg.Message, channel Channel, target ChannelSearchTarget) (ChannelResource, bool) {
+	return channelMediaMatcher{target: target}.message(message, channel)
+}
+
+func (matcher channelMediaMatcher) message(message *tg.Message, channel Channel) (ChannelResource, bool) {
+	target := matcher.target
 	mediaSearch := target.Kind != ""
 	var post channelPostMatch
 	if mediaSearch {
@@ -433,7 +477,12 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 	seen := make(map[string]bool)
 	originalLinks := make(map[string]bool)
 	shareCount, shareIndex := 0, -1
-	matchedPost := post.matched && !post.collection
+	matchedPost := post.matched()
+	body := message.Message
+	if mediaSearch {
+		// 推荐区不是当前作品的下载区，正文和隐藏链接按相同边界处理。
+		body = channelBeforeRecommendations(body)
+	}
 
 	add := func(raw, label string, start, end int) {
 		if source, ok := channelTelegraphSource(raw); ok {
@@ -446,7 +495,7 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 					if !channelCollectionSourceMatches(message.Message, label, start, end, target) {
 						return
 					}
-				case !matchedPost && (post.conflict || post.title != ""):
+				case !matchedPost && (post.level == channelPostConflict || post.title != ""):
 					return
 				}
 			}
@@ -459,7 +508,7 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 				originalLinks[value] = true
 				shareCount++
 			}
-			if seen[value] || (mediaSearch && !matchedPost) {
+			if seen[value] || (mediaSearch && !matchedPost) || post.leadingShare != "" && value != post.leadingShare {
 				return
 			}
 			seen[value] = true
@@ -475,21 +524,18 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 			return
 		}
 		originalLinks[raw] = true
-		if mediaSearch {
-			matched, hasEvidence := channelMatchFile(file.Name, target)
-			if !matched && (hasEvidence || !matchedPost) {
-				return
-			}
-		}
 		seen[raw] = true
 		links = append(links, ChannelLink{Type: "ed2k", URL: raw, File: file})
 	}
-	for _, span := range channelURLPattern.FindAllStringIndex(message.Message, -1) {
+	for _, span := range channelURLPattern.FindAllStringIndex(body, -1) {
 		add(message.Message[span[0]:span[1]], "", span[0], span[1])
 	}
 	for _, raw := range message.Entities {
 		if entity, ok := raw.(*tg.MessageEntityTextURL); ok {
 			start, end, label := -1, -1, ""
+			if len(body) != len(message.Message) && channelTextByteOffset(body, entity.Offset+entity.Length) < 0 {
+				continue
+			}
 			if mediaSearch && post.collection && entity.Length > 0 {
 				start = channelTextByteOffset(message.Message, entity.Offset)
 				end = channelTextByteOffset(message.Message, entity.Offset+entity.Length)
@@ -509,17 +555,25 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 			}
 		}
 	}
+	// 标题后置的帖子必须能够唯一关联分享，包括隐藏链接与按钮。
+	if post.leadingShare != "" && shareCount > 1 && shareIndex >= 0 {
+		links = append(links[:shareIndex], links[shareIndex+1:]...)
+	}
+	// 过滤前统计原帖链接，防止多文件帖删到只剩一个后误继承。
+	if shareCount == 1 && shareIndex >= 0 {
+		links[shareIndex].URL = shareWithPassword(links[shareIndex].URL, body)
+	}
+	if mediaSearch {
+		allowInheritance := len(originalLinks) == len(links) && len(sources) == 0 && len(body) == len(message.Message)
+		links = matcher.filterLinks(links, post, allowInheritance)
+	}
 	if len(links) == 0 && len(sources) == 0 {
 		return ChannelResource{}, false
 	}
 	if !mediaSearch && target.Title != "" && !channelRelevant(message.Message, links, target.Title) {
 		return ChannelResource{}, false
 	}
-	// 使用原帖的分享数判断提取码归属，避免过滤后把多条分享误作单条。
-	if shareCount == 1 && shareIndex >= 0 {
-		links[shareIndex].URL = shareWithPassword(links[shareIndex].URL, message.Message)
-	}
-	title, metadataTitle, metadataText := post.title, post.title, message.Message
+	title, metadataTitle, metadataText := post.title, post.title, body
 	switch {
 	case !mediaSearch:
 		title = channelLegacyTitle(message.Message, target.Title)
@@ -532,7 +586,7 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 		if len(links) == 1 && links[0].File != nil {
 			title = links[0].File.Name
 		}
-	case len(originalLinks) != len(links):
+	case len(originalLinks) != len(links) || len(sources) > 0 && len(links) > 0:
 		// 部分链接被排除后，原帖规格与体积可能属于被排除的文件。
 		metadataTitle, metadataText = "", ""
 	}
@@ -544,6 +598,9 @@ func channelMessageForTarget(message *tg.Message, channel Channel, target Channe
 			metadataTitle = string(runes[:240])
 		}
 		title = string(runes[:240])
+	}
+	if matchedPost && metadataText != "" && len(links) > 0 && shareCount == 0 {
+		metadataText = post.header
 	}
 	metadata := channelMetadata(metadataTitle, metadataText, links)
 	if !mediaSearch {

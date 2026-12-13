@@ -72,7 +72,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   let run
   const baseResult = () => {
    const standalone = queueMode || selectionMode || filterMode || !!shareSourceMode
-   const shareItems = { pure: [pureShareCandidate], mixed: [share, candidate, duplicateCandidate], parallel: [pureShareCandidate, candidate] }
+   const shareItems = { pure: [pureShareCandidate], mixed: [share, candidate, duplicateCandidate], parallel: [pureShareCandidate, candidate], mismatch: [candidate] }
    const items = shareItems[shareSourceMode] || (filterMode ? [filterMessage, filterCandidate] : selectionMode ? [selectionMessage, selectionCandidate] : queueMode ? [multi, ...queueCandidates] : [share, multi, duplicate, candidate])
    return { items, warnings: standalone ? [] : [{ channel: channels[1], error: '频道读取超时，可加载更多重试' }], hasMore: !standalone, cursor: standalone ? '' : 'page2', partial: !standalone, cached: false, expiresAt: '2099-11-17T02:00:00Z' }
   }
@@ -108,6 +108,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     try {
      if (holdResolves) await new Promise(resolve => { heldResolves.set(req, resolve) })
      if (req.failure()) return
+     if (shareSourceMode === 'mismatch') return await route.fulfill({ status: 409, json: { code: 'channel_source_mismatch', error: '清单作品不匹配' } })
      if (resolveFailure) return await route.fulfill({ status: 502, json: { error: '清单读取暂时失败' } })
      const cached = resolvedPages.has(sourceURL)
      resolvedPages.add(sourceURL)
@@ -825,6 +826,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    assert.equal(await resourceControl.getByRole('button', { name: 'ED2K 文件', exact: true }).getAttribute('aria-pressed'), 'true')
    holdResolves = false; releaseHeldResolves()
    await dialog.getByText('显示 2 / 2 个文件', { exact: true }).waitFor()
+   await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
+   shareSourceMode = 'mismatch'
+   await trigger.click()
+   await sourceProgress.filter({ hasText: /已跳过 1 页/ }).waitFor()
+   await dialog.getByText('作品不匹配，已跳过', { exact: true }).waitFor()
+   await dialog.getByText('暂未找到 ED2K 文件', { exact: true }).waitFor()
+   await dialog.getByText('已加载全部频道结果', { exact: true }).waitFor()
+   assert.equal(await dialog.getByRole('button', { name: /重试读取|重试失败清单/ }).count(), 0)
    await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
    shareSourceMode = ''
 
