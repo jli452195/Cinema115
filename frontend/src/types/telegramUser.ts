@@ -13,7 +13,7 @@ export interface TelegramChannelSource { id: string; type: 'telegraph'; url: str
 export interface TelegramChannelResource { id: string; title: string; text: string; channel: TelegramChannel; sourceUrl: string; postedAt: string; links: TelegramChannelLink[]; metadata?: TelegramChannelMetadata; version?: string; sources?: TelegramChannelSource[] }
 export interface TelegramChannelSourceGroup { id: string; title: string; links: TelegramChannelLink[] }
 export interface TelegramChannelSourceResult { sourceId: string; pageTitle: string; groups: TelegramChannelSourceGroup[]; shareGroups?: TelegramChannelSourceGroup[]; cached: boolean; expiresAt?: string }
-export interface TelegramChannelSearchResult { items: TelegramChannelResource[]; warnings: { channel: TelegramChannel; error: string }[]; cursor: string; hasMore: boolean; partial: boolean; cached: boolean; expiresAt: string; retryAt?: string; truncated?: boolean }
+export interface TelegramChannelSearchResult { autoNext?: 'more' | 'id'; items: TelegramChannelResource[]; warnings: { channel: TelegramChannel; error: string }[]; cursor: string; hasMore: boolean; partial: boolean; cached: boolean; expiresAt: string; retryAt?: string; truncated?: boolean }
 export interface BotSearchResult { text: string; items: { id: string; title: string; tmdbId?: string; size?: string; kind: 'resource' | 'page' }[]; links: string[]; remaining?: number; page?: number; empty: boolean; allLoaded?: boolean; cached?: boolean; expiresAt?: string; partial?: boolean; warning?: string }
 export interface BotSearchStreamEvent { complete: boolean; result: BotSearchResult }
 export interface BotSearchProgress { stage: 'queued' | 'waiting' | 'collecting'; position?: number }

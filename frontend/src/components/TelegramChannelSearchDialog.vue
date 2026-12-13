@@ -22,6 +22,7 @@ const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
 const config = ref<TelegramChannelConfig>(), result = ref<TelegramChannelSearchResult>()
 const phase = ref('config'), error = ref(''), errorCode = ref(''), query = ref(''), copied = ref('')
+const searchHint = ref('')
 const tab = ref<'ed2k' | '115'>('ed2k')
 const tabChosen = ref(false)
 const ed2kList = ref<InstanceType<typeof ED2KFileList>>()
@@ -113,12 +114,22 @@ async function search(more = false, refresh = false) {
   if (phase.value || retrySeconds.value) return
   phase.value = more ? 'more' : 'search'; error.value = ''; errorCode.value = ''
   const revision = more ? searchRevision : ++searchRevision
-  if (!more) sourcePages.cancelPending()
+  if (!more) {
+    searchHint.value = '正在搜索频道资源…'
+    sourcePages.cancelPending()
+  }
   try {
-    const value = await request<TelegramChannelSearchResult>('channels/search', { kind: props.kind, tmdbId: props.tmdbId, ...(more ? { cursor: result.value?.cursor } : { refresh }) })
-    if (lifecycle.signal.aborted || revision !== searchRevision) return
-    if (!more) sourcePages.reset()
-    result.value = value; cooldown(value.retryAt)
+    let cursor = more ? result.value?.cursor : undefined
+    // 自动搜索至多三批片名和一批编号。每批保存进度，手动加载只走一批。
+    for (let step = 0; step < 4; step++) {
+      const value: TelegramChannelSearchResult = await request<TelegramChannelSearchResult>('channels/search', { kind: props.kind, tmdbId: props.tmdbId, ...(cursor ? { cursor } : { refresh }) })
+      if (lifecycle.signal.aborted || revision !== searchRevision) return
+      if (!more && !step) sourcePages.reset()
+      result.value = value; cooldown(value.retryAt)
+      if (more || value.items.length || !value.autoNext || !value.hasMore || !value.cursor || value.cursor === cursor || value.partial || value.retryAt || value.truncated) break
+      cursor = value.cursor
+      searchHint.value = value.autoNext === 'id' ? '正在按作品编号补查…' : '正在继续查找匹配资源…'
+    }
   } catch (reason) { if (!lifecycle.signal.aborted) showError(reason) }
   finally { phase.value = '' }
 }
@@ -151,19 +162,20 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
     <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
     <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
     <template #header>
-      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>刷新搜索时，已搜完但没有匹配资源的频道会按 TMDB 编号再查一次。</p><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
+      <div v-if="helpOpen" :id="helpID" class="tg-help"><p>片名搜索没有匹配时，最多自动再查两批，仍未找到则按作品编号补查一次。</p><p>ED2K 按文件去重。点击文件行勾选，点击箭头查看完整文件名与来源。</p><p>「分享 STRM」先离线到 115 再创建分享。「ED2K STRM」按 ED2K 哈希和大小直接生成。</p><div><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="emit('close')">查看日志<IconExternalLink :size="13" aria-hidden="true" /></RouterLink><RouterLink to="/resources/telegram" aria-label="Telegram 搜索配置" @click="emit('close')"><IconSettings :size="15" aria-hidden="true" />配置频道</RouterLink></div></div>
       <div class="tg-toolbar"><label class="tg-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选频道资源" :placeholder="tab === 'ed2k' ? '筛选文件名、季集或规格' : '筛选分享资源'" /></label><button class="tg-button tg-refresh" aria-label="刷新搜索" :disabled="!!phase || !enabled || retrySeconds > 0" @click="search(false, true)"><IconRefresh :size="16" aria-hidden="true" /><span>刷新搜索</span></button></div>
-      <div v-if="result" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
+      <div v-if="result?.items.length" class="tg-tabs"><SegmentedControl :model-value="tab" :options="tabs" label="资源类型" density="compact" appearance="underline" @update:model-value="tab = $event; tabChosen = true" /><span v-if="result.cached">频道搜索缓存</span></div>
     </template>
     <p v-if="phase === 'config'" role="status" class="tg-notice">正在读取频道配置…</p>
     <div v-else-if="config && !enabled" class="tg-empty"><h3>先选择资源频道</h3><p>使用已登录的 Telegram 账号，选择需要聚合搜索的频道。</p><RouterLink to="/resources/telegram" class="tg-button tg-primary" @click="emit('close')">配置搜索频道</RouterLink></div>
-    <p v-if="phase === 'search'" role="status" class="tg-notice">正在搜索频道资源…</p>
+    <p v-if="phase === 'search'" role="status" class="tg-notice">{{ searchHint }}</p>
     <div v-if="error" role="alert" class="tg-notice tg-error">{{ error }}<button v-if="!phase && !retrySeconds" class="tg-text" @click="config && enabled ? search(errorCode !== 'channel_search_expired' && !!result?.cursor) : initialize()">{{ errorCode === 'channel_search_expired' ? '重新搜索' : '重试' }}</button></div>
     <p v-if="retrySeconds" role="status" class="tg-notice">Telegram 搜索频率受限，{{ retrySeconds }} 秒后可继续。已加载的文件仍可使用。</p>
-    <template v-if="result">
+    <template v-if="result && (result.items.length || phase !== 'search')">
       <details v-if="result.warnings.length" class="tg-warnings"><summary>部分频道暂不可用（{{ result.warnings.length }}）</summary><p v-for="warning in result.warnings" :key="warning.channel.id">{{ warning.channel.title }}：{{ warning.error }}</p></details>
       <p v-if="result.truncated" class="tg-notice">本次频道消息已达到加载上限，可到来源频道查看更多。</p>
-      <div v-if="candidates.length || canContinue" class="tg-load-status">
+      <p v-if="!result.items.length && !error && !retrySeconds" role="status" class="tg-empty">暂未找到匹配资源</p>
+      <div v-if="candidates.length || (result.items.length && canContinue)" class="tg-load-status">
         <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.skipped">，作品不匹配，已跳过 {{ sourceProgress.skipped }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
         <span v-if="sourceProgress.references > sourceProgress.total" class="tg-merged-hint">{{ sourceProgress.references }} 个入口已合并为 {{ sourceProgress.total }} 页</span>
         <span v-if="canContinue" class="tg-more-hint">频道还有更多结果</span>
@@ -173,8 +185,8 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
           <button v-if="sourceProgress.failed" type="button" class="tg-text" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.retryFailed()">重试失败清单</button>
         </div>
       </div>
-      <ED2KFileList ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
-      <div v-show="tab === '115'">
+      <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
+      <div v-if="result.items.length" v-show="tab === '115'">
         <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="emit('close')" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
         <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>
         <ul class="tg-results" aria-label="115 分享列表">
@@ -211,7 +223,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
           <p v-if="pageStatus[candidate.url]?.error" role="status">{{ pageStatus[candidate.url]!.error }}</p>
         </div>
       </details>
-      <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="!phase && !error && !result.partial && !result.truncated">{{ sourceProgress.pending || sourceProgress.loading || sourceProgress.failed ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
+      <div class="tg-list-end"><button v-if="canContinue" class="tg-button" :disabled="!!phase || retrySeconds > 0" @click="search(true)">{{ phase === 'more' ? '正在加载…' : '加载更多资源' }}</button><span v-else-if="result.items.length && !phase && !error && !result.partial && !result.truncated">{{ sourceProgress.pending || sourceProgress.loading || sourceProgress.failed ? '频道结果已加载，清单尚未全部载入' : '已加载全部频道结果' }}</span></div>
     </template>
     <template v-if="showEd2kFooter" #footer>
       <div class="tg-footer-stack">

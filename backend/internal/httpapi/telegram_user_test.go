@@ -107,3 +107,26 @@ func TestTelegramUserSearchStreamReturnsEventErrors(t *testing.T) {
 		t.Fatalf("流式错误事件缺失：%q", body)
 	}
 }
+
+type channelVersionReader struct {
+	tmdbReaderFake
+	items []tmdb.Item
+}
+
+func (f *channelVersionReader) Browse(_ context.Context, options tmdb.Options) (*tmdb.Page, error) {
+	if options.Kind != "tv" || options.Query != "哆啦A梦" || options.Page != 1 || options.Year != "" {
+		return nil, tmdb.ErrInput
+	}
+	return &tmdb.Page{Items: f.items}, nil
+}
+func TestChannelTitleAmbiguous(t *testing.T) {
+	target := tguser.ChannelSearchTarget{Title: "哆啦A梦", Kind: "tv", TMDBID: "65733", Year: 2005}
+	reader := &channelVersionReader{items: []tmdb.Item{{ID: 65733, Title: "哆啦A梦", Kind: "tv"}, {ID: 1, Title: "哆啦A梦", Kind: "movie"}, {ID: 2, Title: "哆啦A梦外传", Kind: "tv"}}}
+	if ok, err := channelTitleAmbiguous(context.Background(), reader, target); err != nil || ok {
+		t.Fatalf("本作、电影、外传不是同名版本：%v %v", ok, err)
+	}
+	reader.items = append(reader.items, tmdb.Item{ID: 57911, Title: "哆啦A梦", Kind: "tv"})
+	if ok, err := channelTitleAmbiguous(context.Background(), reader, target); err != nil || !ok {
+		t.Fatalf("未检出同名剧集：%v %v", ok, err)
+	}
+}

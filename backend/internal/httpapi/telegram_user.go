@@ -11,8 +11,27 @@ import (
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/tguser"
 	"strm115/backend/internal/client/tmdb"
+	"strm115/backend/internal/mediafacts"
 	"strm115/backend/internal/service"
 )
+
+// 只在帖子没有版本依据时查询一次同类型片名，不能把同一条无年份分享归给多个重拍版本。
+func channelTitleAmbiguous(ctx context.Context, reader TMDBReader, target tguser.ChannelSearchTarget) (bool, error) {
+	page, err := reader.Browse(ctx, tmdb.Options{Kind: target.Kind, Query: target.Title, Page: 1})
+	if err != nil || page == nil {
+		return false, err
+	}
+	title := mediafacts.NameKey(target.Title)
+	for _, item := range page.Items {
+		if item.Kind != target.Kind || item.ID <= 0 || strconv.Itoa(item.ID) == target.TMDBID {
+			continue
+		}
+		if title != "" && (mediafacts.NameKey(item.Title) == title || mediafacts.NameKey(item.OriginalTitle) == title) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbReader TMDBReader, sinks ...*service.GenerationLogs) {
 	group := admin.Group("/telegram-user")
@@ -215,13 +234,18 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		target := tguser.ChannelSearchTarget{Title: detail.Title, OriginalTitle: detail.OriginalTitle, Year: year, Kind: input.Kind, TMDBID: input.TMDBID}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 35*time.Second)
 		defer cancel()
-		result, err := account.SearchChannelsForMediaWithNames(ctx, target, input.Cursor, input.Refresh, alternativeNames)
+		result, err := account.SearchChannelsWithLookup(ctx, target, input.Cursor, input.Refresh, tguser.ChannelMediaLookup{
+			Names: alternativeNames,
+			Ambiguous: func(ctx context.Context, target tguser.ChannelSearchTarget) (bool, error) {
+				return channelTitleAmbiguous(ctx, tmdbReader, target)
+			},
+		})
 		if err != nil {
 			fail(c, err)
 			return
 		}
 		c.Set("operationLogCached", result.Cached)
-		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，检查消息 %d 条，过滤 %d 条，保留资源 %d 项，编号查询 %d 次，频道异常 %d 项", input.Kind, input.TMDBID, result.Scanned, result.Filtered, len(result.Items), result.IDQueries, len(result.Warnings)))
+		c.Set("operationLogSummary", fmt.Sprintf("%s/%s，检查消息 %d 条，过滤 %d 条，保留资源 %d 项，编号查询 %d 次，频道异常 %d 项；帖子冲突 %d 条、归属未确认 %d 条、无有效链接 %d 条", input.Kind, input.TMDBID, result.Scanned, result.Filtered, len(result.Items), result.IDQueries, len(result.Warnings), result.Conflicts, result.Unverified, result.Filtered-result.Conflicts-result.Unverified))
 		c.JSON(200, result)
 	})
 	group.POST("/channels/resolve", func(c *gin.Context) {

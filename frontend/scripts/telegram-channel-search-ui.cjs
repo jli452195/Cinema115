@@ -87,6 +87,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const body = req.postDataJSON(); searches.push(body)
     assert.deepEqual(Object.keys(body).sort(), (body.cursor ? ['cursor', 'kind', 'tmdbId'] : ['kind', 'refresh', 'tmdbId']).sort())
     if (holdSearch) await new Promise(resolve => { releaseSearch = resolve })
+    if (shareSourceMode === 'auto') {
+     const step = { start: 'second', second: 'third', third: 'id', id: 'manual', manual: 'next' }[body.cursor || 'start']
+     return route.fulfill({ json: { ...baseResult(), items: [], hasMore: true, cursor: step, autoNext: step === 'id' ? 'id' : step === 'manual' ? undefined : 'more' } })
+    }
     if (body.cursor && expired) return route.fulfill({ status: 409, json: { error: '频道搜索已过期，请重新搜索', code: 'channel_search_expired' } })
     if (body.cursor && failMore) return route.fulfill({ status: 502, json: { error: '网络暂时不可用' } })
     if (body.refresh) moreLoaded = false
@@ -834,6 +838,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    await dialog.getByText('暂未找到 ED2K 文件', { exact: true }).waitFor()
    await dialog.getByText('已加载全部频道结果', { exact: true }).waitFor()
    assert.equal(await dialog.getByRole('button', { name: /重试读取|重试失败清单/ }).count(), 0)
+   await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
+   shareSourceMode = 'auto'
+   const startAuto = searches.length
+   await trigger.click()
+   await dialog.getByText('暂未找到匹配资源', { exact: true }).waitFor()
+   assert.deepEqual(searches.slice(startAuto).map(body => body.cursor), [undefined, 'second', 'third', 'id'])
+   assert.equal(await dialog.getByText('暂未找到 ED2K 文件', { exact: true }).count(), 0)
+   await dialog.getByRole('button', { name: '加载更多资源' }).click()
+   await dialog.getByRole('button', { name: '加载更多资源' }).waitFor()
+   assert.deepEqual(searches.slice(startAuto + 4).map(body => body.cursor), ['manual'])
    await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
    shareSourceMode = ''
 

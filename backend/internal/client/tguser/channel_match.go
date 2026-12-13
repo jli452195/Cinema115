@@ -27,6 +27,8 @@ type channelPostMatch struct {
 	collection      bool
 	leadingShare    string
 	confirmedID     bool
+	exactYear       bool
+	ambiguous       bool
 	episode         string
 	episodeConflict bool
 	header          string
@@ -62,18 +64,31 @@ var (
 // 不能把“第五季 幕后纪录片”等另一个作品的标题截成剧名。
 var channelTVProgress = regexp.MustCompile(`(?i)\s+(?:全\s*[0-9]{1,5}\s*集(?:\s+·\s+S[0-9]{1,2}E[0-9]{1,5}-E[0-9]{1,5})?|更新至\s*(?:第\s*)?[0-9]{1,5}\s*集|` + channelSeasonEpisode.String() + `)\s*$`)
 var channelTVSeason = regexp.MustCompile(`(?i)\s+(?:第\s*[0-9一二三四五六七八九十零]{1,4}\s*季|S[0-9]{1,2})(?:\s+|$)`)
-var channelTVReleaseField = regexp.MustCompile(`(?i)^(?:第[0-9一二三四五六七八九十零]+集|更新至第?\d+集|\d{1,4}[-~～至]\d{1,4}集?|(?:720|1080|2160|4320)[pi]?|[48]K|SDR|HDR(?:10\+?)?|DV|WEB-DL|AMZN源?|[\p{Han}]{1,12}字幕组(?:翻译)?(?:中英双语)?字幕(?:【\d+(?:\.\d+)?GB】)?|特效字幕|杜比视界(?:\+杜比全景声)?|\d+(?:\.\d+)?G(?:B)?)$`)
+var channelTVSeasonField = regexp.MustCompile(`^(?:第[0-9一二三四五六七八九十零]+集|全\d+集|更新至第?\d+集|\d{1,4}[-~～至]\d{1,4}集?)$`)
+var channelTVReleaseField = regexp.MustCompile(`(?i)^(?:(?:720|1080|2160|4320)[pi]?|[48]K|SDR|HDR(?:10\+?)?|DV|WEB-DL|AMZN源?|[\p{Han}]{1,12}字幕组(?:翻译)?(?:中英双语)?字幕(?:【\d+(?:\.\d+)?GB】)?|特效字幕|杜比视界(?:\+杜比全景声)?|\d+(?:\.\d+)?G(?:B)?|(?:国语|國語|粤语|粵語|双语|雙語)版?|简繁中字|簡繁中字|中文字幕|中字)$`)
+var channelBracketYear = regexp.MustCompile(`[（(【\[]\s*((?:19|20)\d{2})(?:-\d\d-\d\d)?\s*[）)】\]]`)
+var channelDerivative = regexp.MustCompile(`外传|外傳|前传|前傳|续集|續集|续篇|續篇|剧场版|劇場版|重制版|重製版|番外篇|幕后纪录片|幕後紀錄片`)
 
 func channelTrimTVProgress(name string) string {
 	if loc := channelTVSeason.FindStringIndex(name); loc != nil {
 		for _, field := range strings.Fields(name[loc[1]:]) {
-			if !channelTVReleaseField.MatchString(field) {
+			if !channelTVReleaseField.MatchString(field) && !channelTVSeasonField.MatchString(field) {
 				return name
 			}
 		}
 		return name[:loc[0]]
 	}
-	return channelTVProgress.ReplaceAllString(name, "")
+	// 从右往左逐个剥离独立规格，遇到无法确认的后缀就停止，保留外传、重制版等身份信息。
+	for {
+		if base := channelTVProgress.ReplaceAllString(name, ""); base != name {
+			return base
+		}
+		at := strings.LastIndexFunc(name, unicode.IsSpace)
+		if at < 0 || !channelTVReleaseField.MatchString(strings.TrimSpace(name[at:])) {
+			return name
+		}
+		name = strings.TrimSpace(name[:at])
+	}
 }
 
 func channelNameMatches(name string, target ChannelSearchTarget) bool {
@@ -194,8 +209,13 @@ header:
 	}
 	identity := channelTitleIdentity(result.title)
 	matched, conflict := channelMatchIdentity(result.title, identity, target)
-	if !matched && !conflict && target.Kind == "tv" {
-		matched = channelNameMatches(channelTrimTVProgress(result.title), target)
+	// 更新进度、字幕等字段可能让通用解析器漏掉括号年份，必须先核对再去掉规格。
+	if target.Year > 0 && !channelNameMatches(result.title, target) {
+		for _, parts := range channelBracketYear.FindAllStringSubmatch(result.title, -1) {
+			year, _ := strconv.Atoi(parts[1])
+			wrongYear = wrongYear || !channelYearMatches(year, target)
+			exactYear = exactYear || year == target.Year
+		}
 	}
 	declarations := channelURLPattern.ReplaceAllString(head, " ")
 	if conflict || wrongID || wrongYear || channelMatchBareTMDBConflict(declarations, target) || movieFields && target.Kind == "tv" || tvFields && target.Kind == "movie" {
@@ -203,7 +223,31 @@ header:
 		return result
 	}
 	result.confirmedID = typedID || target.TMDBID != "" && channelTMDBID.MatchString(declarations)
-	if !typedID && (!matched || result.leadingShare != "" && !result.confirmedID && explicitTitle == "") {
+	result.exactYear = exactYear || target.Year > 0 && identity.Year == strconv.Itoa(target.Year)
+	plainAfterShare := result.leadingShare != "" && !result.confirmedID && explicitTitle == ""
+	// “片名 (年份) 外传”中的外传不是发布规格，不能继承正片身份。
+	if loc := channelDerivative.FindStringIndex(result.title); loc != nil {
+		prefix := channelBracketYear.ReplaceAllString(result.title[:loc[0]], " ")
+		if channelNameMatches(prefix, target) && !channelNameMatches(result.title, target) {
+			result.level = channelPostConflict
+			return result
+		}
+	}
+	if plainAfterShare || !matched && target.Kind == "tv" {
+		// 后置标题单独核对完整名称，不能把通用文件名解析器在年份处截断的前缀当作片名。
+		name := strings.TrimSpace(channelBracketYear.ReplaceAllString(channelTMDBID.ReplaceAllString(result.title, ""), " "))
+		if target.Kind == "tv" {
+			name = channelTrimTVProgress(name)
+		}
+		matched = channelNameMatches(name, target)
+		if plainAfterShare && !matched && target.Year > 0 {
+			if base, ok := strings.CutSuffix(name, " "+strconv.Itoa(target.Year)); ok && channelNameMatches(base, target) {
+				matched, result.exactYear = true, true
+			}
+		}
+	}
+	// 后置普通标题须有精确年份或编号；先作候选，收齐隐藏链接和按钮后再核验唯一性。
+	if !typedID && (!matched || plainAfterShare && !result.exactYear) {
 		return result
 	}
 	result.header = head
@@ -212,8 +256,7 @@ header:
 		result.episode, result.episodeConflict = channelHeaderEpisode(result.title, head)
 	}
 	// 无编号时要求结构化剧名、精确年份和独立季集字段同时成立。是否单文件在收齐链接后判断。
-	exactYear = exactYear || target.Year > 0 && identity.Year == strconv.Itoa(target.Year)
-	if result.confirmedID || explicitTitle != "" && tvFields && exactYear && result.episode != "" {
+	if result.confirmedID || explicitTitle != "" && tvFields && result.exactYear && result.episode != "" {
 		result.level = channelPostStrong
 	}
 	return result

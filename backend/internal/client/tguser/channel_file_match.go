@@ -15,8 +15,10 @@ import (
 
 // 译名仅用于核验文件，不扩大 Telegram 搜索词，也不作为外部清单的身份证明。
 type channelMediaMatcher struct {
-	target  ChannelSearchTarget
-	aliases func() *channelNameIndex
+	target    ChannelSearchTarget
+	aliases   func() *channelNameIndex
+	ambiguous func() bool
+	rejected  func(channelPostMatch)
 }
 
 type channelNameIndex struct {
@@ -87,6 +89,9 @@ func (m channelMediaMatcher) fileState(stem string, identity mediafacts.Identity
 	if post.level == channelPostConflict || channelMatchBareTMDBConflict(stem, target) {
 		return fileConflict
 	}
+	if post.ambiguous && identity.Year != strconv.Itoa(target.Year) && !channelTMDBID.MatchString(stem) {
+		return fileUnknown
+	}
 	// 已核实的多季作品中，集号后的裸年份属于本季；括号年份仍按作品年份核验。
 	if post.matched() && post.confirmedID && target.Kind == "tv" && identity.SeasonExplicit && identity.Season > 1 && !identity.YearExplicit {
 		if match := channelEpisodeYear.FindStringSubmatch(stem); match != nil && match[2] == identity.Year {
@@ -103,7 +108,7 @@ func (m channelMediaMatcher) fileState(stem string, identity mediafacts.Identity
 		return fileMatched
 	}
 	// 仅核对完整片名。没有作品标题的纯文件帖与合集也可以凭官方译名独立命中。
-	if (post.matched() || post.collection || post.title == "") && !channelNumberOnly(identity) {
+	if (post.matched() || post.collection || post.ambiguous || post.title == "") && !channelNumberOnly(identity) {
 		names := m.fileNames().titles
 		for _, n := range []string{identity.Name, identity.ChineseTitle, identity.EnglishTitle} {
 			if names[mediafacts.NameKey(n)] {

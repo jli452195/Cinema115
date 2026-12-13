@@ -24,6 +24,7 @@ const channelSearchTTL = 10 * time.Minute
 const channelSearchPageSize = 20
 const channelSearchBatchSize = 6
 const channelSearchItemLimit = 1000
+const channelAutoTitleBatches = 3
 
 type ChannelLink struct {
 	Type     string           `json:"type"`
@@ -60,25 +61,30 @@ type ChannelSearchWarning struct {
 }
 type ChannelSearchResult struct {
 	// 仅供操作日志区分没有搜到与匹配过滤，不保存消息正文或链接。
-	Scanned   int                    `json:"-"`
-	Filtered  int                    `json:"-"`
-	IDQueries int                    `json:"-"`
-	Items     []ChannelResource      `json:"items"`
-	Warnings  []ChannelSearchWarning `json:"warnings"`
-	Cursor    string                 `json:"cursor"`
-	HasMore   bool                   `json:"hasMore"`
-	Partial   bool                   `json:"partial"`
-	Cached    bool                   `json:"cached"`
-	ExpiresAt time.Time              `json:"expiresAt"`
-	RetryAt   *time.Time             `json:"retryAt,omitempty"`
-	Truncated bool                   `json:"truncated,omitempty"`
+	Scanned    int                    `json:"-"`
+	Filtered   int                    `json:"-"`
+	IDQueries  int                    `json:"-"`
+	Conflicts  int                    `json:"-"`
+	Unverified int                    `json:"-"`
+	AutoNext   string                 `json:"autoNext,omitempty"`
+	Items      []ChannelResource      `json:"items"`
+	Warnings   []ChannelSearchWarning `json:"warnings"`
+	Cursor     string                 `json:"cursor"`
+	HasMore    bool                   `json:"hasMore"`
+	Partial    bool                   `json:"partial"`
+	Cached     bool                   `json:"cached"`
+	ExpiresAt  time.Time              `json:"expiresAt"`
+	RetryAt    *time.Time             `json:"retryAt,omitempty"`
+	Truncated  bool                   `json:"truncated,omitempty"`
 }
 type channelPosition struct {
-	peer    channelPeer
-	offset  int
-	byID    bool
-	done    bool
-	warning string
+	peer      channelPeer
+	offset    int
+	idOffset  int
+	idPending bool
+	searched  bool
+	done      bool
+	warning   string
 }
 type channelSearch struct {
 	key, fingerprint       string
@@ -90,6 +96,28 @@ type channelSearch struct {
 	result                 ChannelSearchResult
 	target                 ChannelSearchTarget
 	fileNames              *channelNameIndex
+	ambiguous              *bool
+	batches                int
+}
+
+// 搜索进度由服务端决定，前端只用原游标继续。编号查完后仍能按原片名偏移手动翻页。
+func (s *channelSearch) planNext() {
+	s.batches++
+	r := &s.result
+	if len(r.Items) != 0 || r.Partial || r.Truncated || r.RetryAt != nil || s.target.TMDBID == "" || s.target.TMDBID == s.target.Title || r.IDQueries != 0 || s.batches > channelAutoTitleBatches {
+		return
+	}
+	if r.HasMore && s.batches < channelAutoTitleBatches {
+		r.AutoNext = "more"
+		return
+	}
+	// 仅补查本轮已读过的频道。每次请求仍受频道数量和并发上限约束。
+	for i := range s.positions {
+		if s.positions[i].searched {
+			s.positions[i].idPending = true
+			r.AutoNext, r.HasMore = "id", true
+		}
+	}
 }
 
 // ChannelSearchTarget 保留作品身份，外链详情解析不能丢失电影与剧集的区别。
@@ -155,6 +183,15 @@ func (c *Client) SearchChannelsForMedia(ctx context.Context, target ChannelSearc
 
 // SearchChannelsForMediaWithNames 仅在文件名需要核验时读取当前作品的译名和别名。
 func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target ChannelSearchTarget, cursor string, refresh bool, names ChannelAlternativeNames) (ChannelSearchResult, error) {
+	return c.SearchChannelsWithLookup(ctx, target, cursor, refresh, ChannelMediaLookup{Names: names})
+}
+
+type ChannelMediaLookup struct {
+	Names     ChannelAlternativeNames
+	Ambiguous func(context.Context, ChannelSearchTarget) (bool, error)
+}
+
+func (c *Client) SearchChannelsWithLookup(ctx context.Context, target ChannelSearchTarget, cursor string, refresh bool, lookup ChannelMediaLookup) (ChannelSearchResult, error) {
 	title := target.Title
 	title = strings.TrimSpace(title)
 	target.Title = title
@@ -243,16 +280,19 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 		indices := make([]int, 0, channelSearchBatchSize)
 		for step := 0; step < len(next.positions) && len(indices) < channelSearchBatchSize; step++ {
 			i := (next.next + step) % len(next.positions)
-			if !next.positions[i].done {
+			p := next.positions[i]
+			if p.idPending || !p.done && next.result.AutoNext != "id" {
 				indices = append(indices, i)
 			}
 		}
 		type page struct {
-			items     []ChannelResource
-			position  channelPosition
-			retry     time.Time
-			scanned   int
-			idQueries int
+			items      []ChannelResource
+			position   channelPosition
+			retry      time.Time
+			scanned    int
+			idQueries  int
+			conflicts  int
+			unverified int
 		}
 		pages := make([]page, len(indices))
 		var limited atomic.Bool
@@ -261,11 +301,25 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 		// 并发频道共享一次查询。分页只复用成功的名称集合，不缓存请求上下文或临时错误。
 		matcher := channelMediaMatcher{target: target}
 		matcher.aliases = sync.OnceValue(func() *channelNameIndex {
-			if next.fileNames == nil && names != nil && target.TMDBID != "" {
-				next.fileNames = channelFileNames(groupCtx, target, names)
+			if next.fileNames == nil && lookup.Names != nil && target.TMDBID != "" {
+				next.fileNames = channelFileNames(groupCtx, target, lookup.Names)
 			}
 			return next.fileNames
 		})
+		if lookup.Ambiguous != nil && target.TMDBID != "" && target.Year > 0 {
+			matcher.ambiguous = sync.OnceValue(func() bool {
+				if next.ambiguous == nil {
+					checkCtx, cancel := context.WithTimeout(groupCtx, 2*time.Second)
+					defer cancel()
+					ambiguous, err := lookup.Ambiguous(checkCtx, target)
+					if err != nil {
+						return false
+					}
+					next.ambiguous = &ambiguous
+				}
+				return *next.ambiguous
+			})
+		}
 		for j, index := range indices {
 			group.Go(func() error {
 				position := next.positions[index]
@@ -275,18 +329,20 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 				}
 				requestCtx, cancel := context.WithTimeout(groupCtx, 8*time.Second)
 				defer cancel()
-				// 仅手动刷新且该频道首轮已搜完仍无匹配时补查编号，不给每次打开弹窗翻倍发请求。
-				query := target.Title
-				if position.byID {
-					query = target.TMDBID
+				query, start := target.Title, position.offset
+				if position.idPending {
+					query, start = target.TMDBID, position.idOffset
 					pages[j].idQueries++
 				}
-				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, matcher, query, position.offset, &pages[j].scanned)
-				if err == nil && refresh && done && len(items) == 0 && target.TMDBID != "" && target.TMDBID != query && !limited.Load() && requestCtx.Err() == nil {
-					position.byID = true
-					pages[j].idQueries++
-					items, offset, done, err = searchChannelPage(requestCtx, client.API(), position.peer, matcher, target.TMDBID, 0, &pages[j].scanned)
+				local := matcher
+				local.rejected = func(post channelPostMatch) {
+					if post.level == channelPostConflict {
+						pages[j].conflicts++
+					} else if !post.matched() {
+						pages[j].unverified++
+					}
 				}
+				items, offset, done, err := searchChannelPage(requestCtx, client.API(), position.peer, local, query, start, &pages[j].scanned)
 				if groupCtx.Err() != nil {
 					return groupCtx.Err()
 				}
@@ -300,11 +356,16 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 						position.warning = "频道读取超时，可加载更多重试"
 					}
 					if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ADMIN_REQUIRED", "USER_BANNED_IN_CHANNEL") {
-						position.done = true
+						position.done, position.idPending = true, false
 						position.warning = "当前账号无法读取此频道，请检查频道配置"
 					}
 				} else {
-					position.offset, position.done, position.warning = offset, done, ""
+					position.warning, position.searched = "", true
+					if position.idPending {
+						position.idOffset, position.idPending = offset, !done
+					} else {
+						position.offset, position.done = offset, done
+					}
 					pages[j].items = items
 				}
 				pages[j].position = position
@@ -326,6 +387,8 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 		var retryAt time.Time
 		scanned, filtered, idQueries := next.result.Scanned, next.result.Filtered, next.result.IDQueries
 		for j, page := range pages {
+			next.result.Conflicts += page.conflicts
+			next.result.Unverified += page.unverified
 			scanned += page.scanned
 			filtered += page.scanned - len(page.items)
 			idQueries += page.idQueries
@@ -351,7 +414,7 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 		warnings := make([]ChannelSearchWarning, 0)
 		hasMore := false
 		for _, position := range next.positions {
-			hasMore = hasMore || !position.done
+			hasMore = hasMore || !position.done || position.idPending
 			if position.warning != "" {
 				warnings = append(warnings, ChannelSearchWarning{Channel: position.peer.Channel, Error: position.warning})
 			}
@@ -366,13 +429,14 @@ func (c *Client) SearchChannelsForMediaWithNames(ctx context.Context, target Cha
 			return err
 		}
 		next.previousCursor, next.cursor = cursor, ""
-		if hasMore {
-			next.cursor = token
-		}
-		next.result = ChannelSearchResult{Items: items, Warnings: warnings, Cursor: next.cursor, HasMore: hasMore, Partial: len(warnings) > 0, ExpiresAt: next.expires, Truncated: truncated}
+		next.result = ChannelSearchResult{Items: items, Warnings: warnings, HasMore: hasMore, Partial: len(warnings) > 0, ExpiresAt: next.expires, Truncated: truncated, Conflicts: next.result.Conflicts, Unverified: next.result.Unverified}
 		next.result.Scanned, next.result.Filtered, next.result.IDQueries = scanned, filtered, idQueries
 		if !retryAt.IsZero() {
 			next.result.RetryAt = &retryAt
+		}
+		next.planNext()
+		if next.result.HasMore {
+			next.cursor, next.result.Cursor = token, token
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -471,6 +535,11 @@ func (matcher channelMediaMatcher) message(message *tg.Message, channel Channel)
 	var post channelPostMatch
 	if mediaSearch {
 		post = channelMatchPost(message, target)
+		// 同名版本不能仅凭标题分配分享或清单。文件仍可凭自身年份、编号独立核验。
+		if post.matched() && !post.confirmedID && !post.exactYear && matcher.ambiguous != nil && matcher.ambiguous() {
+			post.ambiguous = true
+			post.level = channelPostUnverified
+		}
 	}
 	links := make([]ChannelLink, 0)
 	sources := make([]ChannelSource, 0, 1)
@@ -556,8 +625,9 @@ func (matcher channelMediaMatcher) message(message *tg.Message, channel Channel)
 		}
 	}
 	// 标题后置的帖子必须能够唯一关联分享，包括隐藏链接与按钮。
-	if post.leadingShare != "" && shareCount > 1 && shareIndex >= 0 {
+	if post.leadingShare != "" && (len(originalLinks) > 1 || len(sources) > 0) && shareIndex >= 0 {
 		links = append(links[:shareIndex], links[shareIndex+1:]...)
+		shareIndex = -1
 	}
 	// 过滤前统计原帖链接，防止多文件帖删到只剩一个后误继承。
 	if shareCount == 1 && shareIndex >= 0 {
@@ -568,6 +638,9 @@ func (matcher channelMediaMatcher) message(message *tg.Message, channel Channel)
 		links = matcher.filterLinks(links, post, allowInheritance)
 	}
 	if len(links) == 0 && len(sources) == 0 {
+		if matcher.rejected != nil {
+			matcher.rejected(post)
+		}
 		return ChannelResource{}, false
 	}
 	if !mediaSearch && target.Title != "" && !channelRelevant(message.Message, links, target.Title) {
