@@ -14,15 +14,15 @@ import (
 
 // ImportTo 对内容只登记一次，对每次明确输出建立独立请求；同一请求重放不补写文件。
 func (s *ED2KSTRMService) ImportTo(ctx context.Context, targetID string, links []string, requestID string) (model.ED2KSTRMImportResult, error) {
-	return s.importTo(ctx, targetID, nil, links, requestID)
+	return s.importTo(ctx, targetID, nil, links, requestID, nil)
 }
 
 // ImportToTarget 将入口已选定的目录和分配与入队原子核对，防止配置变化使批次改投其他目录。
 func (s *ED2KSTRMService) ImportToTarget(ctx context.Context, target model.ED2KSTRMTarget, links []string, requestID string) (model.ED2KSTRMImportResult, error) {
-	return s.importTo(ctx, target.ID, &target, links, requestID)
+	return s.importTo(ctx, target.ID, &target, links, requestID, nil)
 }
 
-func (s *ED2KSTRMService) importTo(ctx context.Context, targetID string, expected *model.ED2KSTRMTarget, links []string, requestID string) (model.ED2KSTRMImportResult, error) {
+func (s *ED2KSTRMService) importTo(ctx context.Context, targetID string, expected *model.ED2KSTRMTarget, links []string, requestID string, prepared *model.EpisodeFillTarget) (model.ED2KSTRMImportResult, error) {
 	out := model.ED2KSTRMImportResult{Resources: make([]model.ED2KSTRMResource, 0), Tasks: make([]model.ED2KSTRMTask, 0)}
 	if len(links) == 0 {
 		return out, generationInputError("请提供至少一条 ED2K 链接")
@@ -83,6 +83,9 @@ func (s *ED2KSTRMService) importTo(ctx context.Context, targetID string, expecte
 	}
 	if err := validateED2KCacheSettings(settings, a); err != nil {
 		return out, err
+	}
+	if prepared != nil && s.fillTarget(a, settings, target) != *prepared {
+		return out, fillError("config_changed", "ED2K STRM 主账号、服务地址或输出目录已变化")
 	}
 	values := make(map[string]model.ED2KSTRMResource, len(claims))
 	created := make(map[string]bool, len(claims))

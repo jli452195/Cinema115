@@ -200,6 +200,31 @@ func validED2KShareTelegram(origin model.ED2KShareTelegram) bool {
 }
 
 func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED2KShareTask, error) {
+	return s.submit(ctx, input, nil)
+}
+
+// 仅持久化目标身份与摘要。实际写入使用这次取得并校验过的同一份账号与设置。
+func (s *ED2KShareService) prepareTarget(outputDir string) (P115Account, AutomationSettings, model.EpisodeFillTarget, error) {
+	account, settings, err := s.settings(outputDir)
+	target := s.ed2kShareBotTarget(account.ID, settings.Generation.OutputDir)
+	if settings.Generation.OutputDir == "" {
+		target.OutputDir = ""
+	}
+	snapshot := model.EpisodeFillTarget{AccountID: account.ID, UID: account.UID, CredentialScope: ed2kShareCredentialScope(account),
+		OutputDir: target.OutputDir, StagingCID: target.StagingCID, StagingPath: target.StagingPath}
+	data, encodeErr := json.Marshal(settings)
+	if encodeErr != nil {
+		return account, settings, snapshot, encodeErr
+	}
+	snapshot.SettingsDigest = DirectLinkKey(s.shares.Settings.root, string(data))
+	return account, settings, snapshot, err
+}
+
+func (s *ED2KShareService) SubmitPrepared(ctx context.Context, input ED2KShareInput, expected model.EpisodeFillTarget) (ED2KShareTask, error) {
+	return s.submit(ctx, input, &expected)
+}
+
+func (s *ED2KShareService) submit(ctx context.Context, input ED2KShareInput, expected *model.EpisodeFillTarget) (ED2KShareTask, error) {
 	if !validED2KShareRequestID(input.RequestID) || len(input.Links) == 0 || len(input.Links) > MaxED2KShareLinks {
 		return ED2KShareTask{}, generationInputError(fmt.Sprintf("请提交 1 至 %d 条完整 ED2K 链接及有效请求编号", MaxED2KShareLinks))
 	}
@@ -246,11 +271,14 @@ func (s *ED2KShareService) Submit(ctx context.Context, input ED2KShareInput) (ED
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ED2KShareTask{}, err
 	}
-	account, settings, err := s.settings(input.OutputDir)
+	account, settings, prepared, err := s.prepareTarget(input.OutputDir)
+	if expected != nil && prepared != *expected {
+		return ED2KShareTask{}, ed2kShareSetupError("原主账号、目录或分享生成设置已变化，请重新预览")
+	}
 	if err != nil {
 		return ED2KShareTask{}, err
 	}
-	target := s.ed2kShareBotTarget(account.ID, settings.Generation.OutputDir)
+	target := ED2KShareBotTarget{AccountID: prepared.AccountID, OutputDir: prepared.OutputDir, StagingCID: prepared.StagingCID, StagingPath: prepared.StagingPath}
 	if input.BotTarget != nil && *input.BotTarget != target {
 		return ED2KShareTask{}, ed2kShareSetupError("ED2K 分享设置已变化，请重新确认提交")
 	}

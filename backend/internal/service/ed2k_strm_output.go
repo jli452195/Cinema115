@@ -166,6 +166,8 @@ func (s *ED2KSTRMService) advanceExport(ctx context.Context) (bool, error) {
 		}
 		return true, s.saveExportFailure(ctx, task)
 	}
+	// 手动清理失败任务也会生成完成收据，只有真实写出或核验成功才可确认补集。
+	task.Exported = true
 	if err := s.saveExport(ctx, completedED2KTask(task)); err != nil {
 		return false, err
 	}

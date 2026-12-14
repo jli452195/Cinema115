@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 78
+const schemaVersion = 79
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -613,6 +613,11 @@ UPDATE ed2k_strm_resources SET record=json_remove(record,'$.settings','$.resourc
 	if version < 77 {
 		if err := migrateED2KShareSchema(ctx, tx); err != nil {
 			return fmt.Errorf("迁移 ED2K 分享批次存储: %w", err)
+		}
+	}
+	if version < 79 {
+		if _, err := tx.ExecContext(ctx, episodeFillSchema); err != nil {
+			return fmt.Errorf("创建剧集补集存储: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

@@ -33,11 +33,11 @@ let searchRevision = 0
 const lifecycle = new AbortController()
 const transfers = useShareTransfer(props.token, lifecycle.signal)
 const shares = useShareSTRMRun(props.token, lifecycle.signal, { scope: `tg-channel/${props.kind}/${props.tmdbId}` })
-function openShareTasks() {
+function navigateTo(route: string) {
   emit('close')
-  void router.push('/115/ed2k-share')
+  void router.push(route)
 }
-const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!ed2kList.value?.batchBar?.actionsBusy, openShareTasks)
+const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!ed2kList.value?.batchBar?.actionsBusy, () => navigateTo('/115/ed2k-share'))
 const ed2kFooterStatus = computed(() => tab.value === 'ed2k' ? ed2kShare.footerStatus.value : undefined)
 const showEd2kFooter = computed(() => !!ed2kBatch.value?.visible || !!ed2kFooterStatus.value)
 const sourcePages = useTelegramChannelSources({
@@ -92,6 +92,7 @@ let retryTimer: ReturnType<typeof setInterval> | undefined
 const retrySeconds = computed(() => Math.max(0, Math.ceil((retryAt.value - clock.value) / 1000)))
 const enabled = computed(() => !!config.value?.account.hasSession && !!config.value?.channels.length)
 const canContinue = computed(() => !!result.value?.hasMore && errorCode.value !== 'channel_search_expired')
+const ed2kSearchIncomplete = computed(() => canContinue.value || sourceProgress.value.pending > 0 || sourceProgress.value.loading > 0 || sourceProgress.value.failed > 0)
 const request = <T,>(path: string, body?: object) => telegramUserRequest<T>(props.token, path, lifecycle.signal, body)
 function cooldown(value?: string) {
   clearInterval(retryTimer)
@@ -161,7 +162,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 </script>
 
 <template>
-  <FloatingDialog title="TG 频道搜索" close-label="关闭 TG 频道搜索" size="config" mobile-presentation="sheet" :close-disabled="ed2kShare.submitting.value" class="tg-channel-search media-search-dialog" @close="emit('close')">
+  <FloatingDialog title="TG 频道搜索" close-label="关闭 TG 频道搜索" size="config" mobile-presentation="sheet" :close-disabled="ed2kShare.submitting.value || !!ed2kBatch?.episodeFillApplying" class="tg-channel-search media-search-dialog" @close="emit('close')">
     <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
     <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
     <template #header>
@@ -181,14 +182,14 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
       <div v-if="candidates.length || (result.items.length && canContinue)" class="tg-load-status">
         <span v-if="candidates.length" role="status" aria-live="polite">清单已载入 {{ sourceProgress.loaded }} / {{ sourceProgress.total }} 页<span v-if="sourceProgress.loading">，读取中 {{ sourceProgress.loading }} 页</span><span v-if="sourceProgress.skipped">，作品不匹配，已跳过 {{ sourceProgress.skipped }} 页</span><span v-if="sourceProgress.failed">，失败 {{ sourceProgress.failed }} 页</span><span v-if="sourcesPaused && sourceProgress.pending">，已暂停</span></span>
         <span v-if="sourceProgress.references > sourceProgress.total" class="tg-merged-hint">{{ sourceProgress.references }} 个入口已合并为 {{ sourceProgress.total }} 页</span>
-        <span v-if="canContinue" class="tg-more-hint">频道还有更多结果</span>
-        <div class="tg-load-actions">
+        <span v-if="canContinue" class="tg-more-hint" :class="{ 'is-trailing': candidates.length > 0 }">频道还有更多结果</span>
+        <div v-if="(sourceProgress.pending && !sourcesPaused) || (sourcesPaused && (sourceProgress.pending || sourceProgress.failed)) || sourceProgress.failed" class="tg-load-actions">
           <button v-if="sourceProgress.pending && !sourcesPaused" type="button" class="tg-text" @click="sourcePages.pause()">暂停后续读取</button>
           <button v-if="sourcesPaused && (sourceProgress.pending || sourceProgress.failed)" type="button" class="tg-text" :disabled="!!phase" @click="sourcePages.resume()">继续读取清单</button>
           <button v-if="sourceProgress.failed" type="button" class="tg-text" :disabled="!!phase || sourcesPaused || errorCode === 'channel_search_expired'" @click="sourcePages.retryFailed()">重试失败清单</button>
         </div>
       </div>
-      <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :missing-episodes="missingEpisodes" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" @settings="emit('close')" />
+      <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :missing-episodes="missingEpisodes" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" :kind="kind" :tmdb-id="tmdbId" :search-incomplete="ed2kSearchIncomplete" @settings="emit('close')" @navigate="navigateTo" />
       <div v-if="result.items.length" v-show="tab === '115'">
         <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="emit('close')" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
         <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>
@@ -230,7 +231,20 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
     </template>
     <template v-if="showEd2kFooter" #footer>
       <div class="tg-footer-stack">
-        <div v-if="ed2kFooterStatus" role="status" class="tg-share-status-bar" :class="`is-${ed2kFooterStatus.tone}`">
+        <div v-if="ed2kBatch?.pendingEpisodeFill" role="status" class="tg-share-status-bar is-warning">
+          <span class="tg-share-status-text">补缺提交结果待核对（{{ ed2kBatch.pendingEpisodeFillDelivery }}，共 {{ ed2kBatch.pendingEpisodeFillCount }} 集）</span>
+          <div class="tg-share-status-actions">
+            <button type="button" class="tg-share-status-button" :disabled="ed2kBatch.busy" @click="ed2kBatch.retryEpisodeFill()">
+              <IconLoader2 v-if="ed2kBatch.episodeFillApplying" :size="14" class="tg-spin" aria-hidden="true" />
+              <span>{{ ed2kBatch.episodeFillApplying ? '核实中…' : '核实原提交' }}</span>
+            </button>
+            <RouterLink :to="ed2kBatch.pendingEpisodeFillRoute" class="tg-share-status-link" @click="emit('close')">
+              <span>{{ ed2kBatch.pendingEpisodeFillLinkLabel }}</span>
+              <IconExternalLink :size="12" aria-hidden="true" />
+            </RouterLink>
+          </div>
+        </div>
+        <div v-else-if="ed2kFooterStatus" role="status" class="tg-share-status-bar" :class="`is-${ed2kFooterStatus.tone}`">
           <span class="tg-share-status-text">{{ ed2kFooterStatus.message }}</span>
           <div class="tg-share-status-actions">
             <button v-if="ed2kFooterStatus.canRetryBatch" type="button" class="tg-share-status-button" :disabled="ed2kBatch?.busy || ed2kShare.submitting.value" @click="ed2kShare.retryPendingBatch()">
@@ -246,15 +260,16 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
             </button>
           </div>
         </div>
-        <div v-if="ed2kBatch?.visible" class="tg-batch-footer" role="group" aria-label="ED2K 批量操作">
+        <div v-if="ed2kBatch?.visible" class="tg-batch-footer" role="group" :aria-label="ed2kBatch.episodeFillMode ? '补缺集批量操作' : 'ED2K 批量操作'">
           <div class="tg-batch-summary">
             <div class="tg-batch-heading">
-              <strong aria-live="polite">已选 {{ ed2kBatch.chosenCount }} 项</strong>
+              <strong aria-live="polite">{{ ed2kBatch.episodeFillMode ? `补缺已选 ${ed2kBatch.chosenCount} 集` : `已选 ${ed2kBatch.chosenCount} 项` }}</strong>
               <span v-if="ed2kBatch.hiddenCount" class="tg-batch-hidden">（{{ ed2kBatch.hiddenCount }} 项在其他筛选中）</span>
               <button v-if="ed2kBatch.chosenCount" type="button" class="tg-batch-clear" :disabled="ed2kBatch.busy" @click="ed2kBatch.clear()">清空选择</button>
             </div>
-            <p v-if="ed2kBatch.cloudTargetName || ed2kBatch.strmTargetName" class="tg-batch-targets">
+            <p v-if="ed2kBatch.cloudTargetName || ed2kBatch.shareTargetName || ed2kBatch.strmTargetName" class="tg-batch-targets">
               <span v-if="ed2kBatch.cloudTargetName">云下载：{{ ed2kBatch.cloudTargetName }}</span>
+              <span v-if="ed2kBatch.shareTargetName">分享 STRM：{{ ed2kBatch.shareTargetName }}</span>
               <span v-if="ed2kBatch.strmTargetName">ED2K STRM：{{ ed2kBatch.strmTargetName }}</span>
             </p>
           </div>
@@ -262,9 +277,9 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
             <button v-if="ed2kBatch.cloudBatchRunning" type="button" class="tg-batch-pill" @click="ed2kBatch.stop()">停止后续提交</button>
             <template v-else>
               <button type="button" class="tg-batch-pill tg-batch-copy" aria-label="复制所选 ED2K 链接" :disabled="!ed2kBatch.chosenCount" @click="ed2kBatch.copySelected()"><IconCopy :size="14" aria-hidden="true" /><span>复制</span></button>
-              <button type="button" class="tg-batch-pill" aria-label="云下载所选文件" :disabled="!ed2kBatch.canCloud" @click="ed2kBatch.downloadSelected()"><IconDownload :size="14" aria-hidden="true" /><span>云下载</span></button>
+              <button type="button" class="tg-batch-pill" aria-label="云下载所选文件" :aria-busy="ed2kBatch.cloudSubmitting" :disabled="!ed2kBatch.canCloud" @click="ed2kBatch.downloadSelected()"><component :is="ed2kBatch.cloudSubmitting ? IconLoader2 : IconDownload" :size="14" :class="{ 'tg-spin': ed2kBatch.cloudSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.cloudSubmitting ? '提交中' : '云下载' }}</span></button>
               <button type="button" class="tg-batch-pill" aria-label="将所选文件转为 115 分享并生成分享 STRM" title="离线并创建 1 条平铺 115 分享，再写入默认分享 STRM 目录" :aria-busy="ed2kBatch.shareSubmitting" :disabled="!ed2kBatch.canShare" @click="ed2kBatch.shareSelected()"><component :is="ed2kBatch.shareSubmitting ? IconLoader2 : IconShare" :size="14" :class="{ 'tg-spin': ed2kBatch.shareSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.shareSubmitting ? '提交中' : '分享 STRM' }}</span></button>
-              <button type="button" class="tg-batch-pill tg-batch-primary" aria-label="为所选文件生成 ED2K STRM" title="按 ED2K hash 与大小直接生成 STRM，写入所选 ED2K STRM 目录" :disabled="!ed2kBatch.canStrm" @click="ed2kBatch.generateSelected()"><IconFile :size="14" aria-hidden="true" /><span>ED2K STRM</span></button>
+              <button type="button" class="tg-batch-pill tg-batch-primary" aria-label="为所选文件生成 ED2K STRM" title="按 ED2K hash 与大小直接生成 STRM，写入所选 ED2K STRM 目录" :aria-busy="ed2kBatch.strmSubmitting" :disabled="!ed2kBatch.canStrm" @click="ed2kBatch.generateSelected()"><component :is="ed2kBatch.strmSubmitting ? IconLoader2 : IconFile" :size="14" :class="{ 'tg-spin': ed2kBatch.strmSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.strmSubmitting ? '提交中' : 'ED2K STRM' }}</span></button>
             </template>
           </div>
         </div>
@@ -295,7 +310,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-load-actions button { position: relative; isolation: isolate; display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 3px 10px; border-radius: 999px; color: var(--search-dialog-primary); font-weight: 600; text-decoration: none; white-space: nowrap; }
 .tg-load-actions button::before { content: ''; position: absolute; z-index: -1; inset: 2px 0; border-radius: inherit; background: var(--search-dialog-action-background); pointer-events: none; transition: background-color .15s ease; }
 .tg-load-actions button:disabled { opacity: .45; cursor: default; }
-.tg-more-hint { margin-left: auto; }
+.tg-more-hint.is-trailing { margin-left: auto; }
 .tg-candidates { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--search-dialog-card-border); border-radius: 10px; font-size: 12px; }.tg-candidates > summary { cursor: pointer; color: var(--search-dialog-primary); }.tg-candidate { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-block: 10px; border-top: 1px solid var(--search-dialog-card-border); }.tg-candidate > div { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; min-width: 0; }.tg-candidate strong { max-width: 100%; overflow-wrap: anywhere; font-weight: 500; }.tg-candidate span { color: var(--search-dialog-muted); }.tg-candidate a { display: inline-flex; align-items: center; gap: 4px; color: var(--search-dialog-primary); }.tg-candidate > p { width: 100%; color: #b45309; overflow-wrap: anywhere; }.dark .tg-candidate > p { color: #fcd34d; }
 .tg-share-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 10px; font-size: 12px; color: var(--search-dialog-muted); }
 .tg-results { display: grid; gap: 8px; }

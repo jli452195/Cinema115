@@ -522,6 +522,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	episodeFill := service.NewEpisodeFillService(database, resourceMatcher, ed2kShares)
+	episodeFill.ED2KSTRM, episodeFill.CloudDownloads, episodeFill.CloudSettings = ed2kSTRM, cloudDownloads, cloudDownloadSettings
+	httpapi.RegisterEpisodeFill(admin, episodeFill)
 	telegram.CloudDownloads = cloudDownloads
 	telegram.ED2KSTRM = ed2kSTRM
 	telegram.ED2KShare = ed2kShares
@@ -685,6 +688,11 @@ func main() {
 	go func() {
 		defer workers.Done()
 		ed2kShares.Run(ctx)
+	}()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		episodeFill.Run(ctx)
 	}()
 	workers.Add(1)
 	go func() {

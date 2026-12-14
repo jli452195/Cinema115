@@ -10,6 +10,7 @@ import (
 )
 
 type ed2kSTRMStoredTask struct {
+	Exported    bool               `json:"exported,omitempty"`
 	Task        model.ED2KSTRMTask `json:"task"`
 	RequestID   string             `json:"requestId"`
 	Fingerprint string             `json:"fingerprint"`
@@ -19,7 +20,7 @@ type ed2kSTRMStoredTask struct {
 }
 
 func encodeED2KSTRMTask(v model.ED2KSTRMTask) (string, error) {
-	raw, err := json.Marshal(ed2kSTRMStoredTask{Task: v, RequestID: v.RequestID, Fingerprint: v.Fingerprint, TargetID: v.TargetID, OutputDir: v.OutputDir, BaseURL: v.BaseURL})
+	raw, err := json.Marshal(ed2kSTRMStoredTask{Task: v, Exported: v.Exported, RequestID: v.RequestID, Fingerprint: v.Fingerprint, TargetID: v.TargetID, OutputDir: v.OutputDir, BaseURL: v.BaseURL})
 	return string(raw), err
 }
 
@@ -75,6 +76,7 @@ func (s *Store) ListED2KSTRMTasks(ctx context.Context) ([]model.ED2KSTRMTask, er
 			return nil, err
 		}
 		v := w.Task
+		v.Exported = w.Exported
 		v.RequestID, v.Fingerprint, v.TargetID, v.OutputDir, v.BaseURL = w.RequestID, w.Fingerprint, w.TargetID, w.OutputDir, w.BaseURL
 		out = append(out, v)
 	}

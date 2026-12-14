@@ -117,6 +117,19 @@ func ed2kCredentialScope(a P115Account) string {
 }
 
 func parseED2KImport(raw string) (strm.ED2K, error) {
+	link, err := parseED2KFile(raw)
+	if err != nil {
+		return strm.ED2K{}, err
+	}
+	for _, ext := range strings.Split(DefaultVideoExtensions, ",") {
+		if strings.EqualFold(path.Ext(link.Name), "."+strings.TrimSpace(strings.TrimPrefix(ext, "."))) {
+			return link, nil
+		}
+	}
+	return strm.ED2K{}, generationInputError("ED2K STRM 仅接收支持的视频文件")
+}
+
+func parseED2KFile(raw string) (strm.ED2K, error) {
 	r, err := p115.ParseCloudResource(raw)
 	if err != nil || r.Protocol != "ed2k" {
 		return strm.ED2K{}, generationInputError("请填写完整 ED2K 文件链接")
@@ -129,16 +142,6 @@ func parseED2KImport(raw string) (strm.ED2K, error) {
 	name, err := url.PathUnescape(p[2])
 	if err != nil || !utf8.ValidString(name) || strings.TrimSpace(name) == "" || len([]rune(name)) > 255 || strings.ContainsAny(name, "/\\") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return strm.ED2K{}, generationInputError("ED2K 文件名无效")
-	}
-	video := false
-	for _, ext := range strings.Split(DefaultVideoExtensions, ",") {
-		if strings.EqualFold(path.Ext(name), "."+strings.TrimSpace(strings.TrimPrefix(ext, "."))) {
-			video = true
-			break
-		}
-	}
-	if !video {
-		return strm.ED2K{}, generationInputError("ED2K STRM 仅接收支持的视频文件")
 	}
 	return strm.ED2K{Hash: r.Hash, Size: size, Name: name}, nil
 }

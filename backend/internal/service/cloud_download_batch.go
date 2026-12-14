@@ -38,12 +38,19 @@ type cloudDownloadBatch struct {
 }
 
 func (s *CloudDownloadService) PrepareBatch(config CloudDownloadConfig, urls []string) (CloudDownloadBatchExecution, error) {
+	return s.prepareBatch(config, urls, "")
+}
+
+func (s *CloudDownloadService) prepareBatch(config CloudDownloadConfig, urls []string, expectedScope string) (CloudDownloadBatchExecution, error) {
 	if len(urls) == 0 {
 		return nil, generationInputError("请至少选择一条云下载链接")
 	}
 	account, err := s.snapshot(config)
 	if err != nil {
 		return nil, err
+	}
+	if expectedScope != "" && expectedScope != ed2kCredentialScope(account) {
+		return nil, ErrCloudTargetChanged
 	}
 	batch := &cloudDownloadBatch{service: s, targetCID: strings.TrimSpace(config.TargetCID), account: account, urls: make([]string, 0, len(urls)), resources: make([]p115.CloudResource, 0, len(urls))}
 	seen := make(map[p115.CloudResource]bool, len(urls))

@@ -292,17 +292,12 @@ func resolveCloudDownloadTarget(c *gin.Context, settings *service.CloudDownloadS
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请先选择主账号的下载目录"})
 		return service.CloudDownloadConfig{}, false
 	}
-	profile, found := settings.Target(profileID)
-	if !found {
-		cloudDownloadTargetConflict(c, service.ErrCloudTargetMissing)
+	cfg, err := settings.ResolveTarget(service.CloudTargetSelection{ProfileID: profileID, AccountID: accountID, TargetCID: targetCID})
+	if err != nil {
+		cloudDownloadTargetConflict(c, err)
 		return service.CloudDownloadConfig{}, false
 	}
-	// 只比较账号和目录编号。名称、显示路径和 Bot 分配可独立修改。
-	if profile.AccountID != accountID || profile.TargetCID != targetCID {
-		cloudDownloadTargetConflict(c, service.ErrCloudTargetChanged)
-		return service.CloudDownloadConfig{}, false
-	}
-	return service.CloudDownloadConfig{AccountID: profile.AccountID, TargetCID: profile.TargetCID, TargetPath: profile.TargetPath}, true
+	return cfg, true
 }
 
 func cloudDownloadTargetConflict(c *gin.Context, err error) {

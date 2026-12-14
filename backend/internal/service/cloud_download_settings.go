@@ -21,6 +21,24 @@ type CloudDownloadConfig struct {
 	TargetPath string `json:"targetPath"`
 }
 
+type CloudTargetSelection struct {
+	ProfileID string `json:"profileId"`
+	AccountID string `json:"accountId"`
+	TargetCID string `json:"targetCID"`
+}
+
+// 目录归属以保存的主账号和 CID 为准，显示名称和 Bot 分配可独立修改。
+func (s *CloudDownloadSettings) ResolveTarget(v CloudTargetSelection) (CloudDownloadConfig, error) {
+	profile, ok := s.Target(v.ProfileID)
+	if !ok {
+		return CloudDownloadConfig{}, ErrCloudTargetMissing
+	}
+	if profile.AccountID != v.AccountID || profile.TargetCID != v.TargetCID {
+		return CloudDownloadConfig{}, ErrCloudTargetChanged
+	}
+	return CloudDownloadConfig{AccountID: profile.AccountID, TargetCID: profile.TargetCID, TargetPath: profile.TargetPath}, nil
+}
+
 type cloudDownloadDocument struct {
 	Version int `json:"version"`
 	CloudDownloadConfig

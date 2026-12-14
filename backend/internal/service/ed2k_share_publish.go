@@ -46,6 +46,8 @@ type ED2KSharePublishState struct {
 	Configured          bool   `json:"configured,omitempty"`
 	Flat                bool   `json:"flat,omitempty"`
 	RecycleRootVerified bool   `json:"-"`
+	// 只保存实际写入的相对路径，顺序与本批参与发布的成员一致。
+	WrittenPaths []string `json:"writtenPaths,omitempty"`
 }
 
 func (s ED2KSharePublishState) URL() string {
@@ -136,6 +138,13 @@ func (s *ShareTasks) PublishED2KShare(ctx context.Context, in ED2KSharePublishIn
 	result, err := s.Generator.Generate(WithGenerationSource(ctx, "ED2K 分享 STRM"), input)
 	if result != nil {
 		result.ReshareURL = share.URL
+		if result.Written > len(state.WrittenPaths) && result.Written <= len(files) && result.Written <= len(result.Files) {
+			paths := make([]string, result.Written)
+			for i := range paths {
+				paths[i] = result.Files[i].Path
+			}
+			state.WrittenPaths = paths
+		}
 	}
 	if err != nil {
 		return result, err

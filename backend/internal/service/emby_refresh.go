@@ -102,10 +102,15 @@ func embyMappedRefreshPath(raw string, mappings [][2]string) (string, error) {
 
 // QueueMediaRefresh 仅做内存去重，不访问网络或数据库，也不为每个文件启动协程。
 func (s *EmbyService) QueueMediaRefresh(paths []string) {
+	s.queueMediaRefresh(paths, "")
+}
+
+// 补集仅刷新原媒体库中显式映射过的输出，避免把本机未映射路径发送到其他服务。
+func (s *EmbyService) queueMediaRefresh(paths []string, scope string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c := s.config
-	if !c.RefreshAfterOrganize || c.APIKey == "" || len(paths) == 0 {
+	if !c.RefreshAfterOrganize || c.APIKey == "" || len(paths) == 0 || scope != "" && scope != embyScope(c) {
 		return
 	}
 	mappings, err := parseEmbyRefreshMappings(c.RefreshPathMappings)
@@ -122,6 +127,18 @@ func (s *EmbyService) QueueMediaRefresh(paths []string) {
 		s.refreshPending[target] = make(map[string]struct{}, min(len(paths), embyRefreshPendingLimit))
 	}
 	for _, raw := range paths {
+		if scope != "" {
+			matched := false
+			for _, mapping := range mappings {
+				if raw == mapping[0] || strings.HasPrefix(raw, strings.TrimRight(mapping[0], "/")+"/") {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
 		value, err := embyMappedRefreshPath(raw, mappings)
 		if err != nil {
 			s.refreshDropped++

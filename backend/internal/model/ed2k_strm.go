@@ -20,6 +20,7 @@ type ED2KSTRMTarget struct {
 
 // ED2KSTRMTask 仅在输出执行期间保存目录快照，完成后压缩成短期请求收据。
 type ED2KSTRMTask struct {
+	Exported    bool      `json:"-"`
 	ID          string    `json:"id"`
 	RequestID   string    `json:"-"`
 	Fingerprint string    `json:"-"`
