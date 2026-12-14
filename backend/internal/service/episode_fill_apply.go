@@ -129,7 +129,11 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 	job := model.EpisodeFillJob{ID: "efj_" + token, TMDBID: id, Source: snapshot.source, Delivery: in.Delivery, Strategy: snapshot.strategy, Status: "queued", Stage: "queued", Message: "已排队，等待投递至" + fillDeliveryName(in.Delivery), OutputDir: dir, CreatedAt: now, UpdatedAt: now, Total: len(picks)}
 	var parts []EpisodeFillPart
 	if job.Source == fillSourceShare {
-		parts = shareFillParts(picks, job.OutputDir, true)
+		mode := snapshot.shareMode
+		if job.Delivery == fillTransfer {
+			mode = fillTransfer
+		}
+		parts = shareFillParts(picks, job.OutputDir, true, mode)
 	} else {
 		parts = splitEpisodeFill(picks, job.OutputDir, in.Delivery)
 	}
@@ -140,6 +144,7 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 	for _, v := range picks {
 		d := &dispatches[v.BatchIndex]
 		if job.Source == fillSourceShare {
+			d.Reshare = job.Delivery == fillShare && snapshot.shareMode == "reshare" && v.Ownership != "own"
 			d.Links = append(d.Links, v.sealed)
 		} else {
 			d.Links = append(d.Links, v.URL)

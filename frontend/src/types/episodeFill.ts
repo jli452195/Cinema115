@@ -5,6 +5,10 @@
 
 export type EpisodeFillSource = 'ed2k' | 'share115'
 
+export type EpisodeFillShareMode = 'direct' | 'reshare'
+
+export type EpisodeFillShareOwnership = 'own' | 'external'
+
 export type EpisodeFillDelivery = 'share_strm' | 'ed2k_strm' | 'cloud_download' | 'share_transfer'
 
 export type EpisodeFillStrategy = 'season_consistency' | 'quality_first'
@@ -90,6 +94,7 @@ export interface EpisodeFillPlanSummary {
   ignoredCandidateCount?: number
   probePendingCount?: number
   probeRequestsUsed?: number
+  sourceShareCount?: number
 }
 
 export type EpisodeFillEvidence = 'snapshot' | 'declared'
@@ -101,6 +106,7 @@ export interface EpisodeFillPlannedEpisode {
   url?: string
   shareUrl?: string
   evidence?: EpisodeFillEvidence
+  ownership?: EpisodeFillShareOwnership
   transferSupported?: boolean
   fileName: string
   size: number
@@ -152,6 +158,7 @@ export interface EpisodeFillPlan {
   expiresAt: string
   tmdbId: number
   source: EpisodeFillSource
+  shareMode?: EpisodeFillShareMode
   strategy: EpisodeFillStrategy
   numberingRevision: number
   searchIncomplete: boolean
@@ -163,6 +170,7 @@ export interface EpisodeFillPlan {
   batches: EpisodeFillPlannedBatch[]
   probeCandidates?: EpisodeFillProbeCandidate[]
   probeNotice?: string
+  probeRecommendation?: string
 }
 
 export interface EpisodeFillPlanResponse {

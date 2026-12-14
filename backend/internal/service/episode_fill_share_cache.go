@@ -24,9 +24,19 @@ const (
 	fillShareDepth      = 2
 )
 
+type fillShareClient interface {
+	ShareLister
+	ed2kSharePublishRootReader
+	CreateDirectory(context.Context, string, string, string) (string, error)
+	ReceiveShare(context.Context, *p115.ShareInfo, []string, string, string) error
+	SendShare(context.Context, []string, string) (*p115.ShareInfo, error)
+	ConfigureShare(context.Context, *p115.ShareInfo, string, string) error
+	VerifyShareConfiguration(context.Context, *p115.ShareInfo, string, string) error
+	DeleteDirectory(context.Context, string, string) error
+}
 type fillShareService struct {
 	accounts  *P115Accounts
-	client    *p115.ShareClient
+	client    fillShareClient
 	gate      *p115.CloudClient
 	generator *STRMGenerator
 	transfers *ShareLinkTransferService
@@ -70,16 +80,19 @@ func (f *fillShareService) seal(raw, id string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(f.cipher.Seal(nonce, nonce, []byte(raw), []byte(id))), nil
 }
 func (f *fillShareService) open(value, id string) (*p115.ShareInfo, error) {
+	raw, err := f.unseal(value, id)
+	if err != nil {
+		return nil, err
+	}
+	return p115.ParseShareURL(string(raw))
+}
+func (f *fillShareService) unseal(value, id string) ([]byte, error) {
 	data, err := base64.RawURLEncoding.DecodeString(value)
 	n := f.cipher.NonceSize()
 	if err != nil || len(data) <= n {
 		return nil, errors.New("分享参数无效")
 	}
-	raw, err := f.cipher.Open(nil, data[:n], data[n:], []byte(id))
-	if err != nil {
-		return nil, err
-	}
-	return p115.ParseShareURL(string(raw))
+	return f.cipher.Open(nil, data[:n], data[n:], []byte(id))
 }
 
 func fillCacheKey(a P115Account, v *p115.ShareInfo) string {

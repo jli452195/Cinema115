@@ -193,7 +193,7 @@ func TestEpisodeFillShareGrouping(t *testing.T) {
 		}
 		picks = append(picks, EpisodeFillPick{EpisodeKey: model.EpisodeKey{Season: 1, Episode: n}, shareKey: key})
 	}
-	parts := shareFillParts(picks, "dir", true)
+	parts := shareFillParts(picks, "dir", true, fillTransfer)
 	if len(parts) != 3 || parts[0].Count != 100 || parts[1].Count != 2 || parts[2].Count != 1 || picks[100].Episode != 2 || picks[102].Episode != 103 {
 		t.Fatal(parts)
 	}
@@ -380,30 +380,31 @@ func TestEpisodeFillShareConfigChange(t *testing.T) {
 	_, err = s.Apply(ctx, 72505, fillShareRequest(s, p, false))
 	assertFillError(t, err, "config_changed")
 	p = fillSharePlan(t, s, in, false)
-	if p.Readiness.Ready || !strings.Contains(p.Readiness.SetupMessage, "原分享") {
+	if !p.Readiness.Ready || p.ShareMode != "reshare" {
 		t.Fatal(p.Readiness)
 	}
-	_, err = s.Apply(ctx, 72505, fillShareRequest(s, p, false))
-	assertFillError(t, err, "setup_not_ready")
+	if _, err = s.Apply(ctx, 72505, fillShareRequest(s, p, false)); err != nil {
+		t.Fatal(err)
+	}
 	if hits.Load() != 0 {
 		t.Fatal(hits.Load())
 	}
 }
 
 func TestEpisodeFillShareTransfer(t *testing.T) {
-	for _, mode := range []string{"root", "deep", "uncertain", "expired", "interrupted"} {
+	for _, mode := range []string{"root", "deep", "uncertain", "expired", "rejected", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			s, l, hits, fake := fillShareFixture(t, 3, func(w http.ResponseWriter, r *http.Request) {
 				if mode == "deep" && r.URL.Query().Get("cid") == "0" {
-					fmt.Fprint(w, `{"state":true,"data":{"count":1,"list":[{"cid":"9","n":"第一季"}]}}`)
+					fmt.Fprint(w, `{"state":true,"data":{"userinfo":{"user_id":"321"},"count":1,"list":[{"cid":"9","n":"第一季"}]}}`)
 					return
 				}
 				fillSnap(w, 1, 2, 3)
 			})
 			in := fillShareInputs("全集")
 			p := fillSharePlan(t, s, in, true)
-			if len(p.Episodes) != 3 || p.Episodes[0].TransferSupported == (mode == "deep") {
+			if len(p.Episodes) != 3 || !p.Episodes[0].TransferSupported {
 				t.Fatal(p)
 			}
 			req := fillShareRequest(s, p, true)
@@ -414,6 +415,9 @@ func TestEpisodeFillShareTransfer(t *testing.T) {
 			}
 			if mode == "uncertain" {
 				fake.failBatch, fake.fail = 1, errors.New("network")
+			}
+			if mode == "rejected" {
+				fake.failBatch, fake.fail = 1, p115.ErrReceiveRejected
 			}
 			if mode == "expired" {
 				fake.failBatch, fake.fail = 1, p115.ErrShareExpired
@@ -435,7 +439,7 @@ func TestEpisodeFillShareTransfer(t *testing.T) {
 			job = runFillWorker(t, s, job.ID)
 			switch mode {
 			case "deep":
-				if len(fake.received) != 0 || job.Items[0].Status != "excluded" || !strings.Contains(job.Items[0].Message, "子目录") || hits.Load() != 2 {
+				if len(fake.received) != 1 || !slices.Equal(fake.received[0], []string{"101", "103"}) || job.Status != "written" || hits.Load() != 2 {
 					t.Fatal(job)
 				}
 				return
@@ -449,6 +453,12 @@ func TestEpisodeFillShareTransfer(t *testing.T) {
 				}
 				if mode == "expired" {
 					if job.Status != "failed" || len(fillSharePlan(t, s, in, false).Episodes) != 0 {
+						t.Fatal(job)
+					}
+					return
+				}
+				if mode == "rejected" {
+					if job.Status != "failed" || !strings.Contains(job.Batches[0].Message, "精准转存") {
 						t.Fatal(job)
 					}
 					return

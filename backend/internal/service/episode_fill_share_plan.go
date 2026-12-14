@@ -67,12 +67,14 @@ type fillSharePost struct {
 	cacheKey        string
 	possible        []model.EpisodeKey
 	declared        bool
+	collection      bool
 	priority, score int
 	reason          string
 }
 
 var fillShareCode = regexp.MustCompile(`^[a-zA-Z0-9]{1,128}$`)
 var fillCollection = regexp.MustCompile(`(?i)全集|全季|全[0-9]+集|合集|完结|全套|complete|collection`)
+var fillSeasonHint = regexp.MustCompile(`(?i)第\s*[一二三四五六七八九十百0-9]+\s*季|\bS[0-9]{1,4}\b`)
 var fillShortRange = regexp.MustCompile(`(?i)(S\d{1,4}E\d{1,4})\s*[-~～至到]\s*E?(\d{1,4})(?:$|\b)`)
 var fillPostSize = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*(G|M|T)(?:I?B)?\s*$`)
 
@@ -121,6 +123,7 @@ func parseFillSharePost(c EpisodeFillShareCandidate, a P115Account, target Media
 		}
 	}
 	collection := fillCollection.MatchString(raw)
+	post.collection = len(post.possible) > 1 && (collection || fillSeasonHint.MatchString(raw) || decision.Coverage == "explicit" || decision.Identity == "tmdb" || fillPostBytes(c.Size) >= 5<<30)
 	if decision.Identity == "tmdb" {
 		post.priority += 8
 	}
@@ -198,7 +201,7 @@ func (p *fillSharePost) picks(entry fillShareEntry, target int, wanted map[model
 				labels = append(labels, attr.Value)
 			}
 		}
-		picks = append(picks, EpisodeFillPick{EpisodeKey: k, CandidateID: id, FileName: file.Name, Size: file.Size, Version: version, QualityLabel: strings.Join(labels, " · "), Score: engine.Evaluate(q.Candidate).Score, group: strings.ToLower(version), Evidence: "snapshot", ShareURL: p.share.URL, shareKey: p.cacheKey, TransferSupported: file.parent == "0" && file.owner != ""})
+		picks = append(picks, EpisodeFillPick{EpisodeKey: k, CandidateID: id, FileName: file.Name, Size: file.Size, Version: version, QualityLabel: strings.Join(labels, " · "), Score: engine.Evaluate(q.Candidate).Score, group: strings.ToLower(version), Evidence: "snapshot", ShareURL: p.share.URL, shareKey: p.cacheKey, TransferSupported: file.owner != ""})
 	}
 	return picks, view
 }
@@ -280,7 +283,19 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			}
 			total--
 		}
-		picks, view := post.picks(f.cache.get(post.cacheKey), identity.TMDBID, wanted, engine)
+		entry := f.cache.get(post.cacheKey)
+		picks, view := post.picks(entry, identity.TMDBID, wanted, engine)
+		if root := entry.pages[generationSnapshotPageKey{CID: "0"}]; root != nil && root.OwnerID != "" {
+			for i := range picks {
+				if !picks[i].TransferSupported {
+					continue
+				}
+				picks[i].Ownership = "external"
+				if root.OwnerID == p115.CookieUserID(a.Cookie) {
+					picks[i].Ownership = "own"
+				}
+			}
+		}
 		view.leaves = nil
 		if len(picks) > maxFillCandidates-total {
 			picks = picks[:maxFillCandidates-total]
@@ -303,13 +318,30 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		}
 		refresh(post)
 	}
+	rank := func() EpisodeFillPlan {
+		pools := make(fillPools)
+		for _, post := range posts {
+			for _, v := range byPost[post.cacheKey] {
+				pools[v.EpisodeKey] = append(pools[v.EpisodeKey], v)
+			}
+		}
+		result := EpisodeFillPlan{Strategy: p.Strategy, Source: p.Source}
+		result.rank(ordered, pools)
+		keys := map[string]bool{}
+		for _, v := range result.Episodes {
+			keys[v.shareKey] = true
+		}
+		result.Summary.SourceShareCount = len(keys)
+		return result
+	}
+	current := rank()
 	needs := func(post *fillSharePost) bool {
 		for _, k := range post.possible {
 			if covered[k] == 0 {
 				return true
 			}
 		}
-		return false
+		return current.Summary.SourceShareCount >= 4 && post.collection
 	}
 	if probe != nil {
 		links := 0
@@ -317,7 +349,7 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			p.ProbeNotice = "请先登录明确配置的 115 主账号"
 		}
 		for _, post := range posts {
-			if p.ProbeNotice != "" || len(covered) == len(ordered) || links >= probe.MaxLinks || p.Summary.ProbeRequestsUsed >= probe.MaxRequests {
+			if p.ProbeNotice != "" || links >= probe.MaxLinks || p.Summary.ProbeRequestsUsed >= probe.MaxRequests {
 				break
 			}
 			if !needs(post) || pending[post.cacheKey].next.CID == "" || len(probe.ProbeIDs) > 0 && !slices.Contains(probe.ProbeIDs, post.share.URL) {
@@ -332,6 +364,7 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 				used, e := f.fetchPage(ctx, a, post.share, next)
 				p.Summary.ProbeRequestsUsed += used
 				refresh(post)
+				current = rank()
 				if e != nil {
 					p.ProbeNotice = shareProbeNotice(e)
 					break
@@ -339,13 +372,10 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			}
 		}
 	}
-	pools := make(fillPools)
-	for _, post := range posts {
-		for _, v := range byPost[post.cacheKey] {
-			pools[v.EpisodeKey] = append(pools[v.EpisodeKey], v)
-		}
-	}
-	p.rank(ordered, pools)
+	p.Episodes = append(p.Episodes, current.Episodes...)
+	p.Uncovered = append(p.Uncovered, current.Uncovered...)
+	p.Skipped = append(p.Skipped, current.Skipped...)
+	p.Summary.SourceShareCount = current.Summary.SourceShareCount
 	for _, post := range posts {
 		if !needs(post) {
 			continue
@@ -353,6 +383,9 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		view := pending[post.cacheKey]
 		if view.next.CID != "" {
 			p.ProbeCandidates = append(p.ProbeCandidates, post.pending())
+			if post.collection && p.Summary.SourceShareCount >= 4 {
+				p.ProbeRecommendation = fmt.Sprintf("当前所选剧集分散在 %d 条分享中。探测疑似合集，有机会减少分享核验和转存请求。", p.Summary.SourceShareCount)
+			}
 		} else if view.incomplete && p.ProbeNotice == "" {
 			p.ProbeNotice = "部分分享超出目录层数或分页限制，未自动选择未核验的文件"
 		}

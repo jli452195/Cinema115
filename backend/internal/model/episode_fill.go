@@ -61,6 +61,9 @@ type EpisodeFillTarget struct {
 type EpisodeFillDispatch struct {
 	RequestID string
 	Links     []string
+	// 仅用于精准转分享，敏感的发布回执一并密封，旧任务默认为原链直出。
+	Reshare     bool   `json:"reshare,omitempty"`
+	Publication string `json:"publication,omitempty"`
 }
 
 type EpisodeFillRecord struct {

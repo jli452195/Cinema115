@@ -15,15 +15,24 @@ import (
 )
 
 func shareFillTarget(t model.EpisodeFillTarget) model.EpisodeFillTarget {
-	// 原分享直出与 ED2K 整理暂存目录无关。
+	// 分享直出和转分享均不使用 ED2K 整理暂存目录。
 	t.StagingCID, t.StagingPath = "", ""
 	return t
 }
 
+func fillShareMode(cfg AutomationSettings) string {
+	if cfg.ReshareEnabled || cfg.Generation.Mode == "reshare" {
+		return "reshare"
+	}
+	return "direct"
+}
 func shareFillReadiness(t model.EpisodeFillTarget, setup error, cfg AutomationSettings, picks []EpisodeFillPick) EpisodeFillReadiness {
 	ready := fillReadiness(shareFillTarget(t), setup, cfg.Generation, nil)
-	if cfg.ReshareEnabled || cfg.Generation.Mode != "" && cfg.Generation.Mode != "direct" {
-		ready.Issues = append(ready.Issues, EpisodeFillIssue{"reshare_unsupported", "reshareEnabled", "精准补集仅支持原分享直出，请先在分享设置关闭转存再分享", "/115/share"})
+	if fillShareMode(cfg) == "reshare" && cfg.FixedSharePassword != "" && !sharePasswordPattern.MatchString(cfg.FixedSharePassword) {
+		ready.Issues = append(ready.Issues, EpisodeFillIssue{"invalid_generation", "fixedSharePassword", "请将分享提取码设置为四位字母或数字", "/115/share"})
+	}
+	if cfg.Generation.Mode != "" && cfg.Generation.Mode != "direct" && cfg.Generation.Mode != "reshare" {
+		ready.Issues = append(ready.Issues, EpisodeFillIssue{"invalid_generation", "generation", "分享生成模式无效", "/115/share"})
 	}
 	for _, v := range picks {
 		if v.Evidence == "snapshot" && !ed2kShareVideoAllowed(cfg.Generation, v.FileName, v.Size) {
@@ -51,15 +60,19 @@ func (f *fillShareService) transferTargets(a P115Account) map[string]model.Episo
 	return out
 }
 
-// 同一分享合并文件 ID，每百个叶子切一批。预览保留季集顺序，任务存储要求分片连续。
-func shareFillParts(picks []EpisodeFillPick, dir string, reorder bool) []EpisodeFillPart {
+// 发布批与接收请求分开，外部来源共用一批，自有分享保持原链接。
+func shareFillParts(picks []EpisodeFillPick, dir string, reorder bool, mode string) []EpisodeFillPart {
 	parts := []EpisodeFillPart{}
 	indexes := map[string]int{}
 	for n, v := range picks {
-		i, ok := indexes[v.shareKey]
-		if !ok || parts[i].Count == 100 {
+		key := v.shareKey
+		if mode == "reshare" && v.Ownership != "own" {
+			key = "aggregate"
+		}
+		i, ok := indexes[key]
+		if !ok || mode == fillTransfer && parts[i].Count == 100 {
 			i = len(parts)
-			indexes[v.shareKey] = i
+			indexes[key] = i
 			parts = append(parts, EpisodeFillPart{Index: i, OutputDir: dir})
 		}
 		b := &parts[i]
@@ -77,6 +90,10 @@ func shareFillParts(picks []EpisodeFillPick, dir string, reorder bool) []Episode
 
 func (f *fillShareService) resolveLeaves(ctx context.Context, a P115Account, info *p115.ShareInfo, id int, items []model.EpisodeFillItem) (map[model.EpisodeKey]fillShareLeaf, error) {
 	key := fillCacheKey(a, info)
+	limit := fillSharePageLimit
+	if slices.ContainsFunc(items, func(it model.EpisodeFillItem) bool { return strings.HasPrefix(it.CandidateID, "sd_") }) {
+		limit = 6
+	}
 	for n := 0; ; n++ {
 		entry := f.cache.get(key)
 		if entry.expired {
@@ -84,7 +101,9 @@ func (f *fillShareService) resolveLeaves(ctx context.Context, a P115Account, inf
 		}
 		view := entry.view()
 		files := make(map[model.EpisodeKey][]fillShareLeaf)
+		ids := make(map[string]int, len(view.leaves))
 		for _, leaf := range view.leaves {
+			ids[leaf.ID]++
 			if k, ok := fillLeafEpisode(leaf, id); ok {
 				files[k] = append(files[k], leaf)
 			}
@@ -93,19 +112,19 @@ func (f *fillShareService) resolveLeaves(ctx context.Context, a P115Account, inf
 		for _, it := range items {
 			matches := files[it.EpisodeKey]
 			if strings.HasPrefix(it.CandidateID, "sd_") {
-				if !view.incomplete && len(matches) == 1 {
+				if !view.incomplete && len(matches) == 1 && ids[matches[0].ID] == 1 {
 					out[it.EpisodeKey] = matches[0]
 				}
 			} else {
 				for _, file := range matches {
-					if fillLeafID(key, file) == it.CandidateID {
+					if ids[file.ID] == 1 && fillLeafID(key, file) == it.CandidateID {
 						out[it.EpisodeKey] = file
 						break
 					}
 				}
 			}
 		}
-		if len(out) == len(items) || view.next.CID == "" || n >= 6 {
+		if len(out) == len(items) || view.next.CID == "" || n >= limit {
 			return out, nil
 		}
 		if _, err := f.fetchPage(ctx, a, info, view.next); err != nil {
@@ -121,6 +140,9 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 		b := &j.Batches[i]
 		items := j.Items[pos : pos+b.Total]
 		pos += b.Total
+		if r.Dispatches[i].Reshare && (b.Status == "queued" || b.Status == "preparing" || b.Status == "publishing") {
+			return s.dispatchReshare(ctx, r, i, items)
+		}
 		if b.Status == "preparing" {
 			b.Status, b.Message = "attention", "上次写入结果不明，请核对目标目录，不会自动重投"
 			for n := range items {
@@ -173,8 +195,8 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 			switch {
 			case !ok:
 				it.Status, it.Message = "failed", "未能核验唯一的目标单集文件，未提交整包"
-			case transfer && leaf.parent != "0":
-				it.Status, it.Message = "excluded", "子目录单集暂不支持精准转存，请改用分享 STRM"
+			case !transfer && fillShareMode(cfg) == "reshare" && leaf.owner != p115.CookieUserID(a.Cookie):
+				it.Status, it.Message = "failed", "自有分享归属已变化，未执行直出"
 			case transfer && leaf.owner == "":
 				it.Status, it.Message = "excluded", "分享者身份无法核验，未转存"
 			case !transfer && !ed2kShareVideoAllowed(cfg.Generation, leaf.Name, leaf.Size):
@@ -210,7 +232,7 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 				if current.ID != a.ID || f.transferTargets(current)[r.Target.TargetID] != r.Target {
 					return ErrShareTransferTargetChanged
 				}
-			} else if err != nil || latest.ReshareEnabled || shareFillTarget(target) != r.Target {
+			} else if err != nil || fillShareMode(latest) != fillShareMode(cfg) || shareFillTarget(target) != r.Target {
 				return ErrED2KShareNotReady
 			}
 			return nil
@@ -241,6 +263,9 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 				b.Written = 0
 				b.Status, status, b.Message = "attention", "attention", "转存结果不明，请核对目标目录，不会自动重投"
 				var deferred *p115.CloudRequestDeferredError
+				if errors.Is(err, p115.ErrReceiveRejected) {
+					b.Status, status, b.Message = "failed", "failed", "115 拒绝按所选文件 ID 精准转存，未改为整包转存"
+				}
 				if errors.Is(err, p115.ErrShareExpired) || errors.Is(err, p115.ErrShareUnderReview) || errors.As(err, &deferred) {
 					f.cache.put(fillCacheKey(a, info), generationSnapshotPageKey{}, nil, err)
 					b.Status, status, b.Message = "failed", "failed", shareProbeNotice(err)
@@ -251,28 +276,7 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 			}
 			return nil, nil
 		}
-		// 只投影已核验的叶子，禁止沿分享根目录递归，也不下载其他集的字幕。
-		input := cfg.Generation
-		input.URL, input.Password, input.CID, input.SharePath, input.Mode = info.URL, "", "0", "", "direct"
-		input.Recursive = false
-		root := &p115.SharePage{Files: files, Count: len(files)}
-		snap := generationSnapshot{ShareCode: info.Code, RootCID: "0", Roots: files, Files: files, Pages: map[generationSnapshotPageKey]*p115.SharePage{{CID: "0"}: root}}
-		call := context.WithValue(ctx, generationCookieKey{}, a.Cookie)
-		call = context.WithValue(call, generationAccountCheckKey{}, check)
-		call = context.WithValue(call, generationSnapshotKey{}, snap)
-		result, err := f.generator.Generate(call, input)
-		var paths []string
-		b.Status, b.Message = "completed", "分享 STRM 已写入，等待 Emby 入库"
-		for n, it := range selected {
-			if result == nil || len(result.Files) != len(selected) || n >= result.Written {
-				it.Status, it.Message = "failed", "目标 STRM 未写入，请检查文件和目录"
-				continue
-			}
-			name := result.Files[n].Path
-			it.Status, it.Message, it.WrittenPath = "written", b.Message, path.Join(j.OutputDir, name)
-			paths = append(paths, filepath.ToSlash(filepath.Join(result.Directory, name)))
-			b.Written++
-		}
+		paths, err := f.writeLeaves(ctx, a, cfg, info, check, files, selected, j.OutputDir, b)
 		if b.Written == 0 {
 			b.Status, b.Message = "failed", "分享 STRM 生成失败"
 		} else if err != nil || b.Written < b.Total {
@@ -281,4 +285,35 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 		return paths, nil
 	}
 	return nil, nil
+}
+
+// 只投影已核验的叶子，禁止沿分享根目录递归，也不下载其他集的字幕。
+func (f *fillShareService) writeLeaves(ctx context.Context, a P115Account, cfg AutomationSettings, info *p115.ShareInfo, check func() error, files []p115.ShareFile, selected []*model.EpisodeFillItem, output string, b *model.EpisodeFillBatch) ([]string, error) {
+	input := cfg.Generation
+	input.URL, input.Password, input.CID, input.SharePath, input.Mode = info.URL, "", "0", "", "direct"
+	input.Recursive = false
+	root := &p115.SharePage{Files: files, Count: len(files)}
+	snap := generationSnapshot{ShareCode: info.Code, RootCID: "0", Roots: files, Files: files, Pages: map[generationSnapshotPageKey]*p115.SharePage{{CID: "0"}: root}}
+	call := context.WithValue(ctx, generationCookieKey{}, a.Cookie)
+	call = context.WithValue(call, generationAccountCheckKey{}, check)
+	call = context.WithValue(call, generationRootIDsKey{}, fileIDs(files))
+	call = context.WithValue(call, generationSnapshotKey{}, snap)
+	result, err := f.generator.Generate(call, input)
+	var paths []string
+	b.Status, b.Message = "completed", "分享 STRM 已写入，等待 Emby 入库"
+	for n, it := range selected {
+		if result == nil || len(result.Files) != len(selected) || n >= result.Written {
+			it.Status, it.Message = "failed", "目标 STRM 未写入，请检查文件和目录"
+			continue
+		}
+		name := result.Files[n].Path
+		if it.WrittenPath == "" {
+			b.Written++
+		}
+		if it.Status != "in_library" {
+			it.Status, it.Message, it.WrittenPath = "written", b.Message, path.Join(output, name)
+		}
+		paths = append(paths, filepath.ToSlash(filepath.Join(result.Directory, name)))
+	}
+	return paths, err
 }

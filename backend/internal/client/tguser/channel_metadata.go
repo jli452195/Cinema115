@@ -38,6 +38,8 @@ type ChannelMetadata struct {
 }
 
 var (
+	channelInlineSize    = regexp.MustCompile(`(?i)\b[0-9]+(?:\.[0-9]+)?\s*(?:[KMGT]i?B|[MGT])\b`)
+	channelDecimal       = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
 	channelSeasonEpisode = regexp.MustCompile(`(?i)S[0-9]{1,2}\s*E[0-9]{1,5}(?:\.[0-9]{1,3})?(?:\s*[-~～至]\s*(?:S[0-9]{1,2}\s*)?E?[0-9]{1,5}(?:\.[0-9]{1,3})?)?`)
 	channelQualityDot    = regexp.MustCompile(`(?i)\.((?:480|576|720|1080|1440|2160|4320)[pi])\b`)
 	channelDeclaredSize  = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|B|T|G|M|K)\s*$`)
@@ -126,6 +128,8 @@ func channelED2KIdentity(raw string) (*ChannelFile, error) {
 }
 
 func channelEpisode(text string) string {
+	// 仅清洗集号识别输入，规格与体积仍从帖子原文提取。
+	text = channelInlineSize.ReplaceAllString(text, " ")
 	text = channelQualityDot.ReplaceAllString(text, " $1")
 	// 集号后紧跟的四位年份是文件名字段，不能截成小数集号。
 	text = channelEpisodeYear.ReplaceAllString(text, "$1 $2$3")
@@ -151,6 +155,9 @@ func channelEpisode(text string) string {
 		return "第" + strconv.Itoa(*parsed.Episode) + "集"
 	}
 	if err == nil && (parsed.Kind == "batch" || parsed.Kind == "special") {
+		if channelDecimal.MatchString(parsed.RawEpisode) {
+			return ""
+		}
 		return parsed.RawEpisode
 	}
 	return ""

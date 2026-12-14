@@ -102,8 +102,23 @@ func (s *EpisodeFillService) owned(ctx context.Context, r model.EpisodeFillRecor
 	return owned
 }
 
-func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillRecord, dispatch bool) (model.EpisodeFillJob, error) {
+func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillRecord, dispatch bool) (view model.EpisodeFillJob, resultErr error) {
 	j := &r.Job
+	// 只在返回管理员视图时还原新分享，任务记录中不出现明文提取码。
+	if j.Source == fillSourceShare && s.share115 != nil {
+		defer func() {
+			view.Batches = slices.Clone(view.Batches)
+			for i, d := range r.Dispatches {
+				if d.Publication == "" || i >= len(view.Batches) {
+					continue
+				}
+				p, err := s.share115.readPublication(d)
+				if err == nil && p.Publish.Configured {
+					view.Batches[i].ShareURL = p.Publish.URL()
+				}
+			}
+		}()
+	}
 	if j.Delivery == "" {
 		j.Delivery = fillShare
 	}
@@ -117,7 +132,9 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	before := *j
 	before.Items = slices.Clone(j.Items)
 	before.Batches = slices.Clone(j.Batches)
-	j.CleanupWarning = ""
+	if j.Source != fillSourceShare {
+		j.CleanupWarning = ""
+	}
 	paths := make([]string, 0)
 	if j.Source == fillSourceShare && dispatch {
 		files, err := s.dispatchShare(ctx, &r)
@@ -312,6 +329,14 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 		j.Status, j.Stage, j.Message = "attention", "attention", "请核对 "+name+" 的分片结果"
 	case publishing:
 		j.Status, j.Stage, j.Message = "running", "publishing", "正在发布 115 分享并生成 STRM"
+		if j.Source == fillSourceShare {
+			for _, b := range j.Batches {
+				if b.Status == "publishing" {
+					j.Message = b.Message
+					break
+				}
+			}
+		}
 	case running:
 		j.Status, j.Stage, j.Message = "running", "preparing", fmt.Sprintf("正在投递至 %s，已完成 %d/%d 集", name, j.WrittenCount, j.Total)
 	}

@@ -100,7 +100,10 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
         </button>
         <div v-if="plan" class="ef-summary-inline">
           <span>可补 <strong>{{ selectedCount }}</strong> / {{ plan.summary.missingTotal }} 集</span>
-          <span v-if="plan.summary.batchCount > 1">· 分 {{ plan.summary.batchCount }} 批</span>
+          <span v-if="isShareSource && plan.shareMode === 'reshare'">
+            · {{ plan.summary.batchCount <= 1 ? '聚合为 1 个长期分享' : `聚合再分享（${plan.summary.batchCount} 批）` }}
+          </span>
+          <span v-else-if="plan.summary.batchCount > 1">· 分 {{ plan.summary.batchCount }} 批</span>
           <span v-if="plan.summary.inFlightCount">· {{ plan.summary.inFlightCount }} 集补缺中</span>
           <span v-if="plan.summary.probeRequestsUsed">· 本次探测 {{ plan.summary.probeRequestsUsed }} 次 115</span>
         </div>
@@ -153,11 +156,11 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
         <span>{{ plan.probeNotice }}</span>
       </p>
 
-      <div v-if="isShareSource && probeCandidates.length" class="ef-probe-card">
+      <div v-if="isShareSource && probeCandidates.length" class="ef-probe-card" :class="{ 'is-recommended': !!plan.probeRecommendation }">
         <div class="ef-probe-head">
           <div class="ef-probe-copy">
-            <strong>发现 {{ probeCandidates.length }} 条未标集数 / 疑似合集分享</strong>
-            <span>默认未请求 115；点击可按预算串行探测最多 3 条（同分享探过一次即在内存复用）</span>
+            <strong>{{ plan.probeRecommendation ? '建议先探测疑似整季合集以减少 115 请求' : `发现 ${probeCandidates.length} 条未标集数 / 疑似合集分享` }}</strong>
+            <span>{{ plan.probeRecommendation || '默认未请求 115；点击可按预算串行探测最多 3 条（同分享探过一次即在内存复用）' }}</span>
           </div>
           <button
             type="button"
@@ -285,6 +288,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
                   <span v-if="item.qualityLabel || item.version" class="ef-ep-specs">{{ item.qualityLabel || item.version }}</span>
                   <span v-if="item.evidence === 'declared'" class="ef-evidence-tag">提交时核验</span>
                   <span v-else-if="item.evidence === 'snapshot'" class="ef-evidence-tag is-verified">已核验</span>
+                  <span v-if="item.ownership === 'own'" class="ef-evidence-tag is-verified">自有直出</span>
                 </div>
                 <p class="ef-ep-secondary">
                   <span class="ef-ep-filename">{{ item.fileName }}</span>
@@ -438,6 +442,9 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
   border: 1px solid var(--search-dialog-card-border);
   border-radius: 12px;
   background: var(--search-dialog-card);
+}
+.ef-probe-card.is-recommended {
+  border-color: color-mix(in srgb, var(--search-dialog-primary) 34%, var(--search-dialog-card-border));
 }
 .ef-probe-head {
   display: flex;

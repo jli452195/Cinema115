@@ -2,10 +2,24 @@ package p115
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
+
+func TestReceiveShareRejectedOrUncertain(t *testing.T) {
+	for _, raw := range []string{`{"state":false,"error":"文件不支持转存"}`, `{"state":0}`, `{"state":`, `{}`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(raw)) }))
+		client := newTestShareClient()
+		client.WebURL = server.URL
+		err := client.ReceiveShare(context.Background(), &ShareInfo{Code: "source", Password: "abcd"}, []string{"12"}, "0", "test-cookie")
+		server.Close()
+		if err == nil || errors.Is(err, ErrReceiveRejected) != (raw != `{"state":` && raw != `{}`) {
+			t.Fatal(raw, err)
+		}
+	}
+}
 
 func TestReceiveShareToRootDirectory(t *testing.T) {
 	requests := 0
@@ -134,7 +148,7 @@ func TestSharePermanentIsExplicitAndVerified(t *testing.T) {
 			client.WebURL = server.URL
 			err := client.SetSharePermanent(context.Background(), &ShareInfo{Code: "own"}, "cookie")
 			wantOK := duration == `-1` || duration == `"-1"`
-			if (err == nil) != wantOK {
+			if (err == nil) != wantOK || !wantOK && !errors.Is(err, ErrShareConfigurationUnverified) {
 				t.Fatal("有效期核实不正确", err)
 			}
 		})

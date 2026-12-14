@@ -3,6 +3,7 @@ package p115
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -152,6 +153,9 @@ func (c *ShareClient) SetSharePermanent(ctx context.Context, share *ShareInfo, c
 	return c.ConfigureShare(ctx, share, "", cookie)
 }
 
+// 设置请求已成功，后续只允许再次读取设置，不能把回读限流视为写请求未发送。
+var ErrShareConfigurationUnverified = errors.New("分享设置尚未核实")
+
 // ConfigureShare 设置并回读长期有效和指定密码，只有核实一致后才能生成与清理。
 func (c *ShareClient) ConfigureShare(ctx context.Context, share *ShareInfo, password, cookie string) error {
 	if share == nil || share.Code == "" {
@@ -168,6 +172,17 @@ func (c *ShareClient) ConfigureShare(ctx context.Context, share *ShareInfo, pass
 	if password != "" {
 		share.Password = password
 		share.URL = "https://115cdn.com/s/" + url.PathEscape(share.Code) + "?password=" + url.QueryEscape(password)
+	}
+	if err := c.VerifyShareConfiguration(ctx, share, password, cookie); err != nil {
+		return fmt.Errorf("%w：%w", ErrShareConfigurationUnverified, err)
+	}
+	return nil
+}
+
+// 配置请求的回执丢失时只读复核，不重复修改分享。
+func (c *ShareClient) VerifyShareConfiguration(ctx context.Context, share *ShareInfo, password, cookie string) error {
+	if share == nil || share.Code == "" {
+		return fmt.Errorf("分享码不能为空")
 	}
 	raw, err := c.request(ctx, http.MethodGet, c.WebURL+"/share/shareinfo?"+url.Values{"share_code": {share.Code}}.Encode(), cookie, nil)
 	if err != nil {

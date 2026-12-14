@@ -82,6 +82,7 @@ type EpisodeFillReadiness struct {
 }
 
 type EpisodeFillSummary struct {
+	SourceShareCount      int `json:"sourceShareCount"`
 	ProbePendingCount     int `json:"probePendingCount"`
 	ProbeRequestsUsed     int `json:"probeRequestsUsed"`
 	IgnoredCandidateCount int `json:"ignoredCandidateCount"`
@@ -95,6 +96,7 @@ type EpisodeFillSummary struct {
 
 type EpisodeFillPick struct {
 	model.EpisodeKey
+	Ownership         string `json:"ownership,omitempty"`
 	Evidence          string `json:"evidence,omitempty"`
 	ShareURL          string `json:"shareUrl,omitempty"`
 	TransferSupported bool   `json:"transferSupported"`
@@ -125,24 +127,27 @@ type EpisodeFillPart struct {
 	OutputDir string `json:"outputDir"`
 }
 type EpisodeFillPlan struct {
-	ProbeCandidates   []EpisodeFillProbeCandidate `json:"probeCandidates"`
-	ProbeNotice       string                      `json:"probeNotice"`
-	PlanID            string                      `json:"planId"`
-	ExpiresAt         time.Time                   `json:"expiresAt"`
-	TMDBID            int                         `json:"tmdbId"`
-	Source            string                      `json:"source"`
-	Strategy          string                      `json:"strategy"`
-	NumberingRevision int64                       `json:"numberingRevision"`
-	SearchIncomplete  bool                        `json:"searchIncomplete"`
-	Readiness         EpisodeFillReadiness        `json:"readiness"`
-	Summary           EpisodeFillSummary          `json:"summary"`
-	Episodes          []EpisodeFillPick           `json:"episodes"`
-	Skipped           []EpisodeFillSkip           `json:"skipped"`
-	Uncovered         []model.EpisodeKey          `json:"uncovered"`
-	Batches           []EpisodeFillPart           `json:"batches"`
+	ShareMode           string                      `json:"shareMode,omitempty"`
+	ProbeRecommendation string                      `json:"probeRecommendation,omitempty"`
+	ProbeCandidates     []EpisodeFillProbeCandidate `json:"probeCandidates"`
+	ProbeNotice         string                      `json:"probeNotice"`
+	PlanID              string                      `json:"planId"`
+	ExpiresAt           time.Time                   `json:"expiresAt"`
+	TMDBID              int                         `json:"tmdbId"`
+	Source              string                      `json:"source"`
+	Strategy            string                      `json:"strategy"`
+	NumberingRevision   int64                       `json:"numberingRevision"`
+	SearchIncomplete    bool                        `json:"searchIncomplete"`
+	Readiness           EpisodeFillReadiness        `json:"readiness"`
+	Summary             EpisodeFillSummary          `json:"summary"`
+	Episodes            []EpisodeFillPick           `json:"episodes"`
+	Skipped             []EpisodeFillSkip           `json:"skipped"`
+	Uncovered           []model.EpisodeKey          `json:"uncovered"`
+	Batches             []EpisodeFillPart           `json:"batches"`
 }
 
 type fillSnapshot struct {
+	shareMode         string
 	id                int
 	strategy, source  string
 	expires           time.Time
@@ -325,12 +330,14 @@ func (s *EpisodeFillService) plan(ctx context.Context, id int, in EpisodeFillInp
 			return p, fillError("setup_not_ready", "115 分享补集尚未初始化")
 		}
 		snapshot.target = shareFillTarget(target)
+		p.ShareMode = fillShareMode(settings)
+		snapshot.shareMode = p.ShareMode
 		snapshot.transfers = s.share115.transferTargets(account)
 		if err := s.share115.plan(ctx, &p, in.ShareCandidates, probe, account, identity, ordered, dates, policy); err != nil {
 			return p, err
 		}
 		p.Readiness = shareFillReadiness(target, setup, settings, p.Episodes)
-		p.Batches = shareFillParts(p.Episodes, p.Readiness.OutputDir, false)
+		p.Batches = shareFillParts(p.Episodes, p.Readiness.OutputDir, false, p.ShareMode)
 	} else {
 		if len(ordered) > 0 {
 			if err := p.selectED2K(ctx, in.Candidates, wanted, ordered, policy); err != nil {

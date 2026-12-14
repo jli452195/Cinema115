@@ -26,6 +26,7 @@ var ErrShareSnapshotPending = errors.New("115 正在生成文件快照")
 
 // 只对上游明确声明分享已取消或失效的情况缓存负结论。
 var ErrShareExpired = errors.New("115 分享已失效或已取消")
+var ErrReceiveRejected = errors.New("115 明确拒绝分享转存")
 
 // ShareClient 只请求固定的 115 API 地址，分享链接不作为网络请求目标。
 type ShareClient struct {
@@ -163,6 +164,9 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 					return nil, ErrShareExpired
 				}
 			}
+		}
+		if req.URL.Path == "/share/receive" && (string(envelope.State) == "false" || string(envelope.State) == "0") {
+			return nil, fmt.Errorf("%w：%s", ErrReceiveRejected, envelope.message())
 		}
 		return nil, fmt.Errorf("115 拒绝请求：%s", envelope.message())
 	}

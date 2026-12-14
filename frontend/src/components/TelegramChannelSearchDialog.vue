@@ -264,6 +264,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
               补缺 · {{ activeShareFillDelivery }}（共 {{ activeShareFillJob.total }} 集，已处理 {{ activeShareFillJob.writtenCount }} 集，已入库 {{ activeShareFillJob.inLibraryCount }} 集<template v-if="activeShareFillJob.failedCount">，失败 {{ activeShareFillJob.failedCount }} 集</template>）
               <template v-if="activeShareFillJob.message">· {{ activeShareFillJob.message }}</template>
             </span>
+            <p v-if="activeShareFillJob.cleanupWarning" class="tg-fill-job-warning">临时目录清理提示：{{ activeShareFillJob.cleanupWarning }}</p>
           </div>
           <div class="tg-fill-job-actions">
             <button type="button" class="tg-fill-job-btn" aria-label="刷新补缺进度" @click="shareFill.refreshActiveJob()">
@@ -392,7 +393,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
                 type="button"
                 class="tg-batch-pill tg-batch-primary"
                 aria-label="为所选缺集生成 115 分享 STRM"
-                title="仅针对所选缺集叶子文件生成分享 STRM，不重复处理分享内已有集"
+                :title="shareFill.plan.value?.shareMode === 'reshare' ? '精准转存所选缺集并合成 1 个长期 115 分享，再生成 STRM' : '仅针对所选缺集叶子文件生成分享 STRM，不重复处理分享内已有集'"
                 :aria-busy="shareFill.applyingDelivery.value === 'share_strm'"
                 :disabled="!canShareFillSTRM"
                 @click="shareFill.submitSelected('share_strm')"
@@ -502,6 +503,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-fill-job-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; background: rgb(255 255 255 / 55%); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .dark .tg-fill-job-badge { background: rgb(255 255 255 / 12%); }
 .tg-fill-job-text { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.tg-fill-job-warning { width: 100%; font-size: 11px; opacity: .9; }
 .tg-fill-job-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .tg-fill-job-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .78; }
 .tg-results { display: grid; gap: 8px; }

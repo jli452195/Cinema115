@@ -223,6 +223,53 @@ func (pools fillPools) assign(ordered []model.EpisodeKey) map[model.EpisodeKey]i
 	return chosen
 }
 
+// 对已核验来源按季贪心覆盖剩余缺集。重叠部分只分配一次，同一链接的多个版本不重复加权。
+func (pools fillPools) preferredShares(qualityFirst bool) map[model.EpisodeKey]string {
+	groups := map[fillVersion]map[model.EpisodeKey]int{}
+	for k, pool := range pools {
+		for _, v := range pool {
+			if v.Evidence != "snapshot" || qualityFirst && v.Score < pool[0].Score {
+				continue
+			}
+			group := fillVersion{k.Season, v.shareKey}
+			if groups[group] == nil {
+				groups[group] = map[model.EpisodeKey]int{}
+			}
+			if _, ok := groups[group][k]; !ok {
+				groups[group][k] = v.Score
+			}
+		}
+	}
+	chosen := map[model.EpisodeKey]string{}
+	for len(groups) > 0 {
+		var best fillVersion
+		count, score := 0, 0
+		for group, members := range groups {
+			n, sum := 0, 0
+			for k, points := range members {
+				if chosen[k] == "" {
+					n++
+					sum += points
+				}
+			}
+			if n < 2 {
+				delete(groups, group)
+				continue
+			}
+			if n > count || n == count && (sum > score || sum == score && group.group < best.group) {
+				best, count, score = group, n, sum
+			}
+		}
+		for k := range groups[best] {
+			if chosen[k] == "" {
+				chosen[k] = best.group
+			}
+		}
+		delete(groups, best)
+	}
+	return chosen
+}
+
 // 同一版本每集只计一次，按文件键稳定决胜，不受频道清单返回顺序影响。
 func (p *EpisodeFillPlan) rank(ordered []model.EpisodeKey, pools fillPools) {
 	stats := make(map[fillVersion]fillCoverage)
@@ -259,11 +306,23 @@ func (p *EpisodeFillPlan) rank(ordered []model.EpisodeKey, pools fillPools) {
 		}
 		stats[group] = m
 	}
+	var preferred map[model.EpisodeKey]string
+	if p.Source == fillSourceShare {
+		preferred = pools.preferredShares(p.Strategy == fillQuality)
+	}
 	for _, key := range ordered {
 		pool := pools[key]
 		slices.SortStableFunc(pool, func(a, b EpisodeFillPick) int {
 			if p.Strategy == fillQuality && a.Score != b.Score {
 				return cmp.Compare(b.Score, a.Score)
+			}
+			if source := preferred[key]; source != "" && a.shareKey != b.shareKey {
+				if a.shareKey == source {
+					return -1
+				}
+				if b.shareKey == source {
+					return 1
+				}
 			}
 			x, y := stats[a.versionKey()], stats[b.versionKey()]
 			if x.count != y.count {
@@ -291,6 +350,9 @@ func (p *EpisodeFillPlan) rank(ordered []model.EpisodeKey, pools fillPools) {
 		v.Reason = fmt.Sprintf("同季版本覆盖 %d 集，优先保持一致", stats[v.versionKey()].count)
 		if p.Strategy == fillQuality {
 			v.Reason = "单集质量优先"
+		}
+		if v.shareKey != "" && preferred[key] == v.shareKey {
+			v.Reason += "，优先复用同一分享"
 		}
 		if i > 0 {
 			v.Reason += "，已避开同名文件"
