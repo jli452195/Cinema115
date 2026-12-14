@@ -104,6 +104,25 @@ func (f *followCheckLibrary) Matches(_ context.Context, q []model.EmbyMatch, _ b
 	return q, nil
 }
 
+func TestFollowUndatedPlaceholder(t *testing.T) {
+	metadata, library := victoriaFixture(t)
+	metadata.detail.Status = "Ended"
+	s := &FollowService{TMDB: metadata, Library: library}
+	job := model.FollowCheck{Kind: "tv", TMDBID: 302519}
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	for _, owned := range []int{8, 9} {
+		library.match.Items[0].EndEpisode = owned
+		p, err := s.EvaluateFollow(context.Background(), job, now)
+		if err != nil || p.State != "tracking" || p.Owned != owned || p.Aired != 9 {
+			t.Fatal(p, err)
+		}
+	}
+	metadata.detail.Seasons[2].Date = "2026-08-01"
+	if _, err := s.EvaluateFollow(context.Background(), job, now); err != ErrFollowMetadata {
+		t.Fatalf("已开播零集应报错，得到 %v", err)
+	}
+}
+
 func TestFollowAiredEpisodesAndVersions(t *testing.T) {
 	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
 	cases := []struct {

@@ -182,13 +182,13 @@ func TestEpisodeFillProbeLogOnlyForRequestsOrErrors(t *testing.T) {
 		}
 		p := fillSharePlan(t, s, in, true)
 		lines := fillLogText(t, s.shares.logs, p.PlanID)
-		if hits.Load() != 1 || strings.Count(lines, "分享探测请求 1 次") != 1 || status == 429 && !strings.Contains(lines, "WARNING") {
+		if hits.Load() != 1 || strings.Count(lines, "检查分享时请求 115 共 1 次") != 1 || status == 429 && !strings.Contains(lines, "WARNING") {
 			t.Fatal(lines)
 		}
 		if status == 200 {
 			fillSharePlan(t, s, in, true)
 			if lines != fillLogText(t, s.shares.logs, p.PlanID) {
-				t.Fatal("缓存命中不应产生探测日志")
+				t.Fatal("缓存命中不应产生检查日志")
 			}
 		}
 	}

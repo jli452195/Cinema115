@@ -160,7 +160,7 @@ func TestEpisodeFillShareObserverAndCredentialScope(t *testing.T) {
 func TestEpisodeFillShareResumePagination(t *testing.T) {
 	s, _, hits, _ := fillShareFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("share_code") != "code1" {
-			t.Error("探测了未指定的分享")
+			t.Error("检查了未指定的分享")
 		}
 		offset := r.URL.Query().Get("offset")
 		e := 1
@@ -222,36 +222,249 @@ func TestEpisodeFillShareDeepProjection(t *testing.T) {
 }
 
 func TestEpisodeFillShareProbeStop(t *testing.T) {
-	for _, status := range []int{405, 429, 200, 201} {
+	for status, reason := range map[int]string{401: "登录已失效", 405: "限流", 429: "限流", 503: "停止检查"} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			s, _, hits, _ := fillShareFixture(t, 1, func(w http.ResponseWriter, r *http.Request) {
-				switch status {
-				case 200:
-					fmt.Fprint(w, `{"state":false,"error":"分享已取消"}`)
-				case 201:
-					fmt.Fprint(w, `{"state":false,"error":"分享正在审核中"}`)
-				default:
-					w.WriteHeader(status)
-				}
+			s, _, hits, _ := fillShareFixture(t, 1, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
 			})
 			in := fillShareInputs("全集", "全集")
 			p := fillSharePlan(t, s, in, true)
-			if hits.Load() != 1 || p.Summary.ProbeRequestsUsed != 1 || p.ProbeNotice == "" {
-				t.Fatal(p)
+			if hits.Load() != 1 || p.Summary.ProbeRequestsUsed != 1 || !strings.Contains(p.ProbeNotice, reason) || len(p.ProbeCandidates) != 2 {
+				t.Fatal(hits.Load(), p.Summary, p.ProbeNotice)
 			}
-			if status >= 400 && !strings.Contains(p.ProbeNotice, "限流") {
-				t.Fatal(p.ProbeNotice)
+		})
+	}
+}
+
+func TestEpisodeFillShareProbeSkipBudget(t *testing.T) {
+	t.Parallel()
+	s, _, hits, _ := fillShareFixture(t, 1, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("share_code") {
+		case "code0":
+			fmt.Fprint(w, `{"state":false,"error":"分享已取消"}`)
+		case "code1":
+			fmt.Fprint(w, `{"state":false,"error":"分享正在审核中"}`)
+		case "code2":
+			fmt.Fprint(w, `{"state":false,"error":"正在生成文件快照"}`)
+		default:
+			fillSnap(w, 1)
+		}
+	})
+	in := fillShareInputs("全集", "全集", "全集", "全集")
+	p := fillSharePlan(t, s, in, true)
+	if hits.Load() != 3 || p.Summary.ProbeRequestsUsed != 3 || len(p.Uncovered) != 1 || len(p.ProbeCandidates) != 3 {
+		t.Fatal(hits.Load(), p.Summary, p.ProbeNotice)
+	}
+	for _, reason := range []string{"1 条已失效", "1 条审核中", "1 条正在生成快照", "继续检查"} {
+		if !strings.Contains(p.ProbeNotice, reason) {
+			t.Fatal(p.ProbeNotice)
+		}
+	}
+	cached := fillSharePlan(t, s, in, false)
+	if hits.Load() != 3 || len(cached.ProbeCandidates) != 3 {
+		t.Fatal(cached.Summary)
+	}
+	for i, item := range cached.ProbeCandidates {
+		if item.ID != in.ShareCandidates[i+1].ID || p.ProbeCandidates[i].ID != item.ID {
+			t.Fatal("失效分享应被排除，审核中和快照生成中的分享应允许稍后再查")
+		}
+	}
+}
+
+func TestEpisodeFillShareProbePartialReview(t *testing.T) {
+	for _, tc := range []struct {
+		message, reason string
+		expired         bool
+	}{
+		{"分享正在审核中", "审核中", false},
+		{"正在生成文件快照", "生成快照", false},
+		{"分享已取消", "已失效", true},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			s, _, hits, _ := fillShareFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				offset := (n - 1) % 2
+				if r.URL.Query().Get("cid") != "0" || r.URL.Query().Get("offset") != fmt.Sprint(offset) {
+					t.Error("恢复检查必须从根目录首页开始")
+				}
+				if n == 2 {
+					fmt.Fprintf(w, `{"state":false,"error":%q}`, tc.message)
+					return
+				}
+				fmt.Fprintf(w, `{"state":true,"data":{"count":2,"list":[{"fid":"10%d","n":"Show.S01E0%d.mkv","s":"2097152"}]}}`, n, offset+1)
+			})
+			in := fillShareInputs("全集", "全集")
+			probe := EpisodeFillProbeInput{EpisodeFillInput: in, ProbeIDs: []string{in.ShareCandidates[0].ID}, MaxRequests: 2}
+			p, err := s.Probe(context.Background(), 72505, probe)
+			wantPending := 2
+			if tc.expired {
+				wantPending = 1
 			}
-			if status == 201 && !strings.Contains(p.ProbeNotice, "审核") {
-				t.Fatal(p.ProbeNotice)
+			if err != nil || hits.Load() != 2 || p.Summary.ProbeRequestsUsed != 2 || len(p.Episodes) != 0 || len(p.ProbeCandidates) != wantPending || !strings.Contains(p.ProbeNotice, tc.reason) {
+				t.Fatal(err, hits.Load(), p.Summary, p.ProbeNotice)
 			}
-			q := fillSharePlan(t, s, in, false)
-			want := 2
-			if status == 200 {
-				want = 1
+			for _, strategy := range []string{fillQuality, fillConsistent} {
+				in.Strategy = strategy
+				q := fillSharePlan(t, s, in, false)
+				if hits.Load() != 2 || len(q.Episodes) != 0 || len(q.Uncovered) != 2 || len(q.ProbeCandidates) != wantPending {
+					t.Fatal("切换策略后复用了已作废的分页", q.Summary, hits.Load())
+				}
 			}
-			if len(q.ProbeCandidates) != want || hits.Load() != 1 {
-				t.Fatal(q)
+			// 同一个链接换成单集标题也不能绕过已知的审核或快照等待状态。
+			declared := fillShareInputs("S01E01")
+			if q := fillSharePlan(t, s, declared, false); len(q.Episodes) != 0 || hits.Load() != 2 {
+				t.Fatal("错误采用了单集声明", q.Summary)
+			}
+			q, err := s.Probe(context.Background(), 72505, probe)
+			if tc.expired {
+				if err != nil || hits.Load() != 2 || q.Summary.ProbeRequestsUsed != 0 || len(q.Episodes) != 0 || len(q.ProbeCandidates) != 1 || q.ProbeCandidates[0].ID != in.ShareCandidates[1].ID {
+					t.Fatal("失效分享不应重查", err, q.Summary)
+				}
+				return
+			}
+			if err != nil || hits.Load() != 4 || q.Summary.ProbeRequestsUsed != 2 || len(q.Episodes) != 2 || len(q.ProbeCandidates) != 0 {
+				t.Fatal("手动重查未恢复", err, hits.Load(), q.Summary)
+			}
+			if cached := fillSharePlan(t, s, in, false); hits.Load() != 4 || len(cached.Episodes) != 2 {
+				t.Fatal("恢复后未能复用新快照", cached.Summary)
+			}
+		})
+	}
+}
+
+func TestEpisodeFillShareBatchContinuesPastReview(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto=%t", auto), func(t *testing.T) {
+			t.Parallel()
+			s, _, hits, _ := fillShareFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("share_code") == "code3" {
+					fillSnap(w, 1, 2)
+					return
+				}
+				fmt.Fprint(w, `{"state":false,"error":"分享正在审核中"}`)
+			})
+			in := fillShareInputs("全集", "全集", "全集", "")
+			in.AutoProbe = auto
+			first := fillSharePlan(t, s, in, !auto)
+			if hits.Load() != 3 || first.Summary.ProbeRequestsUsed != 3 || len(first.ProbeCandidates) != 4 || len(first.Episodes) != 0 {
+				t.Fatal(hits.Load(), first.Summary)
+			}
+			next := fillSharePlan(t, s, in, !auto)
+			if hits.Load() != 4 || next.Summary.ProbeRequestsUsed != 1 || len(next.Episodes) != 2 || len(next.ProbeCandidates) != 0 || next.Episodes[0].ShareURL != in.ShareCandidates[3].ShareURL {
+				t.Fatal("第二轮应先检查第四条分享", hits.Load(), next.Summary)
+			}
+		})
+	}
+}
+
+func TestEpisodeFillShareRetryCache(t *testing.T) {
+	var c fillShareCache
+	root := generationSnapshotPageKey{CID: "0"}
+	child := generationSnapshotPageKey{CID: "9"}
+	page := &p115.SharePage{Count: 1, Files: []p115.ShareFile{{ID: "9", Directory: true}}}
+	c.put("one", root, page, nil)
+	c.put("one", child, &p115.SharePage{UnderReview: true}, nil)
+	c.put("one", child, page, nil)
+	if entry := c.get("one"); entry.expired || entry.retryOrder == 0 || len(entry.pages) != 0 || entry.view().next != root {
+		t.Fatal("旧子页不能恢复失效的分页")
+	}
+	c.put("one", root, page, nil)
+	if entry := c.get("one"); entry.retryOrder != 0 || entry.view().next != child {
+		t.Fatal("根目录重查成功后应解除延后标记")
+	}
+	c.put("one", child, nil, p115.ErrShareExpired)
+	c.put("one", root, nil, p115.ErrShareUnderReview)
+	if !c.get("one").expired {
+		t.Fatal("审核状态不能覆盖已失效结论")
+	}
+	for i := 0; i < fillShareCacheLimit; i++ {
+		c.put(fmt.Sprint(i), root, nil, p115.ErrShareSnapshotPending)
+	}
+	if len(c.entries) != fillShareCacheLimit || c.get("one").expired || c.get("0").retryOrder == 0 {
+		t.Fatal("延后记录必须受同一个 LRU 上限约束")
+	}
+}
+
+func TestEpisodeFillShareLatePage(t *testing.T) {
+	var c fillShareCache
+	root := generationSnapshotPageKey{CID: "0"}
+	child := generationSnapshotPageKey{CID: "9"}
+	page := &p115.SharePage{Count: 1, Files: []p115.ShareFile{{ID: "9", Directory: true}}}
+	gen := c.seq.Load()
+	c.put("one", child, nil, p115.ErrShareUnderReview)
+	blocked := c.get("one")
+	c.putAt("one", root, page, nil, gen)
+	if entry := c.get("one"); blocked.generation <= gen || entry.retryOrder == 0 || entry.retryOrder != blocked.retryOrder || len(entry.pages) != 0 {
+		t.Fatal("迟到的根页清除了审核状态")
+	}
+	// 其他分享不受影响，当前分享在新代次重查成功后也不能混入旧子页。
+	c.putAt("other", root, page, nil, gen)
+	c.putAt("one", root, page, nil, blocked.generation)
+	c.putAt("one", child, page, nil, gen)
+	if entry := c.get("one"); entry.retryOrder != 0 || entry.view().next != child || len(c.get("other").pages) != 1 {
+		t.Fatal("不同分享或不同代次的分页相互干扰")
+	}
+}
+
+func TestEpisodeFillShareRevalidateDeferredDelivery(t *testing.T) {
+	s, _, hits, _ := fillShareFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cid") != "0" || r.URL.Query().Get("offset") != "0" {
+			t.Error("交付前必须重新核对根目录首页")
+		}
+		fillSnap(w, 2)
+	})
+	f := s.share115
+	a, err := f.accounts.CloudDownloadPrimary("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := p115.ParseShareURL(fillShareInputs("全集").ShareCandidates[0].ShareURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fillCacheKey(a, info)
+	file := p115.ShareFile{ID: "101", Name: "Show.S01E01.mkv", Size: 2097152}
+	f.cache.put(key, generationSnapshotPageKey{CID: "0"}, &p115.SharePage{Count: 2, Files: []p115.ShareFile{file}}, nil)
+	item := model.EpisodeFillItem{EpisodeKey: model.EpisodeKey{Season: 1, Episode: 1}, CandidateID: fillLeafID(key, fillShareLeaf{ShareFile: file, parent: "0"})}
+	f.cache.put(key, generationSnapshotPageKey{CID: "0", Offset: 1}, nil, p115.ErrShareUnderReview)
+	leaves, err := f.resolveLeaves(context.Background(), a, info, 72505, []model.EpisodeFillItem{item})
+	if err != nil || hits.Load() != 1 || len(leaves) != 0 {
+		t.Fatal("旧计划不应直接交付已作废的首页文件", err, hits.Load(), len(leaves))
+	}
+}
+
+func TestEpisodeFillShareProbeAfterTwoSkips(t *testing.T) {
+	for _, status := range []int{200, 429} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			s, _, hits, _ := fillShareFixture(t, 1, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("share_code") {
+				case "code0":
+					fmt.Fprint(w, `{"state":false,"error":"分享已取消"}`)
+				case "code1":
+					fmt.Fprint(w, `{"state":false,"error":"分享正在审核中"}`)
+				case "code2":
+					if status != http.StatusOK {
+						w.WriteHeader(status)
+						return
+					}
+					fillSnap(w, 1)
+				default:
+					t.Error("超出分享检查预算")
+				}
+			})
+			p := fillSharePlan(t, s, fillShareInputs("全集", "全集", "全集", "全集"), true)
+			if hits.Load() != 3 || p.Summary.ProbeRequestsUsed != 3 {
+				t.Fatal(hits.Load(), p.Summary)
+			}
+			if status == http.StatusOK {
+				if len(p.Episodes) != 1 || len(p.ProbeCandidates) != 0 || !strings.Contains(p.ProbeNotice, "已失效") || !strings.Contains(p.ProbeNotice, "审核中") {
+					t.Fatal(p.Summary, p.ProbeNotice)
+				}
+			} else if !strings.Contains(p.ProbeNotice, "限流") || strings.Contains(p.ProbeNotice, "跳过") || len(p.ProbeCandidates) != 3 {
+				t.Fatal(p.Summary, p.ProbeNotice)
 			}
 		})
 	}
@@ -299,11 +512,11 @@ func TestEpisodeFillShareImmutableCache(t *testing.T) {
 	if v := f.cache.get(key); !v.expired || len(v.pages) != 0 {
 		t.Fatal(v)
 	}
-	for i := 0; i < 256; i++ {
+	for i := 0; i < fillShareCacheLimit; i++ {
 		f.cache.put(fmt.Sprint(i), k, page, nil)
 	}
 	page.Files[0].Name = "changed"
-	if len(f.cache.entries) != 256 || f.cache.get(key).expired || f.cache.get("0").pages[k].Files[0].Name != "original" {
+	if len(f.cache.entries) != 512 || f.cache.get(key).expired || f.cache.get("0").pages[k].Files[0].Name != "original" {
 		t.Fatal("未淘汰或引用了可变页")
 	}
 }

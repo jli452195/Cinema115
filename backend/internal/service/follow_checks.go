@@ -77,17 +77,26 @@ func (s *FollowService) EvaluateFollow(ctx context.Context, job model.FollowChec
 		if season.Number <= 0 {
 			continue
 		}
+		// 未定档的占位季没有可核对的分集，也不能据此认定全剧已追完。
+		if isUndatedSeasonPlaceholder(season) {
+			allAired = false
+			unknownDates = true
+			continue
+		}
 		regular++
 		// 尚未开播的新季不影响当前追平，也不拉取空的季资料。
-		if date, err := time.Parse("2006-01-02", season.Date); err == nil && date.Format("2006-01-02") > today {
+		if isFutureSeason(season, today) {
 			allAired = false
 			continue
+		}
+		if season.EpisodeCount < 1 {
+			return p, ErrFollowMetadata
 		}
 		schedule, err := schedules.Schedule(ctx, job.TMDBID, season.Number)
 		if err != nil {
 			return p, fmt.Errorf("读取追更季进度: %w", err)
 		}
-		if schedule == nil || schedule.Number != season.Number || schedule.CacheStale || season.EpisodeCount < 1 || len(schedule.Episodes) != season.EpisodeCount {
+		if schedule == nil || schedule.Number != season.Number || schedule.CacheStale || len(schedule.Episodes) != season.EpisodeCount {
 			return p, ErrFollowMetadata
 		}
 		for _, episode := range schedule.Episodes {

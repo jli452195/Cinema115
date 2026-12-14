@@ -75,6 +75,13 @@ function handleStrategyChange(value: string) {
   props.controller.setStrategy(value as EpisodeFillStrategy)
 }
 
+function formatProbeMeta(item: { specs?: string[]; size?: string; reason?: string }) {
+  return [...(item.specs || []), item.size, item.reason]
+    .map(value => (value || '').trim())
+    .filter(Boolean)
+    .join(' · ')
+}
+
 function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
   if (props.controller.applying.value || props.controller.pendingApply.value) return
   if ((event.target as Element).closest('input, label, button, a')) return
@@ -176,11 +183,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
             <li v-for="item in probeCandidates" :key="item.id">
               <div class="ef-probe-item-main">
                 <span class="ef-probe-item-title" :title="item.title">{{ item.title || item.shareUrl }}</span>
-                <span class="ef-probe-item-meta">
-                  <template v-if="item.specs?.length">{{ item.specs.join(' · ') }}</template>
-                  <template v-if="item.size">{{ item.specs?.length ? ' · ' : '' }}{{ item.size }}</template>
-                  <template v-if="item.reason"> · {{ item.reason }}</template>
-                </span>
+                <span v-if="formatProbeMeta(item)" class="ef-probe-item-meta">{{ formatProbeMeta(item) }}</span>
               </div>
               <button
                 type="button"

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path"
 	"regexp"
 	"slices"
@@ -57,7 +58,7 @@ func (s *EpisodeFillService) Probe(ctx context.Context, id int, in EpisodeFillPr
 
 func (s *EpisodeFillService) planWithProbe(ctx context.Context, id int, in EpisodeFillProbeInput) (EpisodeFillPlan, error) {
 	if in.Source != fillSourceShare || in.MaxLinks < 0 || in.MaxRequests < 0 || len(in.ProbeIDs) > 500 {
-		return EpisodeFillPlan{}, fillError("invalid_request", "请检查分享探测来源和请求预算")
+		return EpisodeFillPlan{}, fillError("invalid_request", "请核对分享来源和检查次数上限")
 	}
 	if in.MaxLinks == 0 || in.MaxLinks > 3 {
 		in.MaxLinks = 3
@@ -68,11 +69,11 @@ func (s *EpisodeFillService) planWithProbe(ctx context.Context, id int, in Episo
 	p, err := s.plan(ctx, id, in.EpisodeFillInput, &in)
 	switch {
 	case err != nil:
-		s.fillLog(p.PlanID, "ERROR", "TMDB %d 的分享探测未完成", id)
+		s.fillLog(p.PlanID, "ERROR", "TMDB %d 的分享检查未完成", id)
 	case in.problem != "":
-		s.fillLog(p.PlanID, "WARNING", "TMDB %d 分享探测请求 %d 次，%s", id, p.Summary.ProbeRequestsUsed, in.problem)
+		s.fillLog(p.PlanID, "WARNING", "TMDB %d 检查分享时请求 115 共 %d 次，%s", id, p.Summary.ProbeRequestsUsed, in.problem)
 	case p.Summary.ProbeRequestsUsed > 0:
-		s.fillLog(p.PlanID, "INFO", "TMDB %d 分享探测请求 %d 次，可补 %d 集，涉及 %d 条分享", id, p.Summary.ProbeRequestsUsed, len(p.Episodes), p.Summary.SourceShareCount)
+		s.fillLog(p.PlanID, "INFO", "TMDB %d 检查分享时请求 115 共 %d 次，可补 %d 集，涉及 %d 条分享。%s", id, p.Summary.ProbeRequestsUsed, len(p.Episodes), p.Summary.SourceShareCount, p.ProbeNotice)
 	}
 	return p, err
 }
@@ -81,6 +82,7 @@ type fillSharePost struct {
 	input           EpisodeFillShareCandidate
 	share           *p115.ShareInfo
 	cacheKey        string
+	retryOrder      uint64
 	possible        []model.EpisodeKey
 	declared        bool
 	titleOnly       bool
@@ -121,7 +123,7 @@ func parseFillSharePost(c EpisodeFillShareCandidate, a P115Account, target Media
 	}
 	raw := fillShortRange.ReplaceAllString(strings.TrimSpace(c.Title+" "+c.Episode), "${1}-E${2}")
 	decision := MatchResource(target, missing, ResourceCandidate{Title: raw})
-	// 纯片名只能供管理员按需探测。不能放宽 MatchResource，也不能由帖子直接声明单集。
+	// 纯片名只能供管理员按需检查。不能放宽 MatchResource，也不能由帖子直接声明单集。
 	if !decision.Matched {
 		parsed := decision.Parsed
 		title := normalizeResourceTitle(parsed.Title)
@@ -163,7 +165,7 @@ func parseFillSharePost(c EpisodeFillShareCandidate, a P115Account, target Media
 	post.score = engine.Evaluate(mediaQualityFilename("", c.Title+" "+strings.Join(c.Specs, " ")+" "+strings.Join(c.Versions, " ")+".mkv", "filename").Candidate).Score
 	if post.titleOnly {
 		post.priority--
-		post.reason = "片名一致但未标年份，需探测核验目录与文件名"
+		post.reason = "片名一致但未标年份，需核对目录和文件名"
 		return post
 	}
 	coords := mediafacts.ParseStandardCoordinates(raw)
@@ -228,7 +230,7 @@ func fillPathIdentity(file fillShareLeaf, target MediaIdentity) (accepted, verif
 
 func (p *fillSharePost) picks(entry fillShareEntry, target MediaIdentity, wanted map[model.EpisodeKey]bool, engine *mediaquality.Engine, memo map[fillShareLeaf]EpisodeFillPick) ([]EpisodeFillPick, fillShareView) {
 	view := entry.view()
-	if entry.expired {
+	if entry.expired || entry.retryOrder != 0 {
 		return nil, view
 	}
 	if len(entry.pages) == 0 && p.declared {
@@ -239,7 +241,7 @@ func (p *fillSharePost) picks(entry fillShareEntry, target MediaIdentity, wanted
 	}
 	var picks []EpisodeFillPick
 	for _, file := range view.leaves {
-		// 同一探测轮的旧页只检查可达性，不反复解析和评分。缓存不跨链接、策略或任务。
+		// 本轮已读的页只检查可达性，不反复解析和评分。缓存不跨链接、策略或任务。
 		if pick, ok := memo[file]; ok {
 			if pick.CandidateID != "" {
 				picks = append(picks, pick)
@@ -279,21 +281,63 @@ func (p *fillSharePost) picks(entry fillShareEntry, target MediaIdentity, wanted
 	return picks, view
 }
 
+type skippedShareLinks struct {
+	expired, review, pending int
+}
+
+// 仅跳过 115 明确指出该分享暂时或永久不可用的情况。账号、限流及未知错误必须停止整轮检查。
+func (s *skippedShareLinks) add(err error) bool {
+	switch {
+	case !p115.CloudRequestRetryAt(err).IsZero() || errors.Is(err, p115.ErrShareThrottled):
+		return false
+	case errors.Is(err, p115.ErrShareExpired):
+		s.expired++
+	case errors.Is(err, p115.ErrShareUnderReview):
+		s.review++
+	case errors.Is(err, p115.ErrShareSnapshotPending):
+		s.pending++
+	default:
+		return false
+	}
+	return true
+}
+
+func (s skippedShareLinks) notice() string {
+	var reasons []string
+	if s.expired > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 条已失效的分享", s.expired))
+	}
+	if s.review > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 条审核中的分享", s.review))
+	}
+	if s.pending > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 条正在生成快照的分享", s.pending))
+	}
+	return "已跳过 " + strings.Join(reasons, "、")
+}
+
 func shareProbeNotice(err error) string {
 	var changed *EpisodeFillError
+	var upstream *p115.HTTPError
 	switch {
 	case errors.As(err, &changed):
 		return changed.Message
-	case errors.Is(err, p115.ErrShareExpired):
-		return "分享已取消或已失效，已停止探测"
-	case errors.Is(err, p115.ErrShareUnderReview):
-		return "分享正在审核中，已停止探测"
-	case errors.Is(err, p115.ErrShareSnapshotPending):
-		return "115 正在生成快照，请稍后探测"
 	case !p115.CloudRequestRetryAt(err).IsZero() || errors.Is(err, p115.ErrShareThrottled):
-		return "115 正在限流或冷却，已停止探测，请稍后重试"
+		return "115 正在限流或冷却，已停止检查，请稍后重试"
+	case errors.Is(err, p115.ErrShareLoginRequired) || errors.As(err, &upstream) && upstream.Status == http.StatusUnauthorized:
+		return "115 主账号登录已失效，请重新登录后再检查"
+	case errors.Is(err, context.Canceled):
+		return "检查已取消，已保留核对过的结果"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "检查超时，已保留核对过的结果，请稍后重试"
+	case errors.Is(err, p115.ErrShareExpired):
+		return "分享已取消或已失效，请更换分享链接"
+	case errors.Is(err, p115.ErrShareUnderReview):
+		return "分享正在审核中，请稍后再检查"
+	case errors.Is(err, p115.ErrShareSnapshotPending):
+		return "115 正在生成分享快照，请稍后再检查"
 	default:
-		return "分享目录暂时无法核验，已保留已读取的结果"
+		return "暂时无法读取分享目录，已停止检查并保留已有结果"
 	}
 }
 
@@ -315,13 +359,21 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			return err
 		}
 		post := parseFillSharePost(c, a, identity, refs, dates, engine)
-		if post == nil || f.cache.get(post.cacheKey).expired {
+		if post == nil {
 			p.Summary.IgnoredCandidateCount++
 			continue
 		}
+		entry := f.cache.get(post.cacheKey)
+		if entry.expired {
+			p.Summary.IgnoredCandidateCount++
+			continue
+		}
+		if probe != nil && len(probe.ProbeIDs) == 0 {
+			post.retryOrder = entry.retryOrder
+		}
 		if prev := seen[post.cacheKey]; prev != nil {
 			if !slices.Equal(prev.possible, post.possible) || prev.declared != post.declared {
-				// 对同一链接的不同声明只探测一次，不能凭其中一个标题直接投递。
+				// 对同一链接的不同声明只检查一次，不能凭其中一个标题直接投递。
 				prev.declared = false
 				prev.possible = ordered
 				prev.reason = "同一链接的季集声明不一致，需核对分享文件"
@@ -333,6 +385,10 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		posts = append(posts, post)
 	}
 	slices.SortFunc(posts, func(x, y *fillSharePost) int {
+		// 批量检查先看未尝试的分享，再从最早遇到审核或快照等待的分享开始重试。
+		if x.retryOrder != y.retryOrder {
+			return cmp.Compare(x.retryOrder, y.retryOrder)
+		}
 		if x.priority != y.priority {
 			return cmp.Compare(y.priority, x.priority)
 		}
@@ -347,6 +403,8 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 	covered := make(map[model.EpisodeKey]int)
 	pending := make(map[string]fillShareView)
 	byPost := make(map[string][]EpisodeFillPick)
+	skippedThisRound := make(map[string]bool)
+	var skippedLinks skippedShareLinks
 	uid := p115.CookieUserID(a.Cookie)
 	total := 0
 	refresh := func(post *fillSharePost, memo map[fillShareLeaf]EpisodeFillPick) {
@@ -359,6 +417,10 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		}
 		entry := f.cache.get(post.cacheKey)
 		picks, view := post.picks(entry, identity, wanted, engine, memo)
+		if skippedThisRound[post.cacheKey] {
+			// 后续页出现审核或快照未就绪时，本轮也不使用该链接先前读到的文件。
+			picks = nil
+		}
 		if root := entry.pages[generationSnapshotPageKey{CID: "0"}]; root != nil && root.OwnerID != "" {
 			for i := range picks {
 				if !picks[i].TransferSupported {
@@ -410,7 +472,7 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 	}
 	current := rank()
 	canConsolidate := func(post *fillSharePost) bool {
-		return current.Summary.SourceShareCount >= 4 && post.collection
+		return current.Summary.SourceShareCount >= 4 && post.collection && !skippedThisRound[post.cacheKey]
 	}
 	fillsGap := func(post *fillSharePost) bool {
 		if len(current.Uncovered) == 0 {
@@ -446,11 +508,11 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			if p.ProbeNotice != "" || links >= probe.MaxLinks || p.Summary.ProbeRequestsUsed >= probe.MaxRequests {
 				break
 			}
-			if pending[post.cacheKey].next.CID == "" || len(allowed) > 0 && !allowed[post.share.URL] || !shouldProbe(post) {
+			if skippedThisRound[post.cacheKey] || pending[post.cacheKey].next.CID == "" || len(allowed) > 0 && !allowed[post.share.URL] || !shouldProbe(post) {
 				continue
 			}
 			if a.ID == "" || a.UID == "" || a.Cookie == "" {
-				p.ProbeNotice = "请先登录明确配置的 115 主账号"
+				p.ProbeNotice = "请先配置并登录 115 主账号"
 				probe.problem = p.ProbeNotice
 				break
 			}
@@ -463,11 +525,21 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 				}
 				used, e := f.fetchPage(ctx, a, post.share, next)
 				p.Summary.ProbeRequestsUsed += used
+				if canceled := ctx.Err(); canceled != nil {
+					e = canceled
+				}
+				if e != nil {
+					if skippedLinks.add(e) {
+						skippedThisRound[post.cacheKey] = true
+						post.reason = shareProbeNotice(e)
+					} else {
+						p.ProbeNotice = shareProbeNotice(e)
+						probe.problem = p.ProbeNotice
+					}
+				}
 				refresh(post, memo)
 				current = rank()
 				if e != nil {
-					p.ProbeNotice = shareProbeNotice(e)
-					probe.problem = p.ProbeNotice
 					break
 				}
 			}
@@ -485,15 +557,20 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		if view.next.CID != "" {
 			p.ProbeCandidates = append(p.ProbeCandidates, post.pending())
 			if canConsolidate(post) {
-				p.ProbeRecommendation = fmt.Sprintf("当前所选剧集分散在 %d 条分享中。探测疑似合集，有机会减少分享核验和转存请求。", p.Summary.SourceShareCount)
+				p.ProbeRecommendation = fmt.Sprintf("所选剧集分散在 %d 条分享中。检查可能包含整季的分享，有机会减少核对和转存次数。", p.Summary.SourceShareCount)
 			}
 		} else if view.incomplete && p.ProbeNotice == "" {
 			p.ProbeNotice = "部分分享超出目录层数或分页限制，未自动选择未核验的文件"
 		}
 	}
 	p.Summary.ProbePendingCount = len(p.ProbeCandidates)
-	if probe != nil && p.ProbeNotice == "" && p.Summary.ProbePendingCount > 0 {
-		p.ProbeNotice = fmt.Sprintf("本轮已使用 %d 次目录请求，仍有分享可继续探测", p.Summary.ProbeRequestsUsed)
+	if probe != nil && probe.problem == "" {
+		if p.ProbeNotice == "" && p.Summary.ProbePendingCount > 0 {
+			p.ProbeNotice = fmt.Sprintf("还有 %d 条分享可继续检查。", p.Summary.ProbePendingCount)
+		}
+		if len(skippedThisRound) > 0 {
+			p.ProbeNotice = skippedLinks.notice() + "。" + p.ProbeNotice
+		}
 	}
 	for i := range p.Episodes {
 		item := &p.Episodes[i]

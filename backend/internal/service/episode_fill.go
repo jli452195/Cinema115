@@ -287,11 +287,18 @@ func (s *EpisodeFillService) plan(ctx context.Context, id int, in EpisodeFillInp
 	scope := s.libraryScope()
 	dates := make(map[model.EpisodeKey]string)
 	identity, missing, _, err := s.matcher.mediaSnapshot(ctx, "tv", id, dates)
+	if scope != s.libraryScope() {
+		return p, fillError("invalid_request", "Emby 媒体库范围已变化，请刷新后重试")
+	}
+	if err != nil {
+		reason := "剧集缺集信息暂时不可用"
+		if issue, ok := err.(mediaSnapshotIssue); ok {
+			reason = string(issue)
+		}
+		return p, fillError("invalid_request", reason+"，请刷新后重试")
+	}
 	if identity.Numbering != nil && identity.Numbering.GroupID != "" && len(missing) == 0 {
 		return p, fillError("unsupported_numbering", "自定义季集方案暂不支持自动补集")
-	}
-	if err != nil || scope != s.libraryScope() {
-		return p, fillError("invalid_request", "TMDB 播出信息或 Emby 入库索引未就绪，请刷新后重试")
 	}
 	token, err := organizeToken()
 	if err != nil {

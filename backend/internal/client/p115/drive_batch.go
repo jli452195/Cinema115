@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 )
 
 // DriveMutationBatchLimit is our conservative chunk size, not an upstream limit.
@@ -68,7 +67,7 @@ func (c *ShareClient) renameEntries(ctx context.Context, entries []RenameTarget,
 	form := make(url.Values, len(entries))
 	for _, entry := range entries {
 		key := "files_new_name[" + entry.ID + "]"
-		if !validDriveID(entry.ID, false) || strings.TrimSpace(entry.Name) == "" || len([]rune(entry.Name)) > 200 || strings.ContainsAny(entry.Name, "/\\\x00\r\n") || form.Has(key) {
+		if !validDriveID(entry.ID, false) || !validRenameName(entry.Name) || form.Has(key) {
 			return nil, fmt.Errorf("批量重命名参数无效或文件编号重复")
 		}
 		form.Set(key, entry.Name)

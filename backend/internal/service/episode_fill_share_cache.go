@@ -13,13 +13,14 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/singleflight"
 	"strm115/backend/internal/client/p115"
 )
 
 const (
-	fillShareCacheLimit = 256
+	fillShareCacheLimit = 512
 	fillSharePageLimit  = 24
 	fillShareDepth      = 3
 )
@@ -105,12 +106,15 @@ type fillShareCache struct {
 	lru     list.List
 	entries map[string]*list.Element
 	flights singleflight.Group
+	seq     atomic.Uint64
 }
 
 type fillShareEntry struct {
-	key     string
-	expired bool
-	pages   map[generationSnapshotPageKey]*p115.SharePage
+	key        string
+	expired    bool
+	generation uint64
+	retryOrder uint64
+	pages      map[generationSnapshotPageKey]*p115.SharePage
 }
 
 func (c *fillShareCache) get(key string) fillShareEntry {
@@ -123,17 +127,22 @@ func (c *fillShareCache) get(key string) fillShareEntry {
 	return fillShareEntry{key: key}
 }
 
-// 页与文件切片发布后不再修改，读取者无需持锁扫描。未知结果、审核和限流都不缓存。
 func (c *fillShareCache) put(key string, k generationSnapshotPageKey, page *p115.SharePage, err error) {
+	c.putAt(key, k, page, err, c.seq.Load())
+}
+
+// 页与文件切片发布后不再修改，读取者无需持锁扫描。未知结果和限流不改变缓存。
+func (c *fillShareCache) putAt(key string, k generationSnapshotPageKey, page *p115.SharePage, err error, gen uint64) {
 	expired := errors.Is(err, p115.ErrShareExpired)
-	if !expired && (err != nil || page == nil || page.UnderReview || page.Offset != k.Offset || len(page.Files) > 100 || page.Count < k.Offset+len(page.Files) || len(page.Files) == 0 && page.Count > k.Offset) {
-		return
-	}
+	retry := errors.Is(err, p115.ErrShareUnderReview) || errors.Is(err, p115.ErrShareSnapshotPending) || page != nil && page.UnderReview
 	if k.CID == "" {
 		k.CID = "0"
 	}
 	var cp p115.SharePage
-	if !expired {
+	if !expired && !retry {
+		if err != nil || page == nil || page.Offset != k.Offset || len(page.Files) > 100 || page.Count < k.Offset+len(page.Files) || len(page.Files) == 0 && page.Count > k.Offset {
+			return
+		}
 		cp = *page
 		cp.Files = slices.Clone(page.Files)
 		for i, file := range cp.Files {
@@ -149,13 +158,32 @@ func (c *fillShareCache) put(key string, k generationSnapshotPageKey, page *p115
 		c.entries = make(map[string]*list.Element)
 	}
 	el := c.entries[key]
-	v := fillShareEntry{key: key, expired: expired}
-	if !expired {
-		if el != nil {
-			old := el.Value.(fillShareEntry)
-			if old.expired || old.pages[k] != nil || len(old.pages) >= fillSharePageLimit {
-				return
-			}
+	var old fillShareEntry
+	if el != nil {
+		old = el.Value.(fillShareEntry)
+		if old.expired {
+			return
+		}
+	}
+	v := fillShareEntry{key: key, expired: expired, generation: old.generation}
+	if retry || expired {
+		v.generation = c.seq.Add(1)
+		if !expired {
+			v.retryOrder = v.generation
+		}
+	} else {
+		// 仅比较该分享的作废代次。重新读取成功后也保留代次，拒绝更早发出的迟到响应。
+		if old.generation > gen {
+			return
+		}
+		// 旧的子页或后续分页不能解除暂不可用状态，必须先重新读取根目录首页。
+		if old.retryOrder != 0 && (k.CID != "0" || k.Offset != 0) {
+			return
+		}
+		if old.pages[k] != nil || len(old.pages) >= fillSharePageLimit {
+			return
+		}
+		if old.pages != nil {
 			v.pages = maps.Clone(old.pages)
 		} else {
 			v.pages = make(map[generationSnapshotPageKey]*p115.SharePage)
@@ -266,7 +294,7 @@ func (f *fillShareService) fetchPage(ctx context.Context, a P115Account, share *
 		if err == nil && page != nil && page.UnderReview {
 			err = p115.ErrShareUnderReview
 		}
-		f.cache.put(key, k, page, err)
+		f.cache.putAt(key, k, page, err, cached.generation)
 		if err == nil && f.cache.get(key).pages[k] == nil {
 			err = errors.New("分享分页不完整或超出缓存上限")
 		}
@@ -280,8 +308,8 @@ type fillShareObserver struct {
 	fill *fillShareService
 }
 
-func (o *fillShareObserver) observe(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string, page *p115.SharePage, err error) {
-	if share == nil || cookie == "" || (page == nil && !errors.Is(err, p115.ErrShareExpired)) {
+func (o *fillShareObserver) observe(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string, page *p115.SharePage, err error, gen uint64) {
+	if share == nil || cookie == "" {
 		return
 	}
 	cfg, _ := ctx.Value(automationContextKey{}).(AutomationSettings)
@@ -289,22 +317,25 @@ func (o *fillShareObserver) observe(ctx context.Context, share *p115.ShareInfo, 
 	if e != nil || cookie != a.Cookie {
 		return
 	}
-	o.fill.cache.put(fillCacheKey(a, share), generationSnapshotPageKey{CID: cid, Offset: offset}, page, err)
+	o.fill.cache.putAt(fillCacheKey(a, share), generationSnapshotPageKey{CID: cid, Offset: offset}, page, err, gen)
 }
 func (o *fillShareObserver) List(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
+	gen := o.fill.cache.seq.Load()
 	page, err := o.ShareClient.List(ctx, share, cid, offset, cookie)
-	o.observe(ctx, share, cid, offset, cookie, page, err)
+	o.observe(ctx, share, cid, offset, cookie, page, err, gen)
 	return page, err
 }
 func (o *fillShareObserver) ListForTransfer(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
+	gen := o.fill.cache.seq.Load()
 	page, err := o.ShareClient.ListForTransfer(ctx, share, cid, offset, cookie)
-	o.observe(ctx, share, cid, offset, cookie, page, err)
+	o.observe(ctx, share, cid, offset, cookie, page, err, gen)
 	return page, err
 }
 func (o *fillShareObserver) ReceiveShare(ctx context.Context, share *p115.ShareInfo, ids []string, cid, cookie string) error {
+	gen := o.fill.cache.seq.Load()
 	err := o.ShareClient.ReceiveShare(ctx, share, ids, cid, cookie)
 	if errors.Is(err, p115.ErrShareExpired) {
-		o.observe(ctx, share, "0", 0, cookie, nil, err)
+		o.observe(ctx, share, "0", 0, cookie, nil, err, gen)
 	}
 	return err
 }

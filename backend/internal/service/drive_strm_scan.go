@@ -71,15 +71,23 @@ type driveSTRMScan struct {
 	lastLog           time.Time
 }
 
-func driveSTRMOutputPath(relative string, video bool) string {
+func driveSTRMDirectoryPath(relative string) string {
 	parts := strings.Split(relative, "/")
 	for i := range parts {
 		parts[i] = safeSTRMName(parts[i])
 	}
-	if video {
-		parts[len(parts)-1] = safeSTRMName(strings.TrimSuffix(path.Base(relative), path.Ext(relative))) + ".strm"
-	}
 	return strings.Join(parts, "/")
+}
+
+func driveSTRMOutputPath(relative string, video bool) string {
+	parent, base := path.Split(relative)
+	if parent != "" {
+		parent = driveSTRMDirectoryPath(strings.TrimSuffix(parent, "/")) + "/"
+	}
+	if video {
+		return parent + safeSTRMName(strings.TrimSuffix(base, path.Ext(base))) + ".strm"
+	}
+	return parent + safeSTRMFileName(base)
 }
 
 func (r *driveSTRMScan) failure(err error) {
@@ -182,7 +190,12 @@ func (r *driveSTRMScan) consume(ctx context.Context, entries []p115.DriveTreeEnt
 			if !entry.Directory && !video && !r.metadata[ext] {
 				continue
 			}
-			relative := driveSTRMOutputPath(entry.RelativePath, video)
+			var relative string
+			if entry.Directory {
+				relative = driveSTRMDirectoryPath(entry.RelativePath)
+			} else {
+				relative = driveSTRMOutputPath(entry.RelativePath, video)
+			}
 			key := strings.ToLower(relative)
 			parent := strings.ToLower(path.Dir(relative))
 			if owner := r.claimed[parent].id; r.blocked[entry.ParentCID] || owner != "" && owner != entry.ParentCID {
@@ -387,7 +400,7 @@ func (s *DriveSTRMService) scan(ctx context.Context, value model.DriveSTRM) (mod
 				continue
 			}
 			relative := strings.TrimPrefix(current.Path, prefix)
-			if treeRepair && driveSTRMOutputPath(relative, false) != known[cid].Path {
+			if treeRepair && driveSTRMDirectoryPath(relative) != known[cid].Path {
 				// A renamed old directory cannot stand in for a new directory
 				// that now occupies its former path in the exported tree.
 				scopes = []scope{{value.SourceCID, ""}}
@@ -397,7 +410,7 @@ func (s *DriveSTRMService) scan(ctx context.Context, value model.DriveSTRM) (mod
 		}
 		paths := make([]string, 0, len(scopes))
 		for _, scope := range scopes {
-			paths = append(paths, driveSTRMOutputPath(scope.relative, false))
+			paths = append(paths, driveSTRMDirectoryPath(scope.relative))
 		}
 		owners, err := s.Store.ListDriveSTRMFilesByPaths(ctx, value.ID, paths)
 		if err != nil {
@@ -413,7 +426,7 @@ func (s *DriveSTRMService) scan(ctx context.Context, value model.DriveSTRM) (mod
 			}
 		}
 		for _, candidate := range scopes {
-			if owner, exists := byPath[strings.ToLower(driveSTRMOutputPath(candidate.relative, false))]; exists && owner != candidate.cid {
+			if owner, exists := byPath[strings.ToLower(driveSTRMDirectoryPath(candidate.relative))]; exists && owner != candidate.cid {
 				// A scope may have moved into another sanitized directory.
 				// Recheck the tree together rather than mixing their files.
 				scopes = []scope{{value.SourceCID, ""}}
@@ -477,7 +490,7 @@ func (s *DriveSTRMService) scan(ctx context.Context, value model.DriveSTRM) (mod
 				return err
 			}
 			for _, entry := range entries {
-				if !entry.Directory || r.claimed[strings.ToLower(driveSTRMOutputPath(entry.RelativePath, false))].id != entry.ID {
+				if !entry.Directory || r.claimed[strings.ToLower(driveSTRMDirectoryPath(entry.RelativePath))].id != entry.ID {
 					continue
 				}
 				if err := walk(entry.ID, entry.RelativePath, depth+1); err != nil {

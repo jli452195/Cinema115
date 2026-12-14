@@ -4,8 +4,41 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestRenameUTF8CharacterLimit(t *testing.T) {
+	posted := make(chan string, 12)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/files/batch_rename" {
+			t.Error("重命名请求地址或方法错误")
+		}
+		posted <- r.PostFormValue("files_new_name[123]")
+		_, _ = w.Write([]byte(`{"state":true}`))
+	}))
+	defer server.Close()
+	client := newTestShareClient()
+	client.WebURL = server.URL
+	ctx := context.Background()
+	for _, rename := range []func(string) error{
+		func(name string) error { return client.RenameEntry(ctx, "123", name, "cookie") },
+		func(name string) error {
+			return client.RenameEntries(ctx, []RenameTarget{{"456", "other.mkv"}, {"123", name}}, "cookie")
+		},
+	} {
+		for _, name := range []string{strings.Repeat("a", 216) + ".mkv", strings.Repeat("b", 240), strings.Repeat("剧", 255)} {
+			if err := rename(name); err != nil || len(posted) != 1 || <-posted != name {
+				t.Fatalf("合法文件名没有原样发送，字节数 %d，错误 %v", len(name), err)
+			}
+		}
+		for _, name := range []string{strings.Repeat("a", 256), strings.Repeat("剧", 256), "bad\xff.mkv"} {
+			if err := rename(name); err == nil || len(posted) != 0 {
+				t.Fatal("非法文件名必须在发起请求前拒绝")
+			}
+		}
+	}
+}
 
 func TestRenameEntryFormAndNoWriteRetries(t *testing.T) {
 	calls := 0

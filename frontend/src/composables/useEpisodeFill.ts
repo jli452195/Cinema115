@@ -252,10 +252,16 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       selectedKeys.value = new Set(nextPlan.episodes.map(item => episodeKey(item.season, item.episode)))
       const used = nextPlan.summary.probeRequestsUsed || 0
       const covered = nextPlan.summary.selectedCount
-      toast.success(
-        nextPlan.probeNotice || `已核对完成（消耗 ${used} 次 115 请求），当前可补 ${covered} / ${nextPlan.summary.missingTotal} 集。`,
-        { title: '115 分享核对完成' },
-      )
+      const notice = (nextPlan.probeNotice || '').trim()
+      // 后端仅在存在限流、超时、跳过、超层或需续查等提醒时返回 probeNotice，统一走 warning 避免误报成功。
+      if (notice) {
+        toast.warning(notice, { title: '115 分享核对提醒' })
+      } else {
+        toast.success(
+          `已核对完成（消耗 ${used} 次 115 请求），当前可补 ${covered} / ${nextPlan.summary.missingTotal} 集。`,
+          { title: '115 分享核对完成' },
+        )
+      }
     } catch (error) {
       if (signal.aborted || revision !== planRevision || isEpisodeFillAbortError(error)) return
       if (getEpisodeFillErrorStatus(error) === 401) clearPortalSession(options.token)

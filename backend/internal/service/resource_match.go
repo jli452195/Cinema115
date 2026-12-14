@@ -17,6 +17,14 @@ import (
 
 var ErrResourceMatchUnavailable = errors.New("缺集信息暂时不可用")
 
+// 仅包含可展示的本地提示和季号，不拼接外部请求或存储错误。
+type mediaSnapshotIssue string
+
+func (e mediaSnapshotIssue) Error() string {
+	return ErrResourceMatchUnavailable.Error() + ": " + string(e)
+}
+func (e mediaSnapshotIssue) Unwrap() error { return ErrResourceMatchUnavailable }
+
 type ResourceMatchMetadata interface {
 	Details(context.Context, string, int) (*tmdb.Detail, error)
 	Schedule(context.Context, int, int) (*tmdb.Schedule, error)
@@ -365,6 +373,15 @@ func episodeLabel(season, episode int) string {
 	return fmt.Sprintf("S%02dE%02d", season, episode)
 }
 
+func isUndatedSeasonPlaceholder(season tmdb.SeasonSummary) bool {
+	return season.EpisodeCount == 0 && strings.TrimSpace(season.Date) == ""
+}
+
+func isFutureSeason(season tmdb.SeasonSummary, today string) bool {
+	_, err := time.Parse("2006-01-02", season.Date)
+	return season.EpisodeCount >= 0 && err == nil && season.Date > today
+}
+
 func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, id int, dates ...map[model.EpisodeKey]string) (MediaIdentity, []EpisodeRef, bool, error) {
 	if s == nil || s.Metadata == nil || s.Library == nil || (kind != "movie" && kind != "tv") || id < 1 {
 		return MediaIdentity{}, nil, false, ErrResourceMatchUnavailable
@@ -379,7 +396,7 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 	}
 	detail, err := s.Metadata.Details(ctx, kind, id)
 	if err != nil || detail == nil || detail.ID != id || detail.Kind != kind || detail.Title == "" || detail.CacheStale {
-		return MediaIdentity{}, nil, false, fmt.Errorf("%w: TMDB 影视详情未就绪", ErrResourceMatchUnavailable)
+		return MediaIdentity{}, nil, false, mediaSnapshotIssue("TMDB 影视详情未就绪")
 	}
 	target := MediaIdentity{Kind: kind, TMDBID: id, Title: detail.Title, OriginalTitle: detail.OriginalTitle}
 	target.Numbering = detail.Numbering
@@ -388,7 +405,7 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 	}
 	matches, err := s.Library.Matches(ctx, []model.EmbyMatch{{Kind: kind, TMDB: strconv.Itoa(id)}}, true)
 	if err != nil || len(matches) != 1 || (matches[0].State != "present" && matches[0].State != "absent") {
-		return target, nil, false, fmt.Errorf("%w: Emby 入库索引未就绪", ErrResourceMatchUnavailable)
+		return target, nil, false, mediaSnapshotIssue("Emby 入库索引未就绪")
 	}
 	if kind == "movie" {
 		return target, []EpisodeRef{}, matches[0].State == "absent", nil
@@ -415,24 +432,24 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 	seen := make(map[[2]int]bool)
 	regularSeasons := 0
 	for _, season := range detail.Seasons {
-		if season.Number <= 0 {
+		if season.Number <= 0 || isUndatedSeasonPlaceholder(season) {
 			continue
 		}
 		regularSeasons++
-		if date, parseErr := time.Parse("2006-01-02", season.Date); parseErr == nil && date.Format("2006-01-02") > today {
+		if isFutureSeason(season, today) {
 			continue
 		}
 		if season.EpisodeCount < 1 {
-			return target, nil, false, fmt.Errorf("%w: 第 %d 季分集数量无效", ErrResourceMatchUnavailable, season.Number)
+			return target, nil, false, mediaSnapshotIssue(fmt.Sprintf("TMDB 第 %d 季分集数量无效", season.Number))
 		}
 		schedule, err := s.Metadata.Schedule(ctx, id, season.Number)
 		if err != nil || schedule == nil || schedule.Number != season.Number || schedule.CacheStale || len(schedule.Episodes) != season.EpisodeCount {
-			return target, nil, false, fmt.Errorf("%w: 第 %d 季播出信息未就绪", ErrResourceMatchUnavailable, season.Number)
+			return target, nil, false, mediaSnapshotIssue(fmt.Sprintf("TMDB 第 %d 季播出排期未就绪", season.Number))
 		}
 		for _, episode := range schedule.Episodes {
 			key := [2]int{season.Number, episode.Number}
 			if episode.Number <= 0 || seen[key] {
-				return target, nil, false, fmt.Errorf("%w: 第 %d 季分集编号无效", ErrResourceMatchUnavailable, season.Number)
+				return target, nil, false, mediaSnapshotIssue(fmt.Sprintf("TMDB 第 %d 季分集编号无效", season.Number))
 			}
 			seen[key] = true
 			if !validAiredDate(episode.Date, today) || owned[key] {
@@ -445,7 +462,7 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 		}
 	}
 	if regularSeasons == 0 {
-		return target, nil, false, fmt.Errorf("%w: TMDB 正片季信息未就绪", ErrResourceMatchUnavailable)
+		return target, nil, false, mediaSnapshotIssue("TMDB 正片季信息未就绪")
 	}
 	sort.Slice(missing, func(i, j int) bool {
 		return episodePosition(missing[i].Season, missing[i].Episode) < episodePosition(missing[j].Season, missing[j].Episode)

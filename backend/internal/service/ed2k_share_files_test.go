@@ -5,12 +5,34 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/strm"
 )
+
+func TestED2KShareLegacyFileDirectoryName(t *testing.T) {
+	claim := strm.ED2K{Name: strings.Repeat("剧", 80) + ".mkv", Hash: strings.Repeat("a", 32)}
+	legacy := p115.DriveDirectory{CID: "23", ParentCID: "17", Name: strings.Repeat("剧", 48) + " - " + claim.Hash}
+	if err := verifyED2KShareDirectory(legacy, "23", "17", ed2kShareFileDirectoryName(claim)); err != nil {
+		t.Fatal("旧任务重启后应能核验原目录", err)
+	}
+	claim.Name = strings.Repeat("𠮷", 80) + ".mp4"
+	if got := ed2kShareFileDirectoryName(claim); len(got) > 255 || got != strings.Repeat("𠮷", 48)+" - "+claim.Hash {
+		t.Fatal(got)
+	}
+	for stem, want := range map[string]string{
+		"CON": "_CON", "lpt0.en": "_lpt0.en", "com9": "_com9",
+		"CONIN$": "CONIN$", "conout$.en": "conout$.en", "COM¹": "COM¹", "lpt³": "lpt³", "CON .en": "CON .en",
+	} {
+		claim.Name = stem + ".mkv"
+		if got := ed2kShareFileDirectoryName(claim); got != want+" - "+claim.Hash {
+			t.Fatalf("旧目录保留名规则发生变化，输入 %q，结果 %q", stem, got)
+		}
+	}
+}
 
 func TestED2KShareDirectoryReadsRetainRateLimitDeferral(t *testing.T) {
 	until := time.Now().Add(time.Minute)

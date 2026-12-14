@@ -63,6 +63,72 @@ func assertFillError(t *testing.T, err error, code string) {
 	}
 }
 
+func TestEpisodeFillUndatedPlaceholder(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := fillFixture(t)
+	metadata, library := victoriaFixture(t)
+	s.matcher = NewResourceMatchService(metadata, library)
+	in := EpisodeFillInput{Candidates: []EpisodeFillCandidate{
+		fillCandidate(1, "Victoria.S01E09.mkv", "web"),
+		fillCandidate(2, "Victoria.S02E01.mkv", "web"),
+	}}
+	p, err := s.Plan(ctx, 302519, in)
+	if err != nil || p.Summary.MissingTotal != 1 || len(p.Episodes) != 1 || p.Episodes[0].Season != 1 || p.Episodes[0].Episode != 9 {
+		t.Fatal(p.Summary, err)
+	}
+	job, err := s.Apply(ctx, 302519, EpisodeFillSelection{PlanID: p.PlanID, RequestID: "victoria-302519"})
+	if err != nil || len(job.Items) != 1 || job.Items[0].EpisodeKey != p.Episodes[0].EpisodeKey {
+		t.Fatal(job, err)
+	}
+}
+
+type fillBrokenNumbering struct{ *resourceMetadataFake }
+
+func (m fillBrokenNumbering) PinNumbering(ctx context.Context, id int) (context.Context, error) {
+	return ctx, errors.New("https://private.example/?token=secret")
+}
+
+func TestEpisodeFillSnapshotMessages(t *testing.T) {
+	s, metadata, library := fillFixture(t, 1)
+	check := func(reason string) {
+		t.Helper()
+		_, err := s.Plan(context.Background(), 72505, EpisodeFillInput{})
+		assertFillError(t, err, "invalid_request")
+		if err.Error() != reason+"，请刷新后重试" {
+			t.Fatalf("提示不符，期望 %s，实际 %v", reason, err)
+		}
+	}
+	metadata.detail.CacheStale = true
+	check("TMDB 影视详情未就绪")
+	metadata.detail.CacheStale = false
+	library.match.State = "unknown"
+	check("Emby 入库索引未就绪")
+	library.match.State = "present"
+	metadata.schedules[1].Episodes = nil
+	check("TMDB 第 1 季播出排期未就绪")
+	metadata.detail.Seasons[0] = tmdb.SeasonSummary{Number: 1, Date: "2020-01-01"}
+	check("TMDB 第 1 季分集数量无效")
+	s.matcher.Metadata = fillBrokenNumbering{metadata}
+	check("剧集缺集信息暂时不可用")
+}
+
+func TestEpisodeFillEmbyScopeChanged(t *testing.T) {
+	s, metadata, _ := fillFixture(t, 1)
+	f := newEmbyFixture(t)
+	f.sync(t)
+	s.matcher.Library = f.service
+	metadata.onSchedule = func(int) {
+		f.service.mu.Lock()
+		defer f.service.mu.Unlock()
+		f.service.config.LibraryIDs = []string{"other"}
+	}
+	_, err := s.Plan(context.Background(), 72505, EpisodeFillInput{})
+	assertFillError(t, err, "invalid_request")
+	if !strings.Contains(err.Error(), "Emby 媒体库范围已变化") {
+		t.Fatal(err)
+	}
+}
+
 func TestEpisodeFillStrategiesAndMissing(t *testing.T) {
 	s, m, l := fillFixture(t, 7, 1)
 	l.match.Items = []model.EmbyItem{{Type: "Episode", Season: 1, Episode: 1, EndEpisode: 2}}
@@ -154,13 +220,14 @@ func TestEpisodeFillCollisionAndBatching(t *testing.T) {
 
 func TestEpisodeFillCollisionReassignsEarlierPick(t *testing.T) {
 	keys := []model.EpisodeKey{{Season: 1, Episode: 1}, {Season: 1, Episode: 2}}
-	long := strings.Repeat("a", 90)
+	// 不同视频扩展名映射到相同的 STRM 主干，仍需替换首选。
+	stem := strings.Repeat("a", 240)
 	pools := fillPools{
 		keys[0]: {
-			{EpisodeKey: keys[0], CandidateID: "a", FileName: long + ".S01E01.mkv", Score: 100},
+			{EpisodeKey: keys[0], CandidateID: "a", FileName: stem + ".mkv", Score: 100},
 			{EpisodeKey: keys[0], CandidateID: "b", FileName: "Other.S01E01.mkv", Score: 50},
 		},
-		keys[1]: {{EpisodeKey: keys[1], CandidateID: "c", FileName: long + ".S01E02.mp4", Score: 100}},
+		keys[1]: {{EpisodeKey: keys[1], CandidateID: "c", FileName: stem + ".mp4", Score: 100}},
 	}
 	p := EpisodeFillPlan{Strategy: fillConsistent}
 	p.rank(keys, pools)

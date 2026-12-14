@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -72,14 +73,18 @@ func TestMatchResourceWholeSeriesExamples(t *testing.T) {
 }
 
 type resourceMetadataFake struct {
-	detail    *tmdb.Detail
-	schedules map[int]*tmdb.Schedule
+	detail     *tmdb.Detail
+	schedules  map[int]*tmdb.Schedule
+	onSchedule func(int)
 }
 
 func (f *resourceMetadataFake) Details(context.Context, string, int) (*tmdb.Detail, error) {
 	return f.detail, nil
 }
 func (f *resourceMetadataFake) Schedule(_ context.Context, _ int, season int) (*tmdb.Schedule, error) {
+	if f.onSchedule != nil {
+		f.onSchedule(season)
+	}
 	return f.schedules[season], nil
 }
 
@@ -87,6 +92,65 @@ type resourceLibraryFake struct{ match model.EmbyMatch }
 
 func (f *resourceLibraryFake) Matches(context.Context, []model.EmbyMatch, bool) ([]model.EmbyMatch, error) {
 	return []model.EmbyMatch{f.match}, nil
+}
+
+func victoriaFixture(t *testing.T) (*resourceMetadataFake, *resourceLibraryFake) {
+	t.Helper()
+	detail := &tmdb.Detail{
+		Item:    tmdb.Item{ID: 302519, Kind: "tv", Title: "奇招百出的维多利亚"},
+		Seasons: []tmdb.SeasonSummary{{Number: 0, EpisodeCount: 1}, {Number: 1, EpisodeCount: 9}, {Number: 2}},
+	}
+	first := &tmdb.Schedule{Number: 1}
+	for n := 1; n <= 9; n++ {
+		first.Episodes = append(first.Episodes, tmdb.ScheduledEpisode{Number: n, Date: "2026-01-01"})
+	}
+	metadata := &resourceMetadataFake{detail: detail, schedules: map[int]*tmdb.Schedule{1: first}, onSchedule: func(season int) {
+		if season != 1 {
+			t.Errorf("不应请求第 %d 季排期", season)
+		}
+	}}
+	library := &resourceLibraryFake{match: model.EmbyMatch{State: "present", Items: []model.EmbyItem{{Type: "Episode", Season: 1, Episode: 1, EndEpisode: 8}}}}
+	return metadata, library
+}
+
+func TestResourceMatchUndatedPlaceholder(t *testing.T) {
+	metadata, library := victoriaFixture(t)
+	metadata.detail.Seasons[2].Date = " \t "
+	matcher := NewResourceMatchService(metadata, library)
+	batch, err := matcher.Match(context.Background(), "tv", 302519, []ResourceCandidate{
+		{Title: "奇招百出的维多利亚 {tmdb-302519} S01E09"},
+		{Title: "奇招百出的维多利亚 {tmdb-302519} S02E01"},
+	})
+	if err != nil || batch.Status != "available" || len(batch.Missing) != 1 || batch.Missing[0].Label != "S01E09" || !batch.Results[0].Matched || batch.Results[1].Matched {
+		t.Fatal(batch, err)
+	}
+}
+
+func TestResourceMatchInvalidSeasonsStillUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*resourceMetadataFake)
+	}{
+		{"仅有特别篇和占位季", func(m *resourceMetadataFake) { m.detail.Seasons[1].EpisodeCount = 0 }},
+		{"已开播零集", func(m *resourceMetadataFake) { m.detail.Seasons[2].Date = "2020-01-01" }},
+		{"日期格式异常零集", func(m *resourceMetadataFake) { m.detail.Seasons[2].Date = "2026/03/01" }},
+		{"负数集数", func(m *resourceMetadataFake) { m.detail.Seasons[2].EpisodeCount = -1 }},
+		{"缺少排期", func(m *resourceMetadataFake) { delete(m.schedules, 1) }},
+		{"排期过期", func(m *resourceMetadataFake) { m.schedules[1].CacheStale = true }},
+		{"正集数空排期", func(m *resourceMetadataFake) { m.schedules[1].Episodes = nil }},
+		{"条数不足", func(m *resourceMetadataFake) { m.schedules[1].Episodes = m.schedules[1].Episodes[:8] }},
+		{"非法集号", func(m *resourceMetadataFake) { m.schedules[1].Episodes[0].Number = 0 }},
+		{"重复集号", func(m *resourceMetadataFake) { m.schedules[1].Episodes[0].Number = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata, library := victoriaFixture(t)
+			tc.change(metadata)
+			batch, err := NewResourceMatchService(metadata, library).Match(context.Background(), "tv", 302519, nil)
+			if !errors.Is(err, ErrResourceMatchUnavailable) || batch.Status != "unavailable" || len(batch.Missing) != 0 {
+				t.Fatal(batch, err)
+			}
+		})
+	}
 }
 
 func TestResourceMatchServiceBuildsMissingSnapshotOnce(t *testing.T) {

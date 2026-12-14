@@ -137,11 +137,55 @@ func TestEpisodeFillAutoProbePageBounds(t *testing.T) {
 	}
 }
 
+func TestEpisodeFillAutoProbeSkipsUnavailableShares(t *testing.T) {
+	for _, tc := range []struct{ message, reason string }{
+		{"分享已取消", "已失效"},
+		{"分享正在审核中", "审核中"},
+		{"正在生成文件快照", "正在生成快照"},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			t.Parallel()
+			s, _, hits, _ := fillShareFixture(t, 3, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("share_code") {
+				case "code0":
+					fmt.Fprintf(w, `{"state":false,"error":%q}`, tc.message)
+				case "code1":
+					fillSnap(w, 1, 2, 3)
+				default:
+					t.Error("已补齐全部缺集后仍在检查其他分享")
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			})
+			s.shares.logs = &GenerationLogs{}
+			detail := s.matcher.Metadata.(*resourceMetadataFake).detail
+			detail.ID, detail.Title = 284581, "最强废渣皇子暗中活跃于帝位之争"
+			in := fillShareInputs("全集", "全集", "全集")
+			in.AutoProbe = true
+			for i := range in.ShareCandidates {
+				in.ShareCandidates[i].Title = detail.Title + " {tmdb-284581} 全集"
+			}
+			in.ShareCandidates[1].Size = "15.99 GB"
+			p, err := s.Plan(context.Background(), detail.ID, in)
+			if err != nil || hits.Load() != 2 || p.Summary.ProbeRequestsUsed != 2 || len(p.Episodes) != 3 || len(p.Uncovered) != 0 || p.ProbeCandidates == nil || len(p.ProbeCandidates) != 0 {
+				t.Fatal(err, hits.Load(), p.Summary, p.ProbeNotice)
+			}
+			for _, item := range p.Episodes {
+				if item.ShareURL != in.ShareCandidates[1].ShareURL || item.Evidence != "snapshot" {
+					t.Fatal("未使用第二条合集的实际文件")
+				}
+			}
+			logs := fillLogText(t, s.shares.logs, p.PlanID)
+			if !strings.Contains(p.ProbeNotice, "已跳过 1 条"+tc.reason) || strings.Contains(p.ProbeNotice, "停止") || !strings.Contains(logs, "INFO") || !strings.Contains(logs, p.ProbeNotice) {
+				t.Fatal(p.ProbeNotice, logs)
+			}
+		})
+	}
+}
+
 func TestEpisodeFillAutoProbeStopAndLog(t *testing.T) {
-	for _, status := range []int{405, 429, 200} {
+	for _, status := range []int{405, 429} {
 		s, _, hits, _ := fillShareFixture(t, 1, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(status)
-			fmt.Fprint(w, `{"state":false,"error":"分享已取消"}`)
 		})
 		s.shares.logs = &GenerationLogs{}
 		in := fillShareInputs("全集", "全集")
@@ -151,12 +195,12 @@ func TestEpisodeFillAutoProbeStopAndLog(t *testing.T) {
 		if hits.Load() != 1 || p.Summary.ProbeRequestsUsed != 1 || !strings.Contains(lines, "WARNING") || !strings.Contains(lines, p.ProbeNotice) {
 			t.Fatal(status, p.Summary, lines)
 		}
-		if status == 200 {
-			if len(p.ProbeCandidates) != 1 || p.ProbeCandidates[0].ID != in.ShareCandidates[1].ID {
-				t.Fatal("失效链接仍在候选中")
-			}
-		} else if !strings.Contains(p.ProbeNotice, "限流") || len(p.ProbeCandidates) != 2 {
+		if !strings.Contains(p.ProbeNotice, "限流") || len(p.ProbeCandidates) != 2 {
 			t.Fatal(status, p.Summary, p.ProbeNotice)
+		}
+		cooling := fillSharePlan(t, s, in, false)
+		if hits.Load() != 1 || cooling.Summary.ProbeRequestsUsed != 0 || !strings.Contains(cooling.ProbeNotice, "冷却") {
+			t.Fatal("冷却期间不应请求下一条分享", hits.Load(), cooling.ProbeNotice)
 		}
 	}
 }

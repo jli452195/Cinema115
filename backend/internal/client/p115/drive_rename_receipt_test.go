@@ -90,7 +90,8 @@ func TestRenameEntriesWithReceiptRejectsInvalidOrCanceledBatchBeforeWrite(t *tes
 		{{"1", "good.mkv"}, {"2", " "}},
 		{{"1", "good.mkv"}, {"2", "bad\x00name.mkv"}},
 		{{"1", "good.mkv"}, {"2", "bad\r\nname.mkv"}},
-		{{"1", "good.mkv"}, {"2", strings.Repeat("长", 201)}},
+		{{"1", "good.mkv"}, {"2", strings.Repeat("长", 256)}},
+		{{"1", "good.mkv"}, {"2", "bad\xff.mkv"}},
 	}
 	tooMany := make([]RenameTarget, DriveMutationBatchLimit+1)
 	for i := range tooMany {

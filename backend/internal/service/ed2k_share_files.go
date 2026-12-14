@@ -137,7 +137,17 @@ func verifyED2KShareDirectory(directory p115.DriveDirectory, cid, parentCID, nam
 }
 
 func ed2kShareFileDirectoryName(claim strm.ED2K) string {
-	stem := []rune(safeSTRMName(strings.TrimSuffix(claim.Name, path.Ext(claim.Name))))
+	// 旧非平铺任务先截取 90 字符再去首尾点空格，恢复核验沿用原设备名集合。
+	raw := []rune(cleanSTRMPart(strings.TrimSuffix(claim.Name, path.Ext(claim.Name))))
+	name := strings.Trim(string(raw[:min(len(raw), 90)]), ". ")
+	if name == "" {
+		name = "未命名"
+	}
+	base, _, _ := strings.Cut(name, ".")
+	if legacySTRMDevice(strings.ToUpper(base)) {
+		name = "_" + name
+	}
+	stem := []rune(name)
 	return string(stem[:min(len(stem), 48)]) + " - " + claim.Hash
 }
 

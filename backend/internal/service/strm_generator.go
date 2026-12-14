@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -13,9 +14,12 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"strm115/backend/internal/client/p115"
+	"strm115/backend/internal/mediafacts"
 	"strm115/backend/internal/strm"
+	"strm115/backend/internal/utils/subtitle"
 )
 
 const DefaultVideoExtensions = "mp4,mkv,ts,iso,rmvb,avi,mov,mpeg,mpg,wmv,3gp,asf,m4v,m2ts,webm"
@@ -116,27 +120,121 @@ func ValidateBaseURL(raw string) (string, error) {
 	return base, nil
 }
 
-// safeSTRMName 将不可信的分享名称转换为单个 Windows/Linux 兼容文件名。
+// 按 UTF-8 字节为扩展名、字幕标签及同名文件序号预留空间。
+const (
+	maxSafeSTRMStemBytes = 215
+	maxSafeSTRMFileBytes = 240
+	minSafeSTRMStemBytes = 16
+)
+
 func safeSTRMName(raw string) string {
-	name := strings.Map(func(r rune) rune {
+	return safeSTRMNameWithBudget(raw, maxSafeSTRMStemBytes)
+}
+
+func cleanSTRMPart(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || strings.ContainsRune(`<>:"/\|?*`, r) {
 			return '_'
 		}
 		return r
-	}, raw)
-	runes := []rune(name)
-	if len(runes) > 90 {
-		name = string(runes[:90])
+	}, strings.ToValidUTF8(raw, "_"))
+}
+
+// 旧非平铺 ED2K 任务只识别这些设备名，新增的本地保留名不能改变其目录。
+func legacySTRMDevice(stem string) bool {
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
 	}
-	name = strings.Trim(name, ". ")
+	return len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9'
+}
+
+// 清洗本地名称，长度由生成和配置校验各自控制。
+func cleanSTRMName(raw string) string {
+	name := strings.Trim(cleanSTRMPart(raw), ". ")
 	if name == "" {
-		name = "未命名"
+		return "未命名"
 	}
-	stem := strings.ToUpper(strings.SplitN(name, ".", 2)[0])
-	if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || (len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9') {
-		name = "_" + name
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³":
+		return "_" + name
+	}
+	if legacySTRMDevice(stem) {
+		return "_" + name
 	}
 	return name
+}
+
+func safeSTRMNameWithBudget(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	name := cleanSTRMName(raw)
+	if len(name) <= maxBytes {
+		return name
+	}
+	// 只在折叠时加入完整主干的摘要，区分首尾相同、中段不同的文件。
+	digest := sha256.Sum256([]byte(name))
+	// 用字母隔开摘要，避免以 e 加数字开头的摘要被识别为另一个集号。
+	hash := fmt.Sprintf("h%x", digest[:4])
+	marker := "…" + hash + "…"
+	tailBytes := 110
+	if available := maxBytes - len(marker); available < minSafeSTRMStemBytes {
+		// 异常长的扩展名只给主干留下极小预算时，优先保留开头和摘要。
+		marker = "…" + hash
+		if maxBytes <= len(marker) {
+			return "_"
+		}
+		tailBytes = 0
+	} else if available < tailBytes+minSafeSTRMStemBytes {
+		tailBytes = available / 2
+	}
+	tail := len(name) - tailBytes
+	for tail < len(name) && !utf8.RuneStart(name[tail]) {
+		tail++
+	}
+	head := maxBytes - len(marker) - (len(name) - tail)
+	// 主干已去扩展名，补固定后缀以保留最后一个点号后的原文及完整集号区间。
+	coord := mediafacts.ParseFilename(name + ".mediafacts").Coordinate
+	if coord.Valid && coord.Start < tail && coord.End > head {
+		episode := name[coord.Start:coord.End]
+		if head >= len(episode)+1+minSafeSTRMStemBytes {
+			head = min(head-len(episode)-1, coord.Start)
+			tail = max(tail, coord.End)
+			marker = "…" + hash + "." + episode + "…"
+		}
+	}
+	for head > 0 && !utf8.RuneStart(name[head]) {
+		head--
+	}
+	return strings.Trim(name[:head]+marker+name[tail:], ". ")
+}
+
+func safeSTRMFileName(raw string) string {
+	if name := cleanSTRMName(raw); len(name) <= maxSafeSTRMStemBytes {
+		return name
+	}
+	ext := path.Ext(raw)
+	if ext == "" || ext == raw {
+		return safeSTRMName(raw)
+	}
+	stem := strings.TrimSuffix(raw, ext)
+	// 语言标签与字幕扩展名一起保留，避免折叠时挤占视频主干的尾部预算。
+	isSubtitle := subtitle.Supported(ext) || strings.EqualFold(ext, ".sup")
+	for isSubtitle && len(stem) > maxSafeSTRMStemBytes {
+		tag := path.Ext(stem)
+		if len(tag) < 2 || tag == stem || len(tag)+len(ext) > maxSafeSTRMFileBytes-maxSafeSTRMStemBytes || !subtitle.KnownTag(tag[1:]) {
+			break
+		}
+		stem, ext = strings.TrimSuffix(stem, tag), tag+ext
+	}
+	safeExt := strings.TrimRight(cleanSTRMPart(ext), ". ")
+	if len(safeExt) < 2 || len(safeExt) > maxSafeSTRMFileBytes-minSafeSTRMStemBytes {
+		return safeSTRMName(raw)
+	}
+	return safeSTRMNameWithBudget(stem, min(maxSafeSTRMStemBytes, maxSafeSTRMFileBytes-len(safeExt))) + safeExt
 }
 
 func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (output *GenerationResult, err error) {
@@ -310,8 +408,13 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 				if file.Directory && !input.Recursive {
 					continue
 				}
-				name := safeSTRMName(file.Name)
-				if !file.Directory && !isMetadata {
+				var name string
+				switch {
+				case file.Directory:
+					name = safeSTRMName(file.Name)
+				case isMetadata:
+					name = safeSTRMFileName(file.Name)
+				default:
 					name = safeSTRMName(strings.TrimSuffix(file.Name, path.Ext(file.Name))) + ".strm"
 				}
 				relative := path.Join(parent, name)
@@ -430,8 +533,15 @@ func writeGeneratedFile(ctx context.Context, directory, relative, content string
 	for suffix := 1; suffix <= 10000; suffix++ {
 		candidate := relative
 		if suffix > 1 {
-			ext := path.Ext(relative)
-			candidate = strings.TrimSuffix(relative, ext) + " (" + strconv.Itoa(suffix) + ")" + ext
+			dir, name := path.Split(relative)
+			ext := path.Ext(name)
+			stem := strings.TrimSuffix(name, ext)
+			number := " (" + strconv.Itoa(suffix) + ")"
+			// 同批次已编号的文件还可能与磁盘上的文件冲突。
+			if budget := 255 - len(number) - len(ext); len(stem) > budget {
+				stem = safeSTRMNameWithBudget(stem, budget)
+			}
+			candidate = dir + stem + number + ext
 		}
 		if reserved[strings.ToLower(candidate)] {
 			continue
@@ -501,8 +611,14 @@ func replaceSTRM(ctx context.Context, destination, content string) error {
 	return os.Rename(stream.Name(), destination)
 }
 
-// ResolveOutputDirectory accepts "." as an explicit selection of the configured
-// media root. Empty/missing selections, absolute paths and traversal stay invalid.
+// 配置目录不折叠，兼容旧版允许的 90 个字符和常规文件系统的 255 字节上限。
+func validOutputDirSegment(segment string) bool {
+	return segment != "" && utf8.ValidString(segment) &&
+		(len(segment) <= 255 || utf8.RuneCountInString(segment) <= 90) &&
+		cleanSTRMName(segment) == segment
+}
+
+// 单独的 "." 表示显式选择媒体库根目录，其他路径按目录段严格校验。
 func ResolveOutputDirectory(root, raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || strings.ContainsAny(raw, `\:`) || strings.HasPrefix(raw, "/") {
@@ -512,7 +628,7 @@ func ResolveOutputDirectory(root, raw string) (string, error) {
 		if raw == "." {
 			break
 		}
-		if segment == "" || safeSTRMName(segment) != segment {
+		if !validOutputDirSegment(segment) {
 			return "", generationInputError("目录名称无效，不能包含 ..、空目录段或特殊字符")
 		}
 	}
