@@ -55,7 +55,18 @@ func (s *EpisodeFillService) cloudTargets() map[string]model.EpisodeFillTarget {
 }
 
 func (in EpisodeFillSelection) validateDelivery() error {
+	if in.Delivery != fillTransfer && in.ShareTransferTarget != nil {
+		return fillError("invalid_request", "此交付方式不接受分享转存目标")
+	}
 	switch in.Delivery {
+	case fillTransfer:
+		v := in.ShareTransferTarget
+		if v == nil || v.ProfileID == "" || v.AccountID == "" || v.TargetCID == "" {
+			return fillError("setup_not_ready", "请选择主账号的分享转存目标目录")
+		}
+		if in.ED2KSTRMTargetID == "" && in.CloudDownloadTarget == nil {
+			return nil
+		}
 	case fillShare:
 		if in.ED2KSTRMTargetID == "" && in.CloudDownloadTarget == nil {
 			return nil
@@ -81,6 +92,31 @@ func (in EpisodeFillSelection) validateDelivery() error {
 
 func (s *EpisodeFillService) deliveryTarget(ctx context.Context, in EpisodeFillSelection, snapshot fillSnapshot, picks []EpisodeFillPick) (target model.EpisodeFillTarget, dir string, err error) {
 	changed := fillError("config_changed", "主账号、目标目录或生成设置已变化，请重新预览")
+	if snapshot.source == fillSourceShare {
+		a, cfg, current, setup := s.shares.prepareTarget("")
+		switch in.Delivery {
+		case fillShare:
+			if shareFillTarget(current) != snapshot.target {
+				return target, "", changed
+			}
+			ready := shareFillReadiness(current, setup, cfg, picks)
+			if !ready.Ready {
+				return target, "", fillError("setup_not_ready", ready.SetupMessage)
+			}
+			return snapshot.target, ready.OutputDir, nil
+		case fillTransfer:
+			v := in.ShareTransferTarget
+			target = snapshot.transfers[v.ProfileID]
+			if target.TargetID == "" {
+				return target, "", fillError("setup_not_ready", "请先为主账号设置分享转存目录")
+			}
+			if v.AccountID != target.AccountID || v.TargetCID != target.StagingCID || s.share115.transferTargets(a)[v.ProfileID] != target {
+				return target, "", changed
+			}
+			return target, target.StagingPath, nil
+		}
+		return target, "", fillError("invalid_request", "115 分享仅支持分享 STRM 或精准转存")
+	}
 	switch in.Delivery {
 	case fillShare:
 		_, settings, prepared, setup := s.shares.prepareTarget("")
@@ -121,6 +157,8 @@ func (s *EpisodeFillService) deliveryTarget(ctx context.Context, in EpisodeFillS
 
 func fillDeliveryName(delivery string) string {
 	switch delivery {
+	case fillTransfer:
+		return "115 分享转存"
 	case fillCloud:
 		return "115 云下载"
 	case fillDirect:

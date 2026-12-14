@@ -523,6 +523,9 @@ func main() {
 		log.Fatal(err)
 	}
 	episodeFill := service.NewEpisodeFillService(database, resourceMatcher, ed2kShares)
+	if err := episodeFill.EnableShare115(shareAPI.Client, cloudClient, generator, workflow, shareTransfers, secret); err != nil {
+		log.Fatal(err)
+	}
 	episodeFill.ED2KSTRM, episodeFill.CloudDownloads, episodeFill.CloudSettings = ed2kSTRM, cloudDownloads, cloudDownloadSettings
 	httpapi.RegisterEpisodeFill(admin, episodeFill)
 	telegram.CloudDownloads = cloudDownloads

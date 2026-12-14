@@ -74,6 +74,19 @@ func RegisterEpisodeFill(admin *gin.RouterGroup, s *service.EpisodeFillService) 
 		}
 		c.JSON(200, gin.H{"plan": plan})
 	})
+	tv.POST("/probe", func(c *gin.Context) {
+		var in service.EpisodeFillProbeInput
+		id, ok := request(c, &in, 8<<20)
+		if !ok {
+			return
+		}
+		p, err := s.Probe(c.Request.Context(), id, in)
+		if err != nil {
+			episodeFillError(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"plan": p})
+	})
 	tv.POST("/apply", func(c *gin.Context) {
 		var input struct {
 			service.EpisodeFillSelection

@@ -345,7 +345,7 @@ func episodeLabel(season, episode int) string {
 	return fmt.Sprintf("S%02dE%02d", season, episode)
 }
 
-func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, id int) (MediaIdentity, []EpisodeRef, bool, error) {
+func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, id int, dates ...map[model.EpisodeKey]string) (MediaIdentity, []EpisodeRef, bool, error) {
 	if s == nil || s.Metadata == nil || s.Library == nil || (kind != "movie" && kind != "tv") || id < 1 {
 		return MediaIdentity{}, nil, false, ErrResourceMatchUnavailable
 	}
@@ -417,6 +417,9 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 			seen[key] = true
 			if !validAiredDate(episode.Date, today) || owned[key] {
 				continue
+			}
+			if len(dates) > 0 && dates[0] != nil {
+				dates[0][model.EpisodeKey{Season: season.Number, Episode: episode.Number}] = episode.Date
 			}
 			missing = append(missing, EpisodeRef{Season: season.Number, Episode: episode.Number, Label: episodeLabel(season.Number, episode.Number)})
 		}

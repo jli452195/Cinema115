@@ -119,6 +119,13 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	before.Batches = slices.Clone(j.Batches)
 	j.CleanupWarning = ""
 	paths := make([]string, 0)
+	if j.Source == fillSourceShare && dispatch {
+		files, err := s.dispatchShare(ctx, &r)
+		if err != nil {
+			return before, err
+		}
+		paths = append(paths, files...)
+	}
 	if j.Delivery == fillCloud && dispatch {
 		if err := s.dispatchCloud(ctx, &r); err != nil {
 			return before, err
@@ -129,7 +136,7 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 		b := &j.Batches[i]
 		items := j.Items[pos : pos+b.Total]
 		pos += b.Total
-		if b.Status == "failed" || j.Delivery == fillCloud {
+		if b.Status == "failed" || j.Delivery == fillCloud || j.Source == fillSourceShare {
 			continue
 		}
 		if j.Delivery == fillDirect {
@@ -201,7 +208,7 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	}
 	var owned map[model.EpisodeKey]bool
 	awaiting := func(v model.EpisodeFillItem) bool {
-		return v.Status == "written" || j.Delivery == fillCloud && v.Status == "attention"
+		return v.Status == "written" || (j.Delivery == fillCloud || j.Source == fillSourceShare) && v.Status == "attention"
 	}
 	if slices.ContainsFunc(j.Items, awaiting) {
 		owned = s.owned(ctx, r)
@@ -212,7 +219,7 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 			item.Status, item.Message = "in_library", "已在 Emby 入库"
 		}
 	}
-	if j.Delivery == fillCloud {
+	if j.Delivery == fillCloud || j.Source == fillSourceShare {
 		pos = 0
 		for i := range j.Batches {
 			b := &j.Batches[i]
@@ -227,7 +234,7 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	if j.Status == "written" || j.Status == "attention" || j.Status == "partial" {
 		next = time.Now().Add(time.Minute)
 	}
-	if j.Delivery == fillCloud && slices.ContainsFunc(j.Batches, func(b model.EpisodeFillBatch) bool { return b.Status == "queued" }) {
+	if (j.Delivery == fillCloud || j.Source == fillSourceShare) && slices.ContainsFunc(j.Batches, func(b model.EpisodeFillBatch) bool { return b.Status == "queued" }) {
 		next = time.Now()
 	}
 	if allBatchesDone(*j) && j.InLibraryCount+j.FailedCount == j.Total {
@@ -269,7 +276,7 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 		running = running || b.Status != "queued"
 		publishing = publishing || b.Status == "publishing"
 		attention = attention || b.Status == "attention" && b.Written < b.Total
-		if j.Delivery == fillCloud {
+		if j.Delivery == fillCloud || j.Delivery == fillTransfer {
 			j.WrittenCount += b.Written
 		}
 	}
@@ -294,6 +301,8 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 		j.Status, j.Stage, j.Message = "written", "written", name+" 已写入，等待 Emby 入库"
 		if j.Delivery == fillCloud {
 			j.Message = cloudFillWritten
+		} else if j.Delivery == fillTransfer {
+			j.Message = "已提交至 115 分享转存，等待整理入库"
 		}
 	case j.FailedCount == j.Total && allBatchesDone(*j):
 		j.Status, j.Stage, j.Message = "failed", "failed", name+" 投递失败，请核对分片状态"

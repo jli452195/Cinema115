@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconShare, IconX } from '@tabler/icons-vue'
+import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconShare, IconSparkles, IconX } from '@tabler/icons-vue'
 import FloatingDialog from './FloatingDialog.vue'
 import ShareTransferDirectory from './ShareTransferDirectory.vue'
 import ShareTransferButton from './ShareTransferButton.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileList from './ED2KFileList.vue'
+import EpisodeFillPreviewPanel from './EpisodeFillPreviewPanel.vue'
+import { useEpisodeFill } from '../composables/useEpisodeFill'
 import { useShareTransfer } from '../composables/useShareTransfer'
+import { useToast } from '../composables/useToast'
 import { telegramChannelSearch, telegramUserRequest, TelegramSearchError, type TelegramChannelConfig, type TelegramChannelLink, type TelegramChannelSearchResult, type TelegramChannelSourceResult } from '../types/telegramUser'
 import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShareSTRMRun'
 import { useTelegramChannelSources } from '../composables/useTelegramChannelSources'
 import { useTelegramED2KShare } from '../composables/useTelegramED2KShare'
 import type { MissingEpisodes } from '../types/seasonLibrary'
+import { episodeFillDeliveryLabel, episodeFillDeliveryLinkLabel, episodeFillDeliveryRoute, episodeFillStageLabel, episodeFillStatusTone, isEpisodeFillJobActive } from '../utils/episodeFill'
 import { telegramFiles } from '../utils/telegramFiles'
 import { telegramShareCards, telegramShareIdentities, type TelegramShareCard, type TelegramShareLink } from '../utils/telegramShares'
 import { copyText } from '../utils/clipboard'
@@ -31,15 +35,33 @@ const ed2kBatch = computed(() => tab.value === 'ed2k' ? ed2kList.value?.batchBar
 const helpOpen = ref(false), helpID = useId()
 let searchRevision = 0
 const lifecycle = new AbortController()
+const toast = useToast()
 const transfers = useShareTransfer(props.token, lifecycle.signal)
 const shares = useShareSTRMRun(props.token, lifecycle.signal, { scope: `tg-channel/${props.kind}/${props.tmdbId}` })
 function navigateTo(route: string) {
   emit('close')
   void router.push(route)
 }
+const shareFill = useEpisodeFill({
+  token: props.token,
+  signal: lifecycle.signal,
+  kind: props.kind,
+  tmdbId: props.tmdbId,
+  source: 'share115',
+  isExternalBusy: () => shares.busy.value,
+  onNavigate: navigateTo,
+})
 const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!ed2kList.value?.batchBar?.actionsBusy, () => navigateTo('/115/ed2k-share'))
 const ed2kFooterStatus = computed(() => tab.value === 'ed2k' ? ed2kShare.footerStatus.value : undefined)
-const showEd2kFooter = computed(() => !!ed2kBatch.value?.visible || !!ed2kFooterStatus.value)
+const shareFillFooterVisible = computed(() => tab.value === '115' && shareFill.previewOpen.value && (shareFill.selectedEpisodes.value.length > 0 || shareFill.applying.value || !!shareFill.pendingApply.value))
+const showEd2kFooter = computed(() => (tab.value === 'ed2k' && (!!ed2kBatch.value?.visible || !!ed2kFooterStatus.value)) || shareFillFooterVisible.value)
+const activeShareFillJob = computed(() => shareFill.visibleJob.value)
+const activeShareFillTone = computed(() => activeShareFillJob.value ? episodeFillStatusTone(activeShareFillJob.value.status) : 'info')
+const activeShareFillStage = computed(() => activeShareFillJob.value ? episodeFillStageLabel(activeShareFillJob.value.stage, activeShareFillJob.value.status, activeShareFillJob.value.delivery) : '')
+const activeShareFillDelivery = computed(() => episodeFillDeliveryLabel(activeShareFillJob.value?.delivery))
+const activeShareFillRoute = computed(() => episodeFillDeliveryRoute(activeShareFillJob.value?.delivery, 'share115'))
+const activeShareFillLinkLabel = computed(() => episodeFillDeliveryLinkLabel(activeShareFillJob.value?.delivery, 'share115'))
+const activeShareFillRunning = computed(() => isEpisodeFillJobActive(activeShareFillJob.value))
 const sourcePages = useTelegramChannelSources({
   token: props.token, signal: lifecycle.signal, kind: props.kind, tmdbId: props.tmdbId,
   resources: () => result.value?.items || [],
@@ -156,13 +178,54 @@ async function copy(link: TelegramChannelLink) {
   try { await copyText(link.url); copied.value = link.url }
   catch { copied.value = ''; error.value = '复制失败，请再次尝试' }
 }
+function openShareFillPreview() {
+  if (shareFill.applying.value || shareFill.probing.value) return
+  shareFill.openPreview(filteredShares.value, ed2kSearchIncomplete.value)
+}
+function refreshShareFillPreview() {
+  if (shareFill.applying.value || shareFill.probing.value) return
+  void shareFill.refreshPlan(filteredShares.value, ed2kSearchIncomplete.value)
+}
+async function copyShareFillLinks() {
+  const urls = [...new Set(shareFill.selectedEpisodes.value.map(item => item.shareUrl || item.url || '').filter(Boolean))]
+  if (!urls.length) return
+  try {
+    await copyText(urls.join('\n'))
+    toast.success(`已复制 ${urls.length} 条 115 分享链接`)
+  } catch {
+    toast.error('复制失败，请再次尝试')
+  }
+}
+function submitShareFillTransfer() {
+  const target = transfers.target.value
+  if (!target) {
+    toast.warning('请先在上方选择 115 转存目录')
+    return
+  }
+  shareFill.submitSelected('share_transfer', {
+    shareTransferTarget: {
+      profileId: target.id,
+      accountId: target.accountId,
+      targetCID: target.targetCID,
+    },
+  })
+}
+const canShareFillTransfer = computed(() =>
+  !!transfers.target.value && shareFill.canSubmitTransferForSelection.value && !shareFill.busy.value && !shareFill.pendingApply.value,
+)
+const canShareFillSTRM = computed(() =>
+  shareFill.canSubmitShareForSelection.value && !shareFill.busy.value && !shareFill.pendingApply.value,
+)
 function date(value: string) { const d = new Date(value); return Number.isFinite(d.valueOf()) ? d.toLocaleDateString('zh-CN') : '' }
-onMounted(initialize)
+onMounted(() => {
+  void initialize()
+  void shareFill.loadRecentJobs()
+})
 onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 </script>
 
 <template>
-  <FloatingDialog title="TG 频道搜索" close-label="关闭 TG 频道搜索" size="config" mobile-presentation="sheet" :close-disabled="ed2kShare.submitting.value || !!ed2kBatch?.episodeFillApplying" class="tg-channel-search media-search-dialog" @close="emit('close')">
+  <FloatingDialog title="TG 频道搜索" close-label="关闭 TG 频道搜索" size="config" mobile-presentation="sheet" :close-disabled="ed2kShare.submitting.value || !!ed2kBatch?.episodeFillApplying || shareFill.applying.value" class="tg-channel-search media-search-dialog" @close="emit('close')">
     <template #title><span class="tg-window-title"><img :src="telegramIcon" width="22" height="22" alt="" /><span>{{ title }}</span><small>TG 频道搜索</small></span></template>
     <template #toolbar-actions><button class="tg-help-toggle" type="button" aria-label="搜索说明" :aria-expanded="helpOpen" :aria-controls="helpID" @click="helpOpen = !helpOpen"><IconInfoCircle :size="19" aria-hidden="true" /></button></template>
     <template #header>
@@ -191,7 +254,61 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
       </div>
       <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :missing-episodes="missingEpisodes" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" :kind="kind" :tmdb-id="tmdbId" :search-incomplete="ed2kSearchIncomplete" @settings="emit('close')" @navigate="navigateTo" />
       <div v-if="result.items.length" v-show="tab === '115'">
-        <div class="tg-share-tools"><span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span><ShareTransferDirectory :transfer="transfers" @settings="emit('close')" /><button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button></div>
+        <div v-if="activeShareFillJob" role="status" class="tg-fill-job" :class="`is-${activeShareFillTone}`">
+          <div class="tg-fill-job-main">
+            <span class="tg-fill-job-badge">
+              <IconLoader2 v-if="activeShareFillRunning" :size="13" class="tg-spin" aria-hidden="true" />
+              <span>{{ activeShareFillStage }}</span>
+            </span>
+            <span class="tg-fill-job-text">
+              补缺 · {{ activeShareFillDelivery }}（共 {{ activeShareFillJob.total }} 集，已处理 {{ activeShareFillJob.writtenCount }} 集，已入库 {{ activeShareFillJob.inLibraryCount }} 集<template v-if="activeShareFillJob.failedCount">，失败 {{ activeShareFillJob.failedCount }} 集</template>）
+              <template v-if="activeShareFillJob.message">· {{ activeShareFillJob.message }}</template>
+            </span>
+          </div>
+          <div class="tg-fill-job-actions">
+            <button type="button" class="tg-fill-job-btn" aria-label="刷新补缺进度" @click="shareFill.refreshActiveJob()">
+              <IconRefresh :size="14" aria-hidden="true" />
+            </button>
+            <RouterLink :to="activeShareFillRoute" class="tg-share-status-link" @click="emit('close')">
+              <span>{{ activeShareFillLinkLabel }}</span>
+              <IconExternalLink :size="12" aria-hidden="true" />
+            </RouterLink>
+            <button type="button" class="tg-fill-job-btn" aria-label="收起补缺进度条" @click="shareFill.dismissJob()">
+              <IconX :size="14" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        <EpisodeFillPreviewPanel
+          v-if="shareFill.previewOpen.value"
+          :controller="shareFill"
+          @refresh="refreshShareFillPreview"
+          @settings="emit('close')"
+        >
+          <template #targets>
+            <div class="tg-share-fill-targets">
+              <ShareTransferDirectory :transfer="transfers" @settings="emit('close')" />
+            </div>
+          </template>
+        </EpisodeFillPreviewPanel>
+        <template v-else>
+        <div class="tg-share-tools">
+          <div class="tg-share-tools-left">
+            <span>显示 {{ filteredShares.reduce((sum, item) => sum + item.links.length, 0) }} / {{ shareCount }} 个分享</span>
+            <button
+              v-if="shareFill.enabled.value && shareCount > 0"
+              type="button"
+              class="tg-fill-trigger"
+              :disabled="shareFill.busy.value"
+              title="0 请求先按标题和本地快照匹配缺集，必要时再按预算探测疑似合集"
+              @click="openShareFillPreview"
+            >
+              <IconSparkles :size="15" aria-hidden="true" />
+              <span>一键补缺集</span>
+            </button>
+          </div>
+          <ShareTransferDirectory :transfer="transfers" @settings="emit('close')" />
+          <button v-if="shares.activeRunID.value" class="tg-button" :disabled="shares.stopping.value" @click="shares.stop()">{{ shares.stopping.value ? '停止中…' : '停止分享批次' }}</button>
+        </div>
         <p v-if="!filteredShares.length" class="tg-empty">{{ emptyShareMessage }}</p>
         <ul class="tg-results" aria-label="115 分享列表">
           <li v-for="item in filteredShares" :key="item.id" class="tg-resource">
@@ -214,6 +331,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
             </div>
           </li>
         </ul>
+        </template>
       </div>
       <details v-if="candidates.length" class="tg-candidates" :open="!(tab === 'ed2k' ? files.length : shareCount)">
         <summary>清单来源与读取状态（{{ candidates.length }} 页）</summary>
@@ -231,6 +349,61 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
     </template>
     <template v-if="showEd2kFooter" #footer>
       <div class="tg-footer-stack">
+        <template v-if="shareFillFooterVisible">
+          <div v-if="shareFill.pendingApply.value" role="status" class="tg-share-status-bar is-warning">
+            <span class="tg-share-status-text">补缺提交结果待核对（{{ episodeFillDeliveryLabel(shareFill.pendingApply.value.delivery) }}，共 {{ shareFill.pendingApply.value.selectedEpisodes?.length || shareFill.selectedEpisodes.value.length }} 集）</span>
+            <div class="tg-share-status-actions">
+              <button type="button" class="tg-share-status-button" :disabled="shareFill.busy.value" @click="shareFill.retryPendingApply()">
+                <IconLoader2 v-if="shareFill.applying.value" :size="14" class="tg-spin" aria-hidden="true" />
+                <span>{{ shareFill.applying.value ? '核实中…' : '核实原提交' }}</span>
+              </button>
+              <RouterLink :to="episodeFillDeliveryRoute(shareFill.pendingApply.value.delivery, 'share115')" class="tg-share-status-link" @click="emit('close')">
+                <span>{{ episodeFillDeliveryLinkLabel(shareFill.pendingApply.value.delivery, 'share115') }}</span>
+                <IconExternalLink :size="12" aria-hidden="true" />
+              </RouterLink>
+            </div>
+          </div>
+          <div class="tg-batch-footer" role="group" aria-label="115 分享补缺集批量操作">
+            <div class="tg-batch-summary">
+              <div class="tg-batch-heading">
+                <strong aria-live="polite">补缺已选 {{ shareFill.selectedEpisodes.value.length }} 集</strong>
+                <button v-if="shareFill.selectedEpisodes.value.length" type="button" class="tg-batch-clear" :disabled="shareFill.busy.value" @click="shareFill.clearSelectedEpisodes()">清空选择</button>
+              </div>
+              <p v-if="transfers.target.value?.name || shareFill.plan.value?.readiness.outputDir" class="tg-batch-targets">
+                <span v-if="transfers.target.value?.name">转存到：{{ transfers.target.value.name }}</span>
+                <span v-if="shareFill.plan.value?.readiness.outputDir">分享 STRM：{{ shareFill.plan.value.readiness.outputDir }}</span>
+              </p>
+            </div>
+            <div class="tg-batch-actions">
+              <button type="button" class="tg-batch-pill tg-batch-copy" aria-label="复制所选 115 分享链接" :disabled="!shareFill.selectedEpisodes.value.length" @click="copyShareFillLinks"><IconCopy :size="14" aria-hidden="true" /><span>复制</span></button>
+              <button
+                type="button"
+                class="tg-batch-pill"
+                aria-label="将所选缺集精准转存到 115"
+                :title="!shareFill.canSubmitTransferForSelection.value && shareFill.selectedEpisodes.value.length ? '包含子目录单集，暂不支持精准转存，请改用分享 STRM' : '精准转存所选缺集文件到选定 115 目录'"
+                :aria-busy="shareFill.applyingDelivery.value === 'share_transfer'"
+                :disabled="!canShareFillTransfer"
+                @click="submitShareFillTransfer"
+              >
+                <component :is="shareFill.applyingDelivery.value === 'share_transfer' ? IconLoader2 : IconDownload" :size="14" :class="{ 'tg-spin': shareFill.applyingDelivery.value === 'share_transfer' }" aria-hidden="true" />
+                <span>{{ shareFill.applyingDelivery.value === 'share_transfer' ? '提交中' : '115 转存' }}</span>
+              </button>
+              <button
+                type="button"
+                class="tg-batch-pill tg-batch-primary"
+                aria-label="为所选缺集生成 115 分享 STRM"
+                title="仅针对所选缺集叶子文件生成分享 STRM，不重复处理分享内已有集"
+                :aria-busy="shareFill.applyingDelivery.value === 'share_strm'"
+                :disabled="!canShareFillSTRM"
+                @click="shareFill.submitSelected('share_strm')"
+              >
+                <component :is="shareFill.applyingDelivery.value === 'share_strm' ? IconLoader2 : IconFile" :size="14" :class="{ 'tg-spin': shareFill.applyingDelivery.value === 'share_strm' }" aria-hidden="true" />
+                <span>{{ shareFill.applyingDelivery.value === 'share_strm' ? '提交中' : '分享 STRM' }}</span>
+              </button>
+            </div>
+          </div>
+        </template>
+        <template v-else>
         <div v-if="ed2kBatch?.pendingEpisodeFill" role="status" class="tg-share-status-bar is-warning">
           <span class="tg-share-status-text">补缺提交结果待核对（{{ ed2kBatch.pendingEpisodeFillDelivery }}，共 {{ ed2kBatch.pendingEpisodeFillCount }} 集）</span>
           <div class="tg-share-status-actions">
@@ -283,6 +456,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
             </template>
           </div>
         </div>
+        </template>
       </div>
     </template>
   </FloatingDialog>
@@ -313,6 +487,23 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-more-hint.is-trailing { margin-left: auto; }
 .tg-candidates { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--search-dialog-card-border); border-radius: 10px; font-size: 12px; }.tg-candidates > summary { cursor: pointer; color: var(--search-dialog-primary); }.tg-candidate { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-block: 10px; border-top: 1px solid var(--search-dialog-card-border); }.tg-candidate > div { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; min-width: 0; }.tg-candidate strong { max-width: 100%; overflow-wrap: anywhere; font-weight: 500; }.tg-candidate span { color: var(--search-dialog-muted); }.tg-candidate a { display: inline-flex; align-items: center; gap: 4px; color: var(--search-dialog-primary); }.tg-candidate > p { width: 100%; color: #b45309; overflow-wrap: anywhere; }.dark .tg-candidate > p { color: #fcd34d; }
 .tg-share-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 10px; font-size: 12px; color: var(--search-dialog-muted); }
+.tg-share-tools-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.tg-fill-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 11px; border-radius: 999px; background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
+.tg-fill-trigger:disabled { opacity: .45; cursor: default; }
+.tg-share-fill-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.tg-fill-job { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; padding: 8px 10px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; line-height: 1.5; }
+.tg-fill-job.is-success { background: #e6f2e9; color: #246044; }
+.dark .tg-fill-job.is-success { background: #223d31; color: #a5d8b8; }
+.tg-fill-job.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
+.dark .tg-fill-job.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
+.tg-fill-job.is-error { background: rgb(239 68 68 / 10%); color: #b91c1c; }
+.dark .tg-fill-job.is-error { background: rgb(239 68 68 / 18%); color: #fca5a5; }
+.tg-fill-job-main { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; flex: 1; }
+.tg-fill-job-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; background: rgb(255 255 255 / 55%); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.dark .tg-fill-job-badge { background: rgb(255 255 255 / 12%); }
+.tg-fill-job-text { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.tg-fill-job-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.tg-fill-job-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .78; }
 .tg-results { display: grid; gap: 8px; }
 .tg-resource { min-width: 0; padding: 12px; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); }
 .tg-resource h4 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }

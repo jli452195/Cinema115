@@ -194,7 +194,7 @@ func (s *Store) SaveEpisodeFill(ctx context.Context, r model.EpisodeFillRecord, 
 		return ErrEpisodeFillRevision
 	}
 	for _, i := range r.Job.Items {
-		if i.Status == "in_library" || i.Status == "excluded" || i.Status == "failed" && r.Job.Delivery != "share_strm" || r.Job.Batches[i.BatchIndex].Status == "failed" {
+		if i.Status == "in_library" || i.Status == "excluded" || i.Status == "failed" && (r.Job.Delivery != "share_strm" || r.Job.Source == "share115") || r.Job.Batches[i.BatchIndex].Status == "failed" {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM episode_fill_active WHERE job_id=? AND season=? AND episode=?", r.Job.ID, i.Season, i.Episode); err != nil {
 				return err
 			}

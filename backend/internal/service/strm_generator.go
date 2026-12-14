@@ -388,7 +388,7 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 	progress := strmWriteProgress{last: time.Now()}
 	for i := range result.Files {
 		file := &result.Files[i]
-		if err := ctx.Err(); err != nil {
+		if err := checkGenerationAccount(ctx); err != nil {
 			return result, err
 		}
 		delete(reservedPaths, strings.ToLower(file.Path))

@@ -8,6 +8,7 @@ import {
   IconInfoCircle,
   IconLoader2,
   IconRefresh,
+  IconSearch,
 } from '@tabler/icons-vue'
 import SegmentedControl from './SegmentedControl.vue'
 import type { EpisodeFillController } from '../composables/useEpisodeFill'
@@ -46,8 +47,10 @@ const seasonGroups = computed(() =>
   }),
 )
 const uncoveredGroups = computed(() => groupUncoveredEpisodesBySeason(plan.value?.uncovered || []))
+const probeCandidates = computed(() => plan.value?.probeCandidates || [])
 const selectedCount = computed(() => props.controller.selectedEpisodes.value.length)
 const totalPlannedCount = computed(() => plan.value?.episodes.length || 0)
+const isShareSource = computed(() => props.controller.source === 'share115')
 
 function isEpisodeSelected(season: number, episode: number) {
   return props.controller.selectedKeys.value.has(episodeKey(season, episode))
@@ -89,16 +92,17 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
         <button
           type="button"
           class="ef-back-btn"
-          :disabled="controller.applying.value"
+          :disabled="controller.applying.value || controller.probing.value"
           @click="controller.closePreview()"
         >
           <IconArrowLeft :size="15" aria-hidden="true" />
-          <span>返回全部文件</span>
+          <span>{{ isShareSource ? '返回分享列表' : '返回全部文件' }}</span>
         </button>
         <div v-if="plan" class="ef-summary-inline">
           <span>可补 <strong>{{ selectedCount }}</strong> / {{ plan.summary.missingTotal }} 集</span>
           <span v-if="plan.summary.batchCount > 1">· 分 {{ plan.summary.batchCount }} 批</span>
           <span v-if="plan.summary.inFlightCount">· {{ plan.summary.inFlightCount }} 集补缺中</span>
+          <span v-if="plan.summary.probeRequestsUsed">· 本次探测 {{ plan.summary.probeRequestsUsed }} 次 115</span>
         </div>
       </div>
 
@@ -109,7 +113,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
           label="补缺选片策略"
           density="compact"
           appearance="subtle"
-          :disabled="controller.applying.value"
+          :disabled="controller.applying.value || controller.probing.value"
           @update:model-value="handleStrategyChange"
         />
         <button
@@ -117,7 +121,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
           class="ef-refresh-btn"
           aria-label="重新试算补缺方案"
           title="重新试算"
-          :disabled="controller.planning.value || controller.applying.value"
+          :disabled="controller.planning.value || controller.probing.value || controller.applying.value"
           @click="emit('refresh')"
         >
           <IconRefresh :size="15" :class="{ 'ef-spin': controller.planning.value }" aria-hidden="true" />
@@ -141,8 +145,56 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
     <template v-else-if="plan">
       <p v-if="plan.searchIncomplete" role="status" class="ef-hint">
         <IconInfoCircle :size="14" aria-hidden="true" />
-        <span>当前仅基于已加载的 ED2K 文件试算，可返回继续加载更多频道或清单。</span>
+        <span>当前仅基于已加载的{{ isShareSource ? ' 115 分享' : ' ED2K 文件' }}试算，可返回继续加载更多频道或清单。</span>
       </p>
+
+      <p v-if="plan.probeNotice" role="status" class="ef-hint">
+        <IconInfoCircle :size="14" aria-hidden="true" />
+        <span>{{ plan.probeNotice }}</span>
+      </p>
+
+      <div v-if="isShareSource && probeCandidates.length" class="ef-probe-card">
+        <div class="ef-probe-head">
+          <div class="ef-probe-copy">
+            <strong>发现 {{ probeCandidates.length }} 条未标集数 / 疑似合集分享</strong>
+            <span>默认未请求 115；点击可按预算串行探测最多 3 条（同分享探过一次即在内存复用）</span>
+          </div>
+          <button
+            type="button"
+            class="ef-probe-btn"
+            :disabled="controller.busy.value"
+            @click="controller.probePending()"
+          >
+            <IconLoader2 v-if="controller.probing.value && !controller.probingID.value" :size="14" class="ef-spin" aria-hidden="true" />
+            <IconSearch v-else :size="14" aria-hidden="true" />
+            <span>{{ controller.probing.value && !controller.probingID.value ? '探测中…' : `探测疑似合集（最多 ${Math.min(probeCandidates.length, 3)} 条）` }}</span>
+          </button>
+        </div>
+        <details class="ef-probe-details">
+          <summary>查看待探测列表（{{ probeCandidates.length }}）</summary>
+          <ul class="ef-probe-list">
+            <li v-for="item in probeCandidates" :key="item.id">
+              <div class="ef-probe-item-main">
+                <span class="ef-probe-item-title" :title="item.title">{{ item.title || item.shareUrl }}</span>
+                <span class="ef-probe-item-meta">
+                  <template v-if="item.specs?.length">{{ item.specs.join(' · ') }}</template>
+                  <template v-if="item.size">{{ item.specs?.length ? ' · ' : '' }}{{ item.size }}</template>
+                  <template v-if="item.reason"> · {{ item.reason }}</template>
+                </span>
+              </div>
+              <button
+                type="button"
+                class="ef-probe-single-btn"
+                :disabled="controller.busy.value"
+                @click="controller.probePending([item.id])"
+              >
+                <IconLoader2 v-if="controller.probing.value && controller.probingID.value === item.id" :size="13" class="ef-spin" aria-hidden="true" />
+                <span>{{ controller.probing.value && controller.probingID.value === item.id ? '探测中' : '仅探此条' }}</span>
+              </button>
+            </li>
+          </ul>
+        </details>
+      </div>
 
       <div v-if="!plan.readiness.ready" role="status" class="ef-banner is-warning">
         <IconAlertTriangle :size="15" aria-hidden="true" />
@@ -151,7 +203,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
             <strong>单集可直接生成分享 STRM：</strong>{{ plan.readiness.setupMessage }}（多集批量转分享需先完成配置）
           </p>
           <p v-else>
-            <strong>分享 STRM 暂未就绪：</strong>{{ plan.readiness.setupMessage || '请先完成前置配置' }}（仍可使用底栏云下载或 ED2K STRM）
+            <strong>分享 STRM 暂未就绪：</strong>{{ plan.readiness.setupMessage || '请先完成前置配置' }}（仍可使用底栏{{ isShareSource ? ' 115 转存' : '云下载或 ED2K STRM' }}）
           </p>
           <div v-if="plan.readiness.issues.length" class="ef-issue-links">
             <RouterLink
@@ -184,7 +236,8 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
 
       <div v-if="!totalPlannedCount" class="ef-empty">
         <p v-if="!plan.summary.missingTotal">当前剧集已无待补的已播正季缺集。</p>
-        <p v-else>已加载的 ED2K 文件中没有可直接匹配缺集的明确单集，可返回继续读取清单或调整筛选后重试。</p>
+        <p v-else-if="isShareSource && probeCandidates.length">尚未通过标题直接命中缺集，可点击上方「探测疑似合集」按预算查看未标集数分享。</p>
+        <p v-else>已加载的{{ isShareSource ? ' 115 分享' : ' ED2K 文件' }}中没有可直接匹配缺集的明确单集，可返回继续读取清单或调整筛选后重试。</p>
       </div>
 
       <div v-else class="ef-seasons">
@@ -230,9 +283,12 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
                 <div class="ef-ep-headline">
                   <strong class="ef-ep-code">{{ formatEpisodeCode(item.season, item.episode) }}</strong>
                   <span v-if="item.qualityLabel || item.version" class="ef-ep-specs">{{ item.qualityLabel || item.version }}</span>
+                  <span v-if="item.evidence === 'declared'" class="ef-evidence-tag">提交时核验</span>
+                  <span v-else-if="item.evidence === 'snapshot'" class="ef-evidence-tag is-verified">已核验</span>
                 </div>
                 <p class="ef-ep-secondary">
                   <span class="ef-ep-filename">{{ item.fileName }}</span>
+                  <span v-if="isShareSource && item.transferSupported === false" class="ef-ep-note">子目录单集，仅支持分享 STRM</span>
                   <span v-if="item.reason && item.reason !== group.sharedReason" class="ef-ep-reason">{{ item.reason }}</span>
                 </p>
               </div>
@@ -277,6 +333,10 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
   min-width: 0;
   color: var(--search-dialog-text);
   font-size: 12px;
+}
+.dark .ef-view {
+  --ef-seg-indicator: var(--ed-seg-indicator, rgb(255 255 255 / 14%));
+  --ef-seg-shadow: var(--ed-seg-shadow, inset 0 0 0 1px rgb(255 255 255 / 12%));
 }
 .ef-toolbar {
   display: flex;
@@ -371,6 +431,89 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
   color: var(--search-dialog-muted);
 }
 .ef-hint > svg { flex: none; opacity: .85; }
+.ef-probe-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--search-dialog-card-border);
+  border-radius: 12px;
+  background: var(--search-dialog-card);
+}
+.ef-probe-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.ef-probe-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.ef-probe-copy strong { font-size: 12px; font-weight: 600; color: var(--search-dialog-text); }
+.ef-probe-copy span { font-size: 11px; color: var(--search-dialog-muted); }
+.ef-probe-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--search-dialog-action-background);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent);
+  color: var(--search-dialog-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color .15s ease;
+}
+.ef-probe-btn:disabled { opacity: .45; cursor: default; }
+.ef-probe-details { font-size: 11px; }
+.ef-probe-details summary { cursor: pointer; color: var(--search-dialog-muted); font-weight: 500; }
+.ef-probe-list { display: grid; gap: 6px; margin-top: 8px; }
+.ef-probe-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--search-dialog-card-border);
+}
+.ef-probe-item-main { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.ef-probe-item-title { color: var(--search-dialog-text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ef-probe-item-meta { color: var(--search-dialog-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ef-probe-single-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--search-dialog-secondary-background);
+  color: var(--search-dialog-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ef-probe-single-btn:disabled { opacity: .45; cursor: default; }
+.ef-evidence-tag {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--search-dialog-secondary-background);
+  color: var(--search-dialog-muted);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ef-evidence-tag.is-verified {
+  background: var(--search-dialog-action-background);
+  color: var(--search-dialog-primary);
+}
+.ef-ep-note {
+  flex: none;
+  color: #b45309;
+  white-space: nowrap;
+}
+.dark .ef-ep-note { color: #fcd34d; }
 .ef-banner {
   display: flex;
   align-items: flex-start;
@@ -578,8 +721,11 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
 @keyframes ef-spin { to { transform: rotate(360deg); } }
 
 @media (hover: hover) {
-  .ef-back-btn:hover:not(:disabled), .ef-refresh-btn:hover:not(:disabled) {
+  .ef-back-btn:hover:not(:disabled), .ef-refresh-btn:hover:not(:disabled), .ef-probe-single-btn:hover:not(:disabled) {
     background: var(--search-dialog-secondary-hover);
+  }
+  .ef-probe-btn:hover:not(:disabled) {
+    background: var(--search-dialog-action-hover);
   }
   .ef-episode-row:not(.is-disabled):hover {
     background: var(--search-dialog-tonal);

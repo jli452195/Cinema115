@@ -42,6 +42,9 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 		return empty, err
 	}
 	fingerprint := DirectLinkKey(legacy, in.Delivery, in.ED2KSTRMTargetID, string(cloud))
+	if v := in.ShareTransferTarget; v != nil {
+		fingerprint = DirectLinkKey(fingerprint, v.ProfileID, v.AccountID, v.TargetCID)
+	}
 	existing, err := s.store.EpisodeFillByRequest(ctx, in.RequestID)
 	if err == nil {
 		// 老版本只有分享 STRM，已受理请求仍允许按旧指纹核对。
@@ -124,14 +127,23 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 	}
 	now := time.Now().UTC()
 	job := model.EpisodeFillJob{ID: "efj_" + token, TMDBID: id, Source: snapshot.source, Delivery: in.Delivery, Strategy: snapshot.strategy, Status: "queued", Stage: "queued", Message: "已排队，等待投递至" + fillDeliveryName(in.Delivery), OutputDir: dir, CreatedAt: now, UpdatedAt: now, Total: len(picks)}
-	parts := splitEpisodeFill(picks, job.OutputDir, in.Delivery)
+	var parts []EpisodeFillPart
+	if job.Source == fillSourceShare {
+		parts = shareFillParts(picks, job.OutputDir, true)
+	} else {
+		parts = splitEpisodeFill(picks, job.OutputDir, in.Delivery)
+	}
 	dispatches := make([]model.EpisodeFillDispatch, len(parts))
 	for _, part := range parts {
 		job.Batches = append(job.Batches, model.EpisodeFillBatch{Index: part.Index, Status: "queued", Total: part.Count})
 	}
 	for _, v := range picks {
 		d := &dispatches[v.BatchIndex]
-		d.Links = append(d.Links, v.URL)
+		if job.Source == fillSourceShare {
+			d.Links = append(d.Links, v.sealed)
+		} else {
+			d.Links = append(d.Links, v.URL)
+		}
 		job.Items = append(job.Items, model.EpisodeFillItem{EpisodeKey: v.EpisodeKey, CandidateID: v.CandidateID, FileName: v.FileName, BatchIndex: v.BatchIndex, Status: "queued"})
 	}
 	for i, d := range dispatches {
@@ -148,7 +160,7 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 		return s.replay(ctx, r, fingerprint)
 	}
 	// 云下载是同步的远端写入，由后台工作器处理，不受网页请求中断影响。
-	if job.Delivery == fillCloud {
+	if job.Delivery == fillCloud || job.Source == fillSourceShare {
 		return job, nil
 	}
 	// 本地意图已经持久化，客户端断开不会丢失分片。后台按原请求号核对未确认的提交。

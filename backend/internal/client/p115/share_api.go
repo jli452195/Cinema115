@@ -24,6 +24,9 @@ const defaultShareRequestInterval = 250 * time.Millisecond
 // ErrShareSnapshotPending 仅表示分享快照正在生成，不代表登录失效或分享审核中。
 var ErrShareSnapshotPending = errors.New("115 正在生成文件快照")
 
+// 只对上游明确声明分享已取消或失效的情况缓存负结论。
+var ErrShareExpired = errors.New("115 分享已失效或已取消")
+
 // ShareClient 只请求固定的 115 API 地址，分享链接不作为网络请求目标。
 type ShareClient struct {
 	HTTP   *http.Client
@@ -153,6 +156,13 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 		}
 		if req.URL.Path == "/share/snap" && strings.TrimSpace(envelope.message()) == "正在生成文件快照" {
 			return nil, ErrShareSnapshotPending
+		}
+		if req.URL.Path == "/share/snap" || req.URL.Path == "/share/receive" {
+			for _, hint := range []string{"分享链接不存在", "分享已取消", "分享已失效", "分享已过期", "分享链接已失效", "分享链接已过期", "分享链接已取消", "分享不存在", "分享已被取消", "分享已被删除"} {
+				if strings.Contains(envelope.message(), hint) {
+					return nil, ErrShareExpired
+				}
+			}
 		}
 		return nil, fmt.Errorf("115 拒绝请求：%s", envelope.message())
 	}

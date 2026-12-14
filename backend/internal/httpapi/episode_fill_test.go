@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/client/tmdb"
 	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
@@ -51,7 +52,11 @@ func TestEpisodeFillHTTPContract(t *testing.T) {
 	r := gin.New()
 	admin := r.Group("/api/admin")
 	RegisterResourceMatch(admin, matcher)
-	RegisterEpisodeFill(admin, service.NewEpisodeFillService(store, matcher, shares))
+	fill := service.NewEpisodeFillService(store, matcher, shares)
+	if err := fill.EnableShare115(p115.NewShareClient(), p115.NewCloudClient(), &service.STRMGenerator{Root: root}, nil, nil, "test-secret"); err != nil {
+		t.Fatal(err)
+	}
+	RegisterEpisodeFill(admin, fill)
 	call := func(method, url, body string, status int) map[string]any {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -66,10 +71,26 @@ func TestEpisodeFillHTTPContract(t *testing.T) {
 		return response
 	}
 	const route = "library/tv/72505/episode-fill/"
+	const share = `{"source":"share115","shareCandidates":[{"id":"https://115cdn.com/s/abc?password=1234","shareUrl":"https://115cdn.com/s/abc?password=1234","title":"测试剧集 {tmdb-72505}","episode":"S01E01","specs":["1080p"],"size":"1 GB","channelTitle":"测试","versions":[],"postedAt":"2026-01-01T01:00:00Z"}]}`
+	for _, op := range []string{"plan", "probe"} {
+		body := share
+		if op == "probe" {
+			body = strings.TrimSuffix(share, "}") + `,"maxLinks":3,"maxRequests":6,"probeIds":["unused"]}`
+		}
+		p := call("POST", route+op, body, 200)["plan"].(map[string]any)
+		pick := p["episodes"].([]any)[0].(map[string]any)
+		if p["probeCandidates"] == nil || p["probeNotice"] != "" || pick["evidence"] != "declared" || pick["shareUrl"] == "" || pick["transferSupported"] == nil || p["summary"].(map[string]any)["probeRequestsUsed"] != float64(0) {
+			t.Fatal(p)
+		}
+		call("POST", route+"apply", `{"planId":"`+p["planId"].(string)+`","requestId":"try-transfer","delivery":"share_transfer","shareTransferTarget":{"profileId":"target","accountId":"a","targetCID":"9"}}`, 422)
+	}
+	call("POST", route+"probe", `{"source":"ed2k"}`, 400)
+	call("POST", route+"probe", `{"source":"share115","maxRequests":-1}`, 400)
+	call("POST", route+"probe", `{"source":"share115","bypass":true}`, 400)
 	const payload = `{"candidates":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1099511627","url":"ed2k://|file|Show.S01E01.mkv|1099511627|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|/","season":1,"episode":1,"version":"A","versionKey":"A","ambiguousEpisode":false}]}`
 	preview := func() string {
 		plan := call("POST", route+"plan", payload, 200)["plan"].(map[string]any)
-		if len(plan["episodes"].([]any)) != 1 || plan["skipped"] == nil || plan["uncovered"] == nil || plan["strategy"] != "season_consistency" {
+		if len(plan["episodes"].([]any)) != 1 || plan["skipped"] == nil || plan["uncovered"] == nil || plan["probeCandidates"] == nil || plan["strategy"] != "season_consistency" {
 			t.Fatal(plan)
 		}
 		if plan["summary"].(map[string]any)["ignoredCandidateCount"] != float64(0) || !strings.HasPrefix(plan["episodes"].([]any)[0].(map[string]any)["url"].(string), "ed2k://|file|") {

@@ -3,9 +3,9 @@
  * 与后端 /api/admin/library/tv/:id/episode-fill/* 及 /api/admin/episode-fill/jobs/:id 契约对齐。
  */
 
-export type EpisodeFillSource = 'ed2k'
+export type EpisodeFillSource = 'ed2k' | 'share115'
 
-export type EpisodeFillDelivery = 'share_strm' | 'ed2k_strm' | 'cloud_download'
+export type EpisodeFillDelivery = 'share_strm' | 'ed2k_strm' | 'cloud_download' | 'share_transfer'
 
 export type EpisodeFillStrategy = 'season_consistency' | 'quality_first'
 
@@ -14,6 +14,8 @@ export interface EpisodeFillCloudTarget {
   accountId: string
   targetCID: string
 }
+
+export type EpisodeFillShareTransferTarget = EpisodeFillCloudTarget
 
 export interface EpisodeCoordinate {
   season: number
@@ -36,12 +38,31 @@ export interface EpisodeFillCandidateInput {
   ambiguousEpisode?: boolean
 }
 
+export interface EpisodeFillShareCandidateInput {
+  id: string
+  shareUrl: string
+  title: string
+  episode?: string
+  specs?: string[]
+  size?: string
+  postedAt?: string
+  channelTitle?: string
+  versions?: string[]
+}
+
 export interface EpisodeFillPlanRequest {
   source: EpisodeFillSource
   strategy: EpisodeFillStrategy
   scope?: EpisodeFillScope
   searchIncomplete: boolean
-  candidates: EpisodeFillCandidateInput[]
+  candidates?: EpisodeFillCandidateInput[]
+  shareCandidates?: EpisodeFillShareCandidateInput[]
+}
+
+export interface EpisodeFillProbeRequest extends EpisodeFillPlanRequest {
+  probeIds?: string[]
+  maxLinks?: number
+  maxRequests?: number
 }
 
 export interface EpisodeFillReadinessIssue {
@@ -67,13 +88,20 @@ export interface EpisodeFillPlanSummary {
   inFlightCount: number
   batchCount: number
   ignoredCandidateCount?: number
+  probePendingCount?: number
+  probeRequestsUsed?: number
 }
+
+export type EpisodeFillEvidence = 'snapshot' | 'declared'
 
 export interface EpisodeFillPlannedEpisode {
   season: number
   episode: number
   candidateId: string
   url?: string
+  shareUrl?: string
+  evidence?: EpisodeFillEvidence
+  transferSupported?: boolean
   fileName: string
   size: number
   version: string
@@ -81,6 +109,16 @@ export interface EpisodeFillPlannedEpisode {
   score: number
   reason: string
   batchIndex: number
+}
+
+export interface EpisodeFillProbeCandidate {
+  id: string
+  shareUrl: string
+  title: string
+  specs: string[]
+  size: string
+  postedAt: string
+  reason: string
 }
 
 export type EpisodeFillSkipCode =
@@ -123,6 +161,8 @@ export interface EpisodeFillPlan {
   skipped: EpisodeFillSkippedItem[]
   uncovered: EpisodeCoordinate[]
   batches: EpisodeFillPlannedBatch[]
+  probeCandidates?: EpisodeFillProbeCandidate[]
+  probeNotice?: string
 }
 
 export interface EpisodeFillPlanResponse {
@@ -136,6 +176,7 @@ export interface EpisodeFillApplyRequest {
   selectedEpisodes?: EpisodeCoordinate[]
   ed2kStrmTargetId?: string
   cloudDownloadTarget?: EpisodeFillCloudTarget
+  shareTransferTarget?: EpisodeFillShareTransferTarget
 }
 
 export type EpisodeFillJobStatus =

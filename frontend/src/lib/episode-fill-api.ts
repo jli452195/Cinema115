@@ -5,6 +5,7 @@ import type {
   EpisodeFillJobsResponse,
   EpisodeFillPlanRequest,
   EpisodeFillPlanResponse,
+  EpisodeFillProbeRequest,
 } from '../types/episodeFill'
 
 interface AdminRequestError extends Error {
@@ -47,6 +48,26 @@ export function planEpisodeFill(
   return adminJSONRequest<EpisodeFillPlanResponse>(
     token,
     `/api/admin/library/tv/${encodeURIComponent(tmdbId)}/episode-fill/plan`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    },
+  )
+}
+
+/**
+ * 按预算按需探测未标集数/疑似合集的 115 分享链接，并返回刷新后的补缺计划。
+ */
+export function probeEpisodeFill(
+  token: string,
+  tmdbId: string,
+  payload: EpisodeFillProbeRequest,
+  signal?: AbortSignal,
+): Promise<EpisodeFillPlanResponse> {
+  return adminJSONRequest<EpisodeFillPlanResponse>(
+    token,
+    `/api/admin/library/tv/${encodeURIComponent(tmdbId)}/episode-fill/probe`,
     {
       method: 'POST',
       body: JSON.stringify(payload),

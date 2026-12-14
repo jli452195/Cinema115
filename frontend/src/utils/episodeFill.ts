@@ -6,9 +6,12 @@ import type {
   EpisodeFillJobStage,
   EpisodeFillJobStatus,
   EpisodeFillPlannedEpisode,
+  EpisodeFillShareCandidateInput,
+  EpisodeFillSource,
 } from '../types/episodeFill'
 import { formatEpisodeRanges } from '../types/seasonLibrary'
 import type { TelegramFile } from './telegramFiles'
+import type { TelegramShareCard } from './telegramShares'
 
 export interface SeasonPlannedGroup {
   season: number
@@ -73,6 +76,30 @@ export function buildED2KEpisodeFillCandidates(files: readonly TelegramFile[]): 
 }
 
 /**
+ * 将 TG 频道搜索聚合后的 115 分享卡片展平为后端 plan/probe 的分享候选载荷。
+ */
+export function buildShare115EpisodeFillCandidates(cards: readonly TelegramShareCard[]): EpisodeFillShareCandidateInput[] {
+  const candidates: EpisodeFillShareCandidateInput[] = []
+  for (const card of cards) {
+    for (const link of card.links) {
+      const specs = link.metadata?.specs?.length ? link.metadata.specs : card.metadata?.specs
+      candidates.push({
+        id: link.id,
+        shareUrl: link.url,
+        title: card.title || card.pageTitle || '',
+        episode: link.metadata?.episode || card.metadata?.episode || '',
+        specs: specs ? [...specs] : [],
+        size: link.metadata?.size || card.metadata?.size || '',
+        postedAt: card.postedAt || '',
+        channelTitle: card.channelTitle || '',
+        versions: link.versions.length ? [...link.versions] : [],
+      })
+    }
+  }
+  return candidates
+}
+
+/**
  * 将已规划的剧集按季分组并生成区间文案。
  */
 export function groupPlannedEpisodesBySeason(episodes: readonly EpisodeFillPlannedEpisode[]): SeasonPlannedGroup[] {
@@ -125,30 +152,36 @@ export function episodeFillDeliveryLabel(delivery?: EpisodeFillDelivery): string
       return 'ED2K STRM'
     case 'cloud_download':
       return '云下载'
+    case 'share_transfer':
+      return '115 转存'
     default:
       return '分享 STRM'
   }
 }
 
-export function episodeFillDeliveryRoute(delivery?: EpisodeFillDelivery): string {
+export function episodeFillDeliveryRoute(delivery?: EpisodeFillDelivery, source?: EpisodeFillSource): string {
   switch (delivery) {
     case 'ed2k_strm':
       return '/115/ed2k-strm'
     case 'cloud_download':
       return '/115/cloud-download'
+    case 'share_transfer':
+      return '/115/share'
     default:
-      return '/115/ed2k-share'
+      return source === 'share115' ? '/115/share' : '/115/ed2k-share'
   }
 }
 
-export function episodeFillDeliveryLinkLabel(delivery?: EpisodeFillDelivery): string {
+export function episodeFillDeliveryLinkLabel(delivery?: EpisodeFillDelivery, source?: EpisodeFillSource): string {
   switch (delivery) {
     case 'ed2k_strm':
       return '查看 STRM 任务'
     case 'cloud_download':
       return '查看云下载'
+    case 'share_transfer':
+      return '查看 115 转存'
     default:
-      return '查看分享任务'
+      return source === 'share115' ? '查看分享 STRM' : '查看分享任务'
   }
 }
 
@@ -165,11 +198,18 @@ export function episodeFillStageLabel(
     case 'queued':
       return '已受理'
     case 'preparing':
-      return delivery === 'ed2k_strm' ? '校验并生成 STRM' : delivery === 'cloud_download' ? '提交云下载中' : '离线准备中'
+      if (delivery === 'ed2k_strm') return '校验并生成 STRM'
+      if (delivery === 'cloud_download') return '提交云下载中'
+      if (delivery === 'share_transfer') return '核验并转存中'
+      return '准备与核验中'
     case 'publishing':
-      return delivery === 'ed2k_strm' ? '写入 ED2K STRM' : '创建分享与 STRM'
+      if (delivery === 'ed2k_strm') return '写入 ED2K STRM'
+      if (delivery === 'share_transfer') return '提交 115 转存'
+      return '生成分享 STRM'
     case 'written':
-      return delivery === 'cloud_download' ? '已提交云下载' : 'STRM 已写入'
+      if (delivery === 'cloud_download') return '已提交云下载'
+      if (delivery === 'share_transfer') return '已转存到 115'
+      return 'STRM 已写入'
     case 'refreshing_emby':
       return '等待 Emby 入库'
     default:

@@ -10,6 +10,7 @@ import {
   isEpisodeFillConflictError,
   isEpisodeFillUnknownOutcomeError,
   planEpisodeFill,
+  probeEpisodeFill,
 } from '../lib/episode-fill-api'
 import type {
   EpisodeCoordinate,
@@ -18,10 +19,14 @@ import type {
   EpisodeFillDelivery,
   EpisodeFillJob,
   EpisodeFillPlan,
+  EpisodeFillPlanRequest,
+  EpisodeFillShareTransferTarget,
+  EpisodeFillSource,
   EpisodeFillStrategy,
 } from '../types/episodeFill'
 import {
   buildED2KEpisodeFillCandidates,
+  buildShare115EpisodeFillCandidates,
   episodeFillDeliveryLabel,
   episodeFillDeliveryLinkLabel,
   episodeFillDeliveryRoute,
@@ -30,6 +35,7 @@ import {
   isEpisodeFillJobActive,
 } from '../utils/episodeFill'
 import type { TelegramFile } from '../utils/telegramFiles'
+import type { TelegramShareCard } from '../utils/telegramShares'
 import { clearPortalSession } from './usePortalAuth'
 import { useToast } from './useToast'
 
@@ -38,6 +44,7 @@ export interface UseEpisodeFillOptions {
   signal: AbortSignal
   kind?: 'movie' | 'tv'
   tmdbId?: string
+  source?: EpisodeFillSource
   isExternalBusy?: () => boolean
   onNavigate?: (route: string) => void
 }
@@ -45,16 +52,20 @@ export interface UseEpisodeFillOptions {
 export interface EpisodeFillSubmitTargets {
   ed2kStrmTargetId?: string
   cloudDownloadTarget?: EpisodeFillCloudTarget
+  shareTransferTarget?: EpisodeFillShareTransferTarget
 }
 
 const POLL_INTERVAL_MS = 3500
 
 export function useEpisodeFill(options: UseEpisodeFillOptions) {
   const toast = useToast()
+  const source: EpisodeFillSource = options.source || 'ed2k'
   const enabled = computed(() => options.kind === 'tv' && /^\d+$/.test((options.tmdbId || '').trim()))
   const strategy = ref<EpisodeFillStrategy>('season_consistency')
   const previewOpen = ref(false)
   const planning = ref(false)
+  const probing = ref(false)
+  const probingID = ref('')
   const applying = ref(false)
   const applyingDelivery = ref<EpisodeFillDelivery | ''>('')
   const plan = shallowRef<EpisodeFillPlan>()
@@ -71,10 +82,11 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   let planAbort: AbortController | undefined
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let pollAbort: AbortController | undefined
-  let lastSourceFiles: readonly TelegramFile[] = []
+  let lastED2KFiles: readonly TelegramFile[] = []
+  let lastShareCards: readonly TelegramShareCard[] = []
   let lastSearchIncomplete = false
 
-  const busy = computed(() => planning.value || applying.value || Boolean(options.isExternalBusy?.()))
+  const busy = computed(() => planning.value || probing.value || applying.value || Boolean(options.isExternalBusy?.()))
   const selectedEpisodes = computed(() =>
     (plan.value?.episodes || []).filter(item => selectedKeys.value.has(episodeKey(item.season, item.episode))),
   )
@@ -84,12 +96,35 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     const count = selectedEpisodes.value.length
     if (!current || count === 0) return false
     if (current.readiness.ready) return true
-    // 后端在单集子集提交时不强制要求整理暂存目录，前端同步放行。
+    if (source !== 'ed2k') return false
+    // ED2K 单集子集提交时不强制要求整理暂存目录，前端同步放行。
     return count === 1
       && current.readiness.issues.length > 0
       && current.readiness.issues.every(issue => issue.code === 'staging_required')
   })
+  const canSubmitTransferForSelection = computed(() => {
+    if (source !== 'share115') return false
+    if (!selectedEpisodes.value.length) return false
+    return selectedEpisodes.value.every(item => item.transferSupported !== false)
+  })
   const visibleJob = computed(() => (jobDismissed.value ? undefined : activeJob.value))
+
+  function buildPlanPayload(searchIncomplete: boolean): EpisodeFillPlanRequest {
+    if (source === 'share115') {
+      return {
+        source: 'share115',
+        strategy: strategy.value,
+        searchIncomplete,
+        shareCandidates: buildShare115EpisodeFillCandidates(lastShareCards),
+      }
+    }
+    return {
+      source: 'ed2k',
+      strategy: strategy.value,
+      searchIncomplete,
+      candidates: buildED2KEpisodeFillCandidates(lastED2KFiles),
+    }
+  }
 
   function stopPolling() {
     if (pollTimer !== undefined) {
@@ -137,12 +172,13 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     loadingJobs.value = true
     try {
       const { jobs } = await fetchTVEpisodeFillJobs(options.token, options.tmdbId!, {
-        limit: 5,
+        limit: 10,
         signal: options.signal,
       })
       if (options.signal.aborted) return
-      const running = jobs.find(job => isEpisodeFillJobActive(job))
-      const latest = running || jobs[0]
+      const matching = jobs.filter(job => (job.source || 'ed2k') === source)
+      const running = matching.find(job => isEpisodeFillJobActive(job))
+      const latest = running || matching[0]
       if (latest && (running || latest.status === 'attention' || latest.status === 'partial')) {
         activeJob.value = latest
         jobDismissed.value = false
@@ -156,9 +192,8 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     }
   }
 
-  async function requestPlan(files: readonly TelegramFile[], searchIncomplete: boolean) {
-    if (!enabled.value || applying.value || options.signal.aborted) return
-    lastSourceFiles = files
+  async function runPlan(searchIncomplete: boolean) {
+    if (!enabled.value || applying.value || probing.value || options.signal.aborted) return
     lastSearchIncomplete = searchIncomplete
     planAbort?.abort()
     planAbort = new AbortController()
@@ -170,16 +205,10 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     applyNeedsReplan.value = false
     pendingApply.value = undefined
     try {
-      const candidates = buildED2KEpisodeFillCandidates(files)
       const { plan: nextPlan } = await planEpisodeFill(
         options.token,
         options.tmdbId!,
-        {
-          source: 'ed2k',
-          strategy: strategy.value,
-          searchIncomplete,
-          candidates,
-        },
+        buildPlanPayload(searchIncomplete),
         signal,
       )
       if (signal.aborted || revision !== planRevision) return
@@ -194,14 +223,69 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     }
   }
 
-  function openPreview(files: readonly TelegramFile[], searchIncomplete: boolean) {
+  async function probePending(probeIds?: string[]) {
+    if (source !== 'share115' || !enabled.value || busy.value || options.signal.aborted) return
+    planAbort?.abort()
+    planAbort = new AbortController()
+    const revision = ++planRevision
+    const signal = AbortSignal.any([options.signal, planAbort.signal])
+    probing.value = true
+    probingID.value = probeIds?.length === 1 ? probeIds[0]! : ''
+    applyError.value = ''
+    applyNeedsReplan.value = false
+    pendingApply.value = undefined
+    try {
+      const base = buildPlanPayload(lastSearchIncomplete)
+      const { plan: nextPlan } = await probeEpisodeFill(
+        options.token,
+        options.tmdbId!,
+        {
+          ...base,
+          ...(probeIds?.length ? { probeIds } : {}),
+          maxLinks: probeIds?.length ? Math.min(probeIds.length, 3) : 3,
+          maxRequests: 6,
+        },
+        signal,
+      )
+      if (signal.aborted || revision !== planRevision) return
+      plan.value = nextPlan
+      selectedKeys.value = new Set(nextPlan.episodes.map(item => episodeKey(item.season, item.episode)))
+      const used = nextPlan.summary.probeRequestsUsed || 0
+      const covered = nextPlan.summary.selectedCount
+      toast.success(
+        nextPlan.probeNotice || `探测完成（消耗 ${used} 次 115 请求），当前可补 ${covered} / ${nextPlan.summary.missingTotal} 集。`,
+        { title: '115 分享探测完成' },
+      )
+    } catch (error) {
+      if (signal.aborted || revision !== planRevision || isEpisodeFillAbortError(error)) return
+      if (getEpisodeFillErrorStatus(error) === 401) clearPortalSession(options.token)
+      const message = getEpisodeFillErrorMessage(error, '探测 115 分享失败，请稍后重试')
+      applyError.value = message
+      toast.warning(message, { title: '探测未完成' })
+    } finally {
+      if (revision === planRevision) {
+        probing.value = false
+        probingID.value = ''
+      }
+    }
+  }
+
+  function openPreview(items: readonly TelegramFile[] | readonly TelegramShareCard[], searchIncomplete: boolean) {
     if (!enabled.value) return
+    if (source === 'share115') lastShareCards = items as readonly TelegramShareCard[]
+    else lastED2KFiles = items as readonly TelegramFile[]
     previewOpen.value = true
-    void requestPlan(files, searchIncomplete)
+    void runPlan(searchIncomplete)
+  }
+
+  function refreshPlan(items: readonly TelegramFile[] | readonly TelegramShareCard[], searchIncomplete: boolean) {
+    if (source === 'share115') lastShareCards = items as readonly TelegramShareCard[]
+    else lastED2KFiles = items as readonly TelegramFile[]
+    return runPlan(searchIncomplete)
   }
 
   function closePreview() {
-    if (applying.value) return
+    if (applying.value || probing.value) return
     planAbort?.abort()
     previewOpen.value = false
     planError.value = ''
@@ -211,15 +295,15 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   }
 
   function setStrategy(next: EpisodeFillStrategy) {
-    if (strategy.value === next || applying.value) return
+    if (strategy.value === next || applying.value || probing.value) return
     strategy.value = next
     if (previewOpen.value) {
-      void requestPlan(lastSourceFiles, lastSearchIncomplete)
+      void runPlan(lastSearchIncomplete)
     }
   }
 
   function toggleEpisode(season: number, episode: number) {
-    if (applying.value || pendingApply.value) return
+    if (applying.value || probing.value || pendingApply.value) return
     const key = episodeKey(season, episode)
     const next = new Set(selectedKeys.value)
     if (next.has(key)) next.delete(key)
@@ -229,7 +313,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   }
 
   function toggleSeason(season: number) {
-    if (applying.value || pendingApply.value || !plan.value) return
+    if (applying.value || probing.value || pendingApply.value || !plan.value) return
     const seasonItems = plan.value.episodes.filter(item => item.season === season)
     if (!seasonItems.length) return
     const allSelected = seasonItems.every(item => selectedKeys.value.has(episodeKey(item.season, item.episode)))
@@ -244,13 +328,13 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   }
 
   function clearSelectedEpisodes() {
-    if (applying.value || pendingApply.value) return
+    if (applying.value || probing.value || pendingApply.value) return
     selectedKeys.value = new Set()
     applyError.value = ''
   }
 
   function selectAllEpisodes() {
-    if (applying.value || pendingApply.value || !plan.value) return
+    if (applying.value || probing.value || pendingApply.value || !plan.value) return
     selectedKeys.value = new Set(plan.value.episodes.map(item => episodeKey(item.season, item.episode)))
     applyError.value = ''
   }
@@ -263,7 +347,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     applyError.value = ''
     applyNeedsReplan.value = false
     try {
-      const signal = AbortSignal.any([options.signal, AbortSignal.timeout(30000)])
+      const signal = AbortSignal.any([options.signal, AbortSignal.timeout(45000)])
       const { job } = await applyEpisodeFill(options.token, options.tmdbId!, payload, signal)
       if (options.signal.aborted) return
       pendingApply.value = undefined
@@ -272,10 +356,11 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       previewOpen.value = false
       if (isEpisodeFillJobActive(job)) schedulePoll(job.id)
       const jobDelivery = job.delivery || delivery
-      const route = episodeFillDeliveryRoute(jobDelivery)
+      const jobSource = job.source || source
+      const route = episodeFillDeliveryRoute(jobDelivery, jobSource)
       const label = episodeFillDeliveryLabel(jobDelivery)
       const action = options.onNavigate
-        ? { label: episodeFillDeliveryLinkLabel(jobDelivery), onClick: () => options.onNavigate!(route) }
+        ? { label: episodeFillDeliveryLinkLabel(jobDelivery, jobSource), onClick: () => options.onNavigate!(route) }
         : undefined
       toast.success(
         retry
@@ -330,6 +415,16 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       applyError.value = '请先在上方选择云下载目标目录'
       return
     }
+    if (delivery === 'share_transfer') {
+      if (!targets.shareTransferTarget) {
+        applyError.value = '请先在上方选择 115 转存目录'
+        return
+      }
+      if (!canSubmitTransferForSelection.value) {
+        applyError.value = '所选剧集中包含分享子目录内的单集，暂不支持精准转存，请取消勾选或改用分享 STRM'
+        return
+      }
+    }
     const picked: EpisodeCoordinate[] = selectedEpisodes.value.map(item => ({
       season: item.season,
       episode: item.episode,
@@ -341,6 +436,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       selectedEpisodes: picked,
       ...(delivery === 'ed2k_strm' ? { ed2kStrmTargetId: targets.ed2kStrmTargetId } : {}),
       ...(delivery === 'cloud_download' ? { cloudDownloadTarget: targets.cloudDownloadTarget } : {}),
+      ...(delivery === 'share_transfer' ? { shareTransferTarget: targets.shareTransferTarget } : {}),
     }
     void executeApply(payload, false)
   }
@@ -364,10 +460,13 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   })
 
   return {
+    source,
     enabled,
     strategy,
     previewOpen,
     planning,
+    probing,
+    probingID,
     applying,
     applyingDelivery,
     busy,
@@ -379,12 +478,14 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     selectedEpisodes,
     selectedCandidateIDs,
     canSubmitShareForSelection,
+    canSubmitTransferForSelection,
     pendingApply,
     activeJob,
     visibleJob,
     loadRecentJobs,
     openPreview,
-    refreshPlan: (files: readonly TelegramFile[], searchIncomplete: boolean) => requestPlan(files, searchIncomplete),
+    refreshPlan,
+    probePending,
     closePreview,
     setStrategy,
     toggleEpisode,

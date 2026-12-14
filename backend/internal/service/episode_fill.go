@@ -18,6 +18,8 @@ const (
 	fillShare         = "share_strm"
 	fillDirect        = "ed2k_strm"
 	fillCloud         = "cloud_download"
+	fillTransfer      = "share_transfer"
+	fillSourceShare   = "share115"
 	fillTTL           = 15 * time.Minute
 	maxFillCandidates = 5000
 )
@@ -47,14 +49,16 @@ type EpisodeFillCandidate struct {
 }
 
 type EpisodeFillInput struct {
-	Source           string                 `json:"source"`
-	Strategy         string                 `json:"strategy"`
-	Scope            EpisodeFillScope       `json:"scope"`
-	SearchIncomplete bool                   `json:"searchIncomplete"`
-	Candidates       []EpisodeFillCandidate `json:"candidates"`
+	ShareCandidates  []EpisodeFillShareCandidate `json:"shareCandidates"`
+	Source           string                      `json:"source"`
+	Strategy         string                      `json:"strategy"`
+	Scope            EpisodeFillScope            `json:"scope"`
+	SearchIncomplete bool                        `json:"searchIncomplete"`
+	Candidates       []EpisodeFillCandidate      `json:"candidates"`
 }
 
 type EpisodeFillSelection struct {
+	ShareTransferTarget *CloudTargetSelection `json:"shareTransferTarget"`
 	Delivery            string                `json:"delivery"`
 	ED2KSTRMTargetID    string                `json:"ed2kStrmTargetId"`
 	CloudDownloadTarget *CloudTargetSelection `json:"cloudDownloadTarget"`
@@ -78,6 +82,8 @@ type EpisodeFillReadiness struct {
 }
 
 type EpisodeFillSummary struct {
+	ProbePendingCount     int `json:"probePendingCount"`
+	ProbeRequestsUsed     int `json:"probeRequestsUsed"`
 	IgnoredCandidateCount int `json:"ignoredCandidateCount"`
 	MissingTotal          int `json:"missingTotal"`
 	SelectedCount         int `json:"selectedCount"`
@@ -89,16 +95,21 @@ type EpisodeFillSummary struct {
 
 type EpisodeFillPick struct {
 	model.EpisodeKey
-	CandidateID  string `json:"candidateId"`
-	FileName     string `json:"fileName"`
-	Size         int64  `json:"size"`
-	Version      string `json:"version"`
-	QualityLabel string `json:"qualityLabel"`
-	Score        int    `json:"score"`
-	Reason       string `json:"reason"`
-	BatchIndex   int    `json:"batchIndex"`
-	URL          string `json:"url"`
-	group        string
+	Evidence          string `json:"evidence,omitempty"`
+	ShareURL          string `json:"shareUrl,omitempty"`
+	TransferSupported bool   `json:"transferSupported"`
+	shareKey          string
+	sealed            string
+	CandidateID       string `json:"candidateId"`
+	FileName          string `json:"fileName"`
+	Size              int64  `json:"size"`
+	Version           string `json:"version"`
+	QualityLabel      string `json:"qualityLabel"`
+	Score             int    `json:"score"`
+	Reason            string `json:"reason"`
+	BatchIndex        int    `json:"batchIndex"`
+	URL               string `json:"url"`
+	group             string
 }
 type EpisodeFillSkip struct {
 	model.EpisodeKey
@@ -114,19 +125,21 @@ type EpisodeFillPart struct {
 	OutputDir string `json:"outputDir"`
 }
 type EpisodeFillPlan struct {
-	PlanID            string               `json:"planId"`
-	ExpiresAt         time.Time            `json:"expiresAt"`
-	TMDBID            int                  `json:"tmdbId"`
-	Source            string               `json:"source"`
-	Strategy          string               `json:"strategy"`
-	NumberingRevision int64                `json:"numberingRevision"`
-	SearchIncomplete  bool                 `json:"searchIncomplete"`
-	Readiness         EpisodeFillReadiness `json:"readiness"`
-	Summary           EpisodeFillSummary   `json:"summary"`
-	Episodes          []EpisodeFillPick    `json:"episodes"`
-	Skipped           []EpisodeFillSkip    `json:"skipped"`
-	Uncovered         []model.EpisodeKey   `json:"uncovered"`
-	Batches           []EpisodeFillPart    `json:"batches"`
+	ProbeCandidates   []EpisodeFillProbeCandidate `json:"probeCandidates"`
+	ProbeNotice       string                      `json:"probeNotice"`
+	PlanID            string                      `json:"planId"`
+	ExpiresAt         time.Time                   `json:"expiresAt"`
+	TMDBID            int                         `json:"tmdbId"`
+	Source            string                      `json:"source"`
+	Strategy          string                      `json:"strategy"`
+	NumberingRevision int64                       `json:"numberingRevision"`
+	SearchIncomplete  bool                        `json:"searchIncomplete"`
+	Readiness         EpisodeFillReadiness        `json:"readiness"`
+	Summary           EpisodeFillSummary          `json:"summary"`
+	Episodes          []EpisodeFillPick           `json:"episodes"`
+	Skipped           []EpisodeFillSkip           `json:"skipped"`
+	Uncovered         []model.EpisodeKey          `json:"uncovered"`
+	Batches           []EpisodeFillPart           `json:"batches"`
 }
 
 type fillSnapshot struct {
@@ -137,10 +150,12 @@ type fillSnapshot struct {
 	scope             string
 	target            model.EpisodeFillTarget
 	direct, cloud     map[string]model.EpisodeFillTarget
+	transfers         map[string]model.EpisodeFillTarget
 	picks             []EpisodeFillPick
 }
 
 type EpisodeFillService struct {
+	share115       *fillShareService
 	ED2KSTRM       *ED2KSTRMService
 	CloudDownloads *CloudDownloadService
 	CloudSettings  *CloudDownloadSettings
@@ -181,6 +196,13 @@ func (s *EpisodeFillService) remember(id string, snapshot fillSnapshot) {
 		delete(s.plans, oldest)
 	}
 	snapshot.picks = slices.Clone(snapshot.picks)
+	for i := range snapshot.picks {
+		snapshot.picks[i].ShareURL = ""
+		if snapshot.picks[i].Evidence == "declared" {
+			// 帖子正文可能夹带分享参数，待核验的任务仅保留标准集号。
+			snapshot.picks[i].FileName = episodeLabel(snapshot.picks[i].Season, snapshot.picks[i].Episode)
+		}
+	}
 	s.plans[id] = snapshot
 }
 
@@ -219,6 +241,10 @@ func fillReadiness(target model.EpisodeFillTarget, setup error, generation Gener
 }
 
 func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInput) (EpisodeFillPlan, error) {
+	return s.plan(ctx, id, in, nil)
+}
+
+func (s *EpisodeFillService) plan(ctx context.Context, id int, in EpisodeFillInput, probe *EpisodeFillProbeInput) (EpisodeFillPlan, error) {
 	var p EpisodeFillPlan
 	if in.Source == "" {
 		in.Source = "ed2k"
@@ -226,7 +252,10 @@ func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInp
 	if in.Strategy == "" {
 		in.Strategy = fillConsistent
 	}
-	if id < 1 || in.Source != "ed2k" || in.Strategy != fillConsistent && in.Strategy != fillQuality || len(in.Candidates) > maxFillCandidates {
+	if len(in.ShareCandidates) > 500 || in.Source == fillSourceShare && len(in.Candidates) > 0 || in.Source != "share115" && len(in.ShareCandidates) > 0 {
+		return p, fillError("invalid_request", "请检查分享来源，每次最多预览 500 个分享链接")
+	}
+	if id < 1 || in.Source != "ed2k" && in.Source != fillSourceShare || in.Strategy != fillConsistent && in.Strategy != fillQuality || len(in.Candidates) > maxFillCandidates {
 		return p, fillError("invalid_request", "请检查剧集、来源和选片策略，每次最多预览 5000 个候选文件")
 	}
 	seasons := make(map[int]bool)
@@ -244,7 +273,8 @@ func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInp
 		episodes[k] = true
 	}
 	scope := s.libraryScope()
-	identity, missing, _, err := s.matcher.mediaSnapshot(ctx, "tv", id)
+	dates := make(map[model.EpisodeKey]string)
+	identity, missing, _, err := s.matcher.mediaSnapshot(ctx, "tv", id, dates)
 	if identity.Numbering != nil && identity.Numbering.GroupID != "" && len(missing) == 0 {
 		return p, fillError("unsupported_numbering", "自定义季集方案暂不支持自动补集")
 	}
@@ -256,11 +286,12 @@ func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInp
 		return p, err
 	}
 	p = EpisodeFillPlan{PlanID: "efp_" + token, TMDBID: id, Strategy: in.Strategy, Source: in.Source, SearchIncomplete: in.SearchIncomplete,
-		Episodes: []EpisodeFillPick{}, Skipped: []EpisodeFillSkip{}, Uncovered: []model.EpisodeKey{}, Batches: []EpisodeFillPart{}}
+		ProbeCandidates: []EpisodeFillProbeCandidate{},
+		Episodes:        []EpisodeFillPick{}, Skipped: []EpisodeFillSkip{}, Uncovered: []model.EpisodeKey{}, Batches: []EpisodeFillPart{}}
 	if identity.Numbering != nil {
 		p.NumberingRevision = identity.Numbering.Revision
 	}
-	_, settings, target, setup := s.shares.prepareTarget("")
+	account, settings, target, setup := s.shares.prepareTarget("")
 	active, err := s.store.EpisodeFillActive(ctx, id)
 	if err != nil {
 		return p, err
@@ -288,21 +319,37 @@ func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInp
 	if err != nil {
 		return p, err
 	}
-	if len(ordered) > 0 {
-		if err := p.selectED2K(ctx, in.Candidates, wanted, ordered, policy); err != nil {
+	snapshot := fillSnapshot{id: id, strategy: p.Strategy, source: p.Source, numbering: p.NumberingRevision, policy: revision, scope: scope, target: target}
+	if in.Source == fillSourceShare {
+		if s.share115 == nil {
+			return p, fillError("setup_not_ready", "115 分享补集尚未初始化")
+		}
+		snapshot.target = shareFillTarget(target)
+		snapshot.transfers = s.share115.transferTargets(account)
+		if err := s.share115.plan(ctx, &p, in.ShareCandidates, probe, account, identity, ordered, dates, policy); err != nil {
 			return p, err
 		}
+		p.Readiness = shareFillReadiness(target, setup, settings, p.Episodes)
+		p.Batches = shareFillParts(p.Episodes, p.Readiness.OutputDir, false)
 	} else {
-		p.Summary.IgnoredCandidateCount = len(in.Candidates)
+		if len(ordered) > 0 {
+			if err := p.selectED2K(ctx, in.Candidates, wanted, ordered, policy); err != nil {
+				return p, err
+			}
+		} else {
+			p.Summary.IgnoredCandidateCount = len(in.Candidates)
+		}
+		p.Readiness = fillReadiness(target, setup, settings.Generation, p.Episodes)
+		p.Batches = splitEpisodeFill(p.Episodes, p.Readiness.OutputDir, fillShare)
+		snapshot.direct, snapshot.cloud = s.directTargets(ctx), s.cloudTargets()
 	}
-	p.Readiness = fillReadiness(target, setup, settings.Generation, p.Episodes)
-	p.Batches = splitEpisodeFill(p.Episodes, p.Readiness.OutputDir, fillShare)
 	p.Summary.SelectedCount = len(p.Episodes)
 	p.Summary.UncoveredCount = len(p.Uncovered)
 	p.Summary.SkippedCount = len(p.Skipped)
 	p.Summary.BatchCount = len(p.Batches)
 	p.ExpiresAt = time.Now().UTC().Add(fillTTL)
-	s.remember(p.PlanID, fillSnapshot{id: id, strategy: p.Strategy, source: p.Source, expires: p.ExpiresAt, numbering: p.NumberingRevision, policy: revision, scope: scope, target: target, picks: p.Episodes, direct: s.directTargets(ctx), cloud: s.cloudTargets()})
+	snapshot.expires, snapshot.picks = p.ExpiresAt, p.Episodes
+	s.remember(p.PlanID, snapshot)
 	return p, nil
 }
 
