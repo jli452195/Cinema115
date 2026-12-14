@@ -126,8 +126,8 @@ function logout() {
 .account-menu .ambient-glow::before,
 .account-menu .ambient-glow::after { animation: none; }
 .dark .account-menu {
-  --account-hover: #2c3442;
-  --account-active: #303e52;
+  --account-hover: rgb(255 255 255 / .08);
+  --account-active: rgb(141 174 232 / .16);
   --account-emphasis: #b4cbed;
 }
 .account-summary { display: flex; align-items: center; gap: 0.75rem; padding: 0.625rem 0.75rem 0.875rem; }
