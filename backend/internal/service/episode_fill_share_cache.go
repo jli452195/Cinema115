@@ -21,7 +21,7 @@ import (
 const (
 	fillShareCacheLimit = 256
 	fillSharePageLimit  = 24
-	fillShareDepth      = 2
+	fillShareDepth      = 3
 )
 
 type fillShareClient interface {
@@ -60,6 +60,7 @@ func (s *EpisodeFillService) EnableShare115(client *p115.ShareClient, cloud *p11
 	}
 	f := &fillShareService{accounts: s.shares.accounts, client: client, gate: cloud, generator: gen, transfers: transfer, cipher: aead}
 	s.share115 = f
+	s.shares.shares.openFillLink = f.unseal
 	observer := &fillShareObserver{ShareClient: client, fill: f}
 	gen.Client = observer
 	if workflow != nil {
@@ -131,6 +132,17 @@ func (c *fillShareCache) put(key string, k generationSnapshotPageKey, page *p115
 	if k.CID == "" {
 		k.CID = "0"
 	}
+	var cp p115.SharePage
+	if !expired {
+		cp = *page
+		cp.Files = slices.Clone(page.Files)
+		for i, file := range cp.Files {
+			if len(file.Name) > 1024 || len(file.ID) > 20 || len(file.SHA1) > 40 {
+				return
+			}
+			cp.Files[i].Thumbnail, cp.Files[i].PickCode = "", ""
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -147,14 +159,6 @@ func (c *fillShareCache) put(key string, k generationSnapshotPageKey, page *p115
 			v.pages = maps.Clone(old.pages)
 		} else {
 			v.pages = make(map[generationSnapshotPageKey]*p115.SharePage)
-		}
-		cp := *page
-		cp.Files = slices.Clone(page.Files)
-		for i, file := range cp.Files {
-			if len(file.Name) > 1024 || len(file.ID) > 20 || len(file.SHA1) > 40 {
-				return
-			}
-			cp.Files[i].Thumbnail, cp.Files[i].PickCode = "", ""
 		}
 		v.pages[k] = &cp
 	}
@@ -173,8 +177,9 @@ func (c *fillShareCache) put(key string, k generationSnapshotPageKey, page *p115
 
 type fillShareLeaf struct {
 	p115.ShareFile
-	parent string
-	owner  string
+	parent    string
+	owner     string
+	ancestors [fillShareDepth]string // 仅保留在本次视图中，按根到叶顺序排列。
 }
 type fillShareView struct {
 	leaves     []fillShareLeaf
@@ -189,10 +194,11 @@ func (v fillShareEntry) view() fillShareView {
 		return out
 	}
 	type dir struct {
-		cid   string
-		depth int
+		cid       string
+		depth     int
+		ancestors [fillShareDepth]string
 	}
-	q := []dir{{"0", 0}}
+	q := []dir{{cid: "0"}}
 	visited := map[string]bool{"0": true}
 	for len(q) > 0 {
 		d := q[0]
@@ -220,13 +226,15 @@ func (v fillShareEntry) view() fillShareView {
 						continue
 					}
 					visited[file.ID] = true
-					q = append(q, dir{file.ID, d.depth + 1})
+					child := dir{cid: file.ID, depth: d.depth + 1, ancestors: d.ancestors}
+					child.ancestors[d.depth] = file.Name
+					q = append(q, child)
 				} else {
 					owner := v.pages[generationSnapshotPageKey{CID: "0"}].OwnerID
 					if p.OwnerID != "" && p.OwnerID != owner {
 						owner = ""
 					}
-					out.leaves = append(out.leaves, fillShareLeaf{file, d.cid, owner})
+					out.leaves = append(out.leaves, fillShareLeaf{ShareFile: file, parent: d.cid, owner: owner, ancestors: d.ancestors})
 				}
 			}
 			offset += len(p.Files)

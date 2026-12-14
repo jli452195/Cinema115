@@ -73,13 +73,10 @@ func (p *EpisodeFillPlan) selectED2K(ctx context.Context, inputs []EpisodeFillCa
 			p.Summary.IgnoredCandidateCount++
 			continue
 		}
-		link, invalid := parseED2KImport(raw)
-		if invalid != nil {
-			link, err = parseED2KFile(raw)
-			if err != nil {
-				p.Summary.IgnoredCandidateCount++
-				continue
-			}
+		link, err := parseED2KFile(raw)
+		if err != nil {
+			p.Summary.IgnoredCandidateCount++
+			continue
 		}
 		id := ed2kResourceKey(link.Hash, link.Size)
 		if c.ID != "" && !strings.EqualFold(c.ID, id) {
@@ -97,7 +94,7 @@ func (p *EpisodeFillPlan) selectED2K(ctx context.Context, inputs []EpisodeFillCa
 		if !relevant {
 			p.Summary.IgnoredCandidateCount++
 		}
-		if invalid != nil {
+		if !ed2kShareVideoAllowed(GenerateInput{}, link.Name, link.Size) {
 			if relevant {
 				reject(EpisodeFillSkip{EpisodeKey: affected, CandidateID: id, FileName: link.Name, Code: "invalid_video", Reason: "ED2K 文件后缀不是受支持的视频格式"})
 			}
@@ -130,25 +127,13 @@ func (p *EpisodeFillPlan) selectED2K(ctx context.Context, inputs []EpisodeFillCa
 			group = strings.ToLower(version)
 		}
 		canonical := fmt.Sprintf("ed2k://|file|%s|%d|%s|/", url.PathEscape(link.Name), link.Size, link.Hash)
-		quality, err := mediaQualityPreviewCandidate(MediaQualityCandidateInput{ID: id, Name: canonical})
-		if err != nil {
-			return err
+		if old, ok := byHash[link.Hash]; ok && old.URL <= canonical {
+			continue
 		}
-		labels := make([]string, 0, 3)
-		for _, field := range []string{"resolution", "source", "videoCodec"} {
-			if attr := quality.Attributes[field]; attr.State == mediaquality.StateKnown {
-				value := attr.Value
-				if field != "resolution" {
-					value = strings.ToUpper(value)
-				}
-				labels = append(labels, value)
-			}
-		}
+		label, score := fillFileQuality(engine, id, link.Name, link.Size, "ed2k", facts)
 		pick := EpisodeFillPick{EpisodeKey: k, CandidateID: id, FileName: link.Name, Size: link.Size, Version: version,
-			QualityLabel: strings.Join(labels, " · "), Score: engine.Evaluate(quality.Candidate).Score, URL: canonical, group: group}
-		if old, ok := byHash[link.Hash]; !ok || pick.URL < old.URL {
-			byHash[link.Hash] = pick
-		}
+			QualityLabel: label, Score: score, URL: canonical, group: group}
+		byHash[link.Hash] = pick
 	}
 	pools := make(fillPools)
 	for key, pick := range byHash {
@@ -170,6 +155,24 @@ func (p *EpisodeFillPlan) selectED2K(ctx context.Context, inputs []EpisodeFillCa
 		}
 	}
 	return nil
+}
+
+// 调用方已验证文件类型、大小和单集坐标，沿用同一次解析的事实，不再反解链接和文件名。
+func fillFileQuality(engine *mediaquality.Engine, id, name string, size int64, source string, facts mediafacts.FilenameFacts) (string, int) {
+	q := mediaQualityFilenameEvidence(id, name, "filename")
+	q.SizeBytes, q.SizeSource, q.Kind = size, source, "tv"
+	q.ComparisonKey, q.ComparisonEpisode = mediaQualityEpisodeScope(facts)
+	labels := make([]string, 0, 3)
+	for _, field := range []string{"resolution", "source", "videoCodec"} {
+		if attr := q.Attributes[field]; attr.State == mediaquality.StateKnown {
+			value := attr.Value
+			if source == "ed2k" && field != "resolution" {
+				value = strings.ToUpper(value)
+			}
+			labels = append(labels, value)
+		}
+	}
+	return strings.Join(labels, " · "), engine.Evaluate(q).Score
 }
 
 type fillVersion struct {
@@ -225,7 +228,11 @@ func (pools fillPools) assign(ordered []model.EpisodeKey) map[model.EpisodeKey]i
 
 // 对已核验来源按季贪心覆盖剩余缺集。重叠部分只分配一次，同一链接的多个版本不重复加权。
 func (pools fillPools) preferredShares(qualityFirst bool) map[model.EpisodeKey]string {
-	groups := map[fillVersion]map[model.EpisodeKey]int{}
+	type sourceCoverage struct {
+		members map[model.EpisodeKey]int
+		score   int
+	}
+	groups := map[fillVersion]*sourceCoverage{}
 	for k, pool := range pools {
 		for _, v := range pool {
 			if v.Evidence != "snapshot" || qualityFirst && v.Score < pool[0].Score {
@@ -233,10 +240,11 @@ func (pools fillPools) preferredShares(qualityFirst bool) map[model.EpisodeKey]s
 			}
 			group := fillVersion{k.Season, v.shareKey}
 			if groups[group] == nil {
-				groups[group] = map[model.EpisodeKey]int{}
+				groups[group] = &sourceCoverage{members: map[model.EpisodeKey]int{}}
 			}
-			if _, ok := groups[group][k]; !ok {
-				groups[group][k] = v.Score
+			if _, ok := groups[group].members[k]; !ok {
+				groups[group].members[k] = v.Score
+				groups[group].score += v.Score
 			}
 		}
 	}
@@ -244,14 +252,8 @@ func (pools fillPools) preferredShares(qualityFirst bool) map[model.EpisodeKey]s
 	for len(groups) > 0 {
 		var best fillVersion
 		count, score := 0, 0
-		for group, members := range groups {
-			n, sum := 0, 0
-			for k, points := range members {
-				if chosen[k] == "" {
-					n++
-					sum += points
-				}
-			}
+		for group, coverage := range groups {
+			n, sum := len(coverage.members), coverage.score
 			if n < 2 {
 				delete(groups, group)
 				continue
@@ -260,12 +262,21 @@ func (pools fillPools) preferredShares(qualityFirst bool) map[model.EpisodeKey]s
 				best, count, score = group, n, sum
 			}
 		}
-		for k := range groups[best] {
-			if chosen[k] == "" {
-				chosen[k] = best.group
+		if count == 0 {
+			break
+		}
+		members := groups[best].members
+		delete(groups, best)
+		// 只扣减被本轮覆盖的集，不再对每条来源重复遍历全部文件。
+		for k := range members {
+			chosen[k] = best.group
+			for _, candidate := range pools[k] {
+				if other := groups[fillVersion{k.Season, candidate.shareKey}]; other != nil {
+					other.score -= other.members[k]
+					delete(other.members, k)
+				}
 			}
 		}
-		delete(groups, best)
 	}
 	return chosen
 }
@@ -367,8 +378,11 @@ func splitEpisodeFill(picks []EpisodeFillPick, dir, delivery string) []EpisodeFi
 	const budget = (512 << 10) - 256
 	size := 0
 	for i, v := range picks {
-		raw, _ := json.Marshal(v.URL)
-		n := len(raw) + 1
+		n := 0
+		if delivery != fillCloud {
+			raw, _ := json.Marshal(v.URL)
+			n = len(raw) + 1
+		}
 		newPart := len(parts) == 0
 		if !newPart {
 			last := parts[len(parts)-1]

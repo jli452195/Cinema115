@@ -33,11 +33,12 @@ type EpisodeRef struct {
 }
 
 type MediaIdentity struct {
-	Numbering *tmdb.NumberingInfo `json:"numbering,omitempty"`
-	Kind      string              `json:"kind"`
-	TMDBID    int                 `json:"tmdbId"`
-	Title     string              `json:"title"`
-	Year      string              `json:"year"`
+	Numbering     *tmdb.NumberingInfo `json:"numbering,omitempty"`
+	Kind          string              `json:"kind"`
+	TMDBID        int                 `json:"tmdbId"`
+	Title         string              `json:"title"`
+	OriginalTitle string              `json:"-"` // 仅供管理员补集探测比对，不扩大自动匹配范围。
+	Year          string              `json:"year"`
 }
 
 type ResourceCandidate struct {
@@ -96,7 +97,7 @@ func NewResourceMatchService(metadata ResourceMatchMetadata, library ResourceMat
 }
 
 var resourceYearPattern = regexp.MustCompile(`[（(]((?:19|20)\d{2})[）)]`)
-var resourceTMDBPattern = regexp.MustCompile(`(?i)\{tmdb\s*[-=:：]\s*(\d+)\}`)
+var resourceTMDBPattern = regexp.MustCompile(`(?i)\{tmdb(?:id)?\s*[-=:：]\s*(\d+)\}`)
 var resourceCoverageStartPattern = regexp.MustCompile(`(?i)(?:^|\s)S\d{1,4}`)
 var seasonRangePattern = regexp.MustCompile(`(?i)S(\d{1,4})\s*-\s*S(\d{1,4})`)
 var episodeRangePattern = regexp.MustCompile(`(?i)S(\d{1,4})E(\d{1,4})\s*-\s*(?:S(\d{1,4}))?E(\d{1,4})`)
@@ -269,6 +270,32 @@ func (span EpisodeSpan) covers(episode EpisodeRef) bool {
 	return position >= episodePosition(span.StartSeason, span.StartEpisode) && position <= episodePosition(span.EndSeason, span.EndEpisode)
 }
 
+// 作品身份和季集范围分开判断，手动探测也必须遵守明确声明的范围。
+func (p ParsedResource) coveredMissing(missing []EpisodeRef) []EpisodeRef {
+	if p.Coverage == "all" {
+		return append([]EpisodeRef{}, missing...)
+	}
+	covered := []EpisodeRef{}
+	for _, episode := range missing {
+		for _, span := range p.Spans {
+			if span.covers(episode) {
+				covered = append(covered, episode)
+				break
+			}
+		}
+	}
+	return covered
+}
+
+func resourceTMDBConflict(name string, id int) bool {
+	for _, tag := range resourceTMDBPattern.FindAllStringSubmatch(name, -1) {
+		if atoi(tag[1]) != id {
+			return true
+		}
+	}
+	return false
+}
+
 func (span EpisodeSpan) contains(other EpisodeSpan) bool {
 	if span.WholeSeason {
 		return other.StartSeason >= span.StartSeason && other.EndSeason <= span.EndSeason
@@ -290,6 +317,10 @@ func MatchResource(target MediaIdentity, missing []EpisodeRef, candidate Resourc
 	decision := newDecision(candidate, parsed, "not_matched", "资源与当前影视不匹配")
 	if parsed.Kind != "" && parsed.Kind != target.Kind {
 		decision.Reason = "资源类型与当前影视冲突"
+		return decision
+	}
+	if resourceTMDBConflict(candidate.Title, target.TMDBID) {
+		decision.Reason = "TMDB ID 不一致"
 		return decision
 	}
 	switch {
@@ -315,18 +346,7 @@ func MatchResource(target MediaIdentity, missing []EpisodeRef, candidate Resourc
 		decision.Reason = "当前没有缺集"
 		return decision
 	}
-	if parsed.Coverage == "all" {
-		decision.MatchedMissing = append(decision.MatchedMissing, missing...)
-	} else {
-		for _, episode := range missing {
-			for _, span := range parsed.Spans {
-				if span.covers(episode) {
-					decision.MatchedMissing = append(decision.MatchedMissing, episode)
-					break
-				}
-			}
-		}
-	}
+	decision.MatchedMissing = parsed.coveredMissing(missing)
 	if len(decision.MatchedMissing) == 0 {
 		decision.Reason = "资源声明的季集范围未覆盖当前缺集"
 		return decision
@@ -361,7 +381,7 @@ func (s *ResourceMatchService) mediaSnapshot(ctx context.Context, kind string, i
 	if err != nil || detail == nil || detail.ID != id || detail.Kind != kind || detail.Title == "" || detail.CacheStale {
 		return MediaIdentity{}, nil, false, fmt.Errorf("%w: TMDB 影视详情未就绪", ErrResourceMatchUnavailable)
 	}
-	target := MediaIdentity{Kind: kind, TMDBID: id, Title: detail.Title}
+	target := MediaIdentity{Kind: kind, TMDBID: id, Title: detail.Title, OriginalTitle: detail.OriginalTitle}
 	target.Numbering = detail.Numbering
 	if len(detail.Date) >= 4 {
 		target.Year = detail.Date[:4]

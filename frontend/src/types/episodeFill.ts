@@ -59,6 +59,7 @@ export interface EpisodeFillPlanRequest {
   strategy: EpisodeFillStrategy
   scope?: EpisodeFillScope
   searchIncomplete: boolean
+  autoProbe?: boolean
   candidates?: EpisodeFillCandidateInput[]
   shareCandidates?: EpisodeFillShareCandidateInput[]
 }

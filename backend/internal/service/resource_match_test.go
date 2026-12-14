@@ -23,6 +23,10 @@ func TestMatchResourceCoverage(t *testing.T) {
 		{"other season", "[日番] 请问您今天要来点兔子吗？ (2014) S03", "", "explicit", false},
 		{"whole resource", "[日番] 请问您今天要来点兔子吗？ (2014) 4K 59.30G", "", "all", true},
 		{"wrong TMDB", "[日番] 请问您今天要来点兔子吗？ (2014) {tmdb-1} S01-S03", "1", "explicit", false},
+		{"tmdbid", "别名 {tmdbid-60843} S02E04", "", "explicit", true},
+		{"conflicting tags", "别名 {tmdbid-60843} {tmdb-1} S02E04", "", "explicit", false},
+		{"wrong tmdbid", "请问您今天要来点兔子吗？ (2014) {tmdbid-1}", "", "all", false},
+		{"no year", "请问您今天要来点兔子吗？ S02E04", "", "explicit", false},
 		{"movie conflict", "[动画电影] 请问您今天要来点兔子吗？ (2014) {tmdb-60843}", "60843", "all", false},
 	}
 	for _, tc := range tests {

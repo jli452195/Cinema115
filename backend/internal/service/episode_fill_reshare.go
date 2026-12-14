@@ -37,17 +37,18 @@ type fillMember struct {
 
 // 运行时对象持有本轮固定的凭据、配置及已解密来源，不参与序列化。
 type fillPublisher struct {
-	s     *EpisodeFillService
-	f     *fillShareService
-	r     *model.EpisodeFillRecord
-	b     *model.EpisodeFillBatch
-	d     *model.EpisodeFillDispatch
-	items []model.EpisodeFillItem
-	a     P115Account
-	cfg   AutomationSettings
-	links []*p115.ShareInfo
-	state fillPublication
-	paths []string
+	s               *EpisodeFillService
+	f               *fillShareService
+	r               *model.EpisodeFillRecord
+	b               *model.EpisodeFillBatch
+	d               *model.EpisodeFillDispatch
+	items           []model.EpisodeFillItem
+	a               P115Account
+	cfg             AutomationSettings
+	links           []*p115.ShareInfo
+	state           fillPublication
+	paths           []string
+	membersBySeason map[int][]int
 }
 
 func (f *fillShareService) readPublication(d model.EpisodeFillDispatch) (fillPublication, error) {
@@ -61,11 +62,7 @@ func (f *fillShareService) readPublication(d model.EpisodeFillDispatch) (fillPub
 }
 
 func (w *fillPublisher) check() error {
-	_, cfg, target, err := w.s.shares.prepareTarget("")
-	if err != nil || fillShareMode(cfg) != "reshare" || shareFillTarget(target) != w.r.Target {
-		return ErrED2KShareNotReady
-	}
-	return nil
+	return w.s.checkShareTarget(w.r.Target)
 }
 
 var errFillCheckpoint = errors.New("补集发布检查点保存失败")
@@ -87,15 +84,16 @@ func (w *fillPublisher) save(ctx context.Context) error {
 	summarizeEpisodeFill(&w.r.Job)
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err = w.s.store.SaveEpisodeFill(persist, *w.r, time.Now().Add(10*time.Second)); err != nil {
+	written := -1
+	if len(w.state.Publish.WrittenPaths) > 0 {
+		written = w.b.Index
+	}
+	if err = w.s.saveFill(persist, w.r, time.Now().Add(10*time.Second), written); err != nil {
 		return errors.Join(errFillCheckpoint, err)
 	}
-	w.r.Revision++
 	// 写盘回执持久化后即按实际路径排队，回收等待或异常不阻塞入库。
-	if library, ok := w.s.matcher.Library.(*EmbyService); ok && len(w.paths) > 0 {
-		library.queueMediaRefresh(w.paths, w.r.LibraryScope)
-		w.paths = nil
-	}
+	w.s.refreshFill(w.r, w.paths)
+	w.paths = nil
 	return nil
 }
 
@@ -186,6 +184,9 @@ func (s *EpisodeFillService) dispatchReshare(ctx context.Context, r *model.Episo
 		if err := w.save(ctx); err != nil {
 			return nil, err
 		}
+		if !retry.IsZero() {
+			s.fillLog(r.Job.ID, "WARNING", "115 请求已进入冷却，稍后按原进度复核")
+		}
 		return w.paths, nil
 	}
 	msg := "转分享核验未通过，已停止，未重投"
@@ -256,6 +257,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 		if err := w.prepare(ctx); err != nil {
 			return err
 		}
+		w.s.fillLog(w.r.Job.ID, "INFO", "分享来源核验完成，%d 集自有直出，%d 集外部聚合", len(w.d.OwnIndexes), len(p.Members))
 		if len(p.Members) == 0 {
 			w.b.Status, w.b.Message = "completed", "已完成自有分享直出"
 			if w.b.Written == 0 {
@@ -300,6 +302,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		w.s.fillLog(w.r.Job.ID, "INFO", "精准接收完成，已核对 %d 个文件，共 %d 次接收", len(p.Members), p.Received)
 		p.Publish.Attempted = true
 		if err := w.mutate(ctx, "分享创建", func() error {
 			info, err := w.f.client.SendShare(ctx, ids, w.a.Cookie)
@@ -314,6 +317,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+		w.s.fillLog(w.r.Job.ID, "INFO", "已创建汇总分享，正在设置长期有效")
 	}
 	share := &p115.ShareInfo{Code: p.Publish.Code, Password: p.Publish.Password}
 	if !p.Publish.Configured {
@@ -332,6 +336,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+		w.s.fillLog(w.r.Job.ID, "INFO", "已核验汇总分享长期有效及提取码设置")
 	}
 	share.URL = p.Publish.URL()
 	if len(p.Publish.WrittenPaths) == 0 {
@@ -356,6 +361,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 		if err := w.save(ctx); err != nil {
 			return err
 		}
+		w.s.fillLog(w.r.Job.ID, "INFO", "汇总分享 STRM 已写入 %d 集", len(paths))
 	}
 	if _, err := w.verifyWorkspace(ctx, true); err != nil {
 		return err
@@ -369,6 +375,7 @@ func (w *fillPublisher) run(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	w.s.fillLog(w.r.Job.ID, "INFO", "已复核并回收聚合临时目录")
 	return nil
 }
 
@@ -427,6 +434,7 @@ func (w *fillPublisher) prepare(ctx context.Context) error {
 			names[name] = true
 			it.FileName = leaf.Name
 			if leaf.owner == p115.CookieUserID(w.a.Cookie) {
+				w.d.OwnIndexes = append(w.d.OwnIndexes, i)
 				own = append(own, leaf.ShareFile)
 				selected = append(selected, it)
 			} else {

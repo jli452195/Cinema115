@@ -42,6 +42,7 @@ type shareTaskRequest struct {
 
 // ShareTasks 为网页和 Bot 保存任务结果，审核等待不占用原请求连接。
 type ShareTasks struct {
+	openFillLink  func(string, string) ([]byte, error)
 	OwnClient     downloadShareClient
 	enqueueMu     sync.Mutex
 	RetryWake     chan struct{}

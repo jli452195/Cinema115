@@ -12,6 +12,12 @@ import (
 )
 
 func (s *Store) SaveShareTask(ctx context.Context, task model.ShareTask) error {
+	return saveShareTask(ctx, s.db, task)
+}
+
+func saveShareTask(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, task model.ShareTask) error {
 	data, err := json.Marshal(task)
 	if err != nil {
 		return fmt.Errorf("编码分享任务: %w", err)
@@ -20,7 +26,7 @@ func (s *Store) SaveShareTask(ctx context.Context, task model.ShareTask) error {
 	if task.NextRetryAt != nil {
 		next = task.NextRetryAt.UTC().Format(databaseTime)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO share_tasks (id,status,mode,source_url,share_url,updated_at,next_retry_at,record,request) VALUES (?,?,?,?,?,?,?,?,?)
+	_, err = db.ExecContext(ctx, `INSERT INTO share_tasks (id,status,mode,source_url,share_url,updated_at,next_retry_at,record,request) VALUES (?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET status=excluded.status,mode=excluded.mode,source_url=excluded.source_url,share_url=excluded.share_url,updated_at=excluded.updated_at,next_retry_at=excluded.next_retry_at,record=excluded.record,request=excluded.request`, task.ID, task.Status, task.Mode, task.SourceURL, task.ShareURL, task.UpdatedAt.UTC().Format(databaseTime), next, string(data), string(task.Request))
 	if err != nil {
 		return fmt.Errorf("保存分享任务: %w", err)

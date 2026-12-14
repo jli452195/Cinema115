@@ -101,6 +101,18 @@ func (s *Store) EpisodeFillActive(ctx context.Context, id int) (map[model.Episod
 	return active, rows.Err()
 }
 
+// 利用已有的 due 部分索引决定下一次唤醒时间，空闲时不读取任务正文。
+func (s *Store) NextEpisodeFill(ctx context.Context) (time.Time, error) {
+	var due sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, "SELECT MIN(due) FROM episode_fill_jobs WHERE due IS NOT NULL").Scan(&due); err != nil {
+		return time.Time{}, err
+	}
+	if !due.Valid {
+		return time.Time{}, nil
+	}
+	return time.Unix(due.Int64, 0), nil
+}
+
 func (s *Store) EpisodeFillIDs(ctx context.Context, tmdbID, limit int) ([]string, error) {
 	query := "SELECT id FROM episode_fill_jobs WHERE tmdb_id=? ORDER BY created DESC,id DESC LIMIT ?"
 	value := int64(tmdbID)
@@ -167,7 +179,7 @@ func (s *Store) CreateEpisodeFill(ctx context.Context, requestID string, r model
 }
 
 // 按父任务版本保存对账结果，旧读者不得释放新一轮占位。
-func (s *Store) SaveEpisodeFill(ctx context.Context, r model.EpisodeFillRecord, next time.Time) error {
+func (s *Store) SaveEpisodeFill(ctx context.Context, r model.EpisodeFillRecord, next time.Time, history ...model.ShareTask) error {
 	if err := validateEpisodeFillRecord(r); err != nil {
 		return err
 	}
@@ -192,6 +204,19 @@ func (s *Store) SaveEpisodeFill(ctx context.Context, r model.EpisodeFillRecord, 
 		return err
 	} else if n != 1 {
 		return ErrEpisodeFillRevision
+	}
+	// 历史与写盘回执原子提交，旧版本对账不能覆盖新结果或重新插入已经清理的历史。
+	for _, task := range history {
+		if err := saveShareTask(ctx, tx, task); err != nil {
+			return err
+		}
+	}
+	// 全部入库后一次释放本任务的全部占位，长剧无需逐集发出数千次 DELETE。
+	if r.Job.Status == "in_library" && r.Job.InLibraryCount == r.Job.Total {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM episode_fill_active WHERE job_id=?", r.Job.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	for _, i := range r.Job.Items {
 		if i.Status == "in_library" || i.Status == "excluded" || i.Status == "failed" && (r.Job.Delivery != "share_strm" || r.Job.Source == "share115") || r.Job.Batches[i.BatchIndex].Status == "failed" {

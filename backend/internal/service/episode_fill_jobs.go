@@ -41,12 +41,40 @@ func (s *EpisodeFillService) List(ctx context.Context, id, limit int) ([]model.E
 	return jobs, nil
 }
 
-// STRM 复用各自的工作器，云下载只派发尚未写入的分片。
+func (s *EpisodeFillService) wakeFill() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// 受理任务立即唤醒。空闲时仅按最近到期时间或每分钟检查一次索引。
 func (s *EpisodeFillService) Run(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for ctx.Err() == nil {
-		ids, err := s.store.EpisodeFillIDs(ctx, 0, 16)
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wake:
+			if !timer.Stop() {
+				<-timer.C
+			}
+		case <-timer.C:
+		}
+		due, err := s.store.NextEpisodeFill(ctx)
+		if err == nil && (due.IsZero() || time.Now().Before(due)) {
+			delay := time.Minute
+			if !due.IsZero() {
+				delay = min(delay, time.Until(due))
+			}
+			timer.Reset(delay)
+			continue
+		}
+		var ids []string
+		if err == nil {
+			ids, err = s.store.EpisodeFillIDs(ctx, 0, 16)
+		}
 		if err == nil {
 			for _, id := range ids {
 				r, e := s.store.EpisodeFill(ctx, id)
@@ -59,14 +87,10 @@ func (s *EpisodeFillService) Run(ctx context.Context) {
 				}
 			}
 		}
-		if err != nil && ctx.Err() == nil && s.shares.logs != nil {
-			s.shares.logs.Append("STRM", "", "剧集补集", "WARNING", "补集任务对账未完成，稍后自动复核")
+		if err != nil && ctx.Err() == nil {
+			s.fillLog("", "WARNING", "补集任务对账未完成，稍后自动复核")
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+		timer.Reset(3 * time.Second)
 	}
 }
 
@@ -105,15 +129,19 @@ func (s *EpisodeFillService) owned(ctx context.Context, r model.EpisodeFillRecor
 func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillRecord, dispatch bool) (view model.EpisodeFillJob, resultErr error) {
 	j := &r.Job
 	// 只在返回管理员视图时还原新分享，任务记录中不出现明文提取码。
-	if j.Source == fillSourceShare && s.share115 != nil {
+	if !dispatch && j.Source == fillSourceShare && j.Delivery == fillShare && s.share115 != nil {
 		defer func() {
-			view.Batches = slices.Clone(view.Batches)
+			cloned := false
 			for i, d := range r.Dispatches {
 				if d.Publication == "" || i >= len(view.Batches) {
 					continue
 				}
 				p, err := s.share115.readPublication(d)
 				if err == nil && p.Publish.Configured {
+					if !cloned {
+						view.Batches = slices.Clone(view.Batches)
+						cloned = true
+					}
 					view.Batches[i].ShareURL = p.Publish.URL()
 				}
 			}
@@ -264,16 +292,15 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 		return *j, nil
 	}
 	j.UpdatedAt = time.Now().UTC()
-	if err := s.store.SaveEpisodeFill(ctx, r, next); err != nil {
+	if err := s.saveFill(ctx, &r, next, -1); err != nil {
 		if errors.Is(err, storage.ErrEpisodeFillRevision) {
 			current, e := s.store.EpisodeFill(ctx, j.ID)
 			return current.Job, e
 		}
 		return before, err
 	}
-	if library, ok := s.matcher.Library.(*EmbyService); ok && len(paths) > 0 {
-		library.queueMediaRefresh(paths, r.LibraryScope)
-	}
+	s.refreshFill(&r, paths)
+	s.logFillChanges(before, *j)
 	return *j, nil
 }
 

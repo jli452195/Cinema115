@@ -3,10 +3,12 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/p115"
@@ -28,13 +30,14 @@ func (fillAPIReader) Matches(context.Context, []model.EmbyMatch, bool) ([]model.
 	return []model.EmbyMatch{{State: "absent"}}, nil
 }
 
-func TestEpisodeFillHTTPContract(t *testing.T) {
+func fillHTTPFixture(t *testing.T, client *p115.ShareClient) (*service.EpisodeFillService, *service.AutomationStore, *gin.Engine) {
+	t.Helper()
 	root := t.TempDir()
 	store, err := storage.Open(context.Background(), filepath.Join(root, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { store.Close() })
 	accounts, _ := proxyTestAccounts(t)
 	settings, err := service.NewAutomationStore(filepath.Join(root, "settings.json"), root, "https://example.test")
 	if err != nil {
@@ -47,16 +50,73 @@ func TestEpisodeFillHTTPContract(t *testing.T) {
 	if err := settings.SaveShare(cfg); err != nil {
 		t.Fatal(err)
 	}
-	shares := service.NewED2KShareService(store, accounts, nil, nil, nil, &service.ShareTasks{Settings: settings}, nil)
+	tasks := &service.ShareTasks{Settings: settings, Store: store}
+	shares := service.NewED2KShareService(store, accounts, nil, nil, nil, tasks, nil)
 	matcher := service.NewResourceMatchService(fillAPIReader{}, fillAPIReader{})
 	r := gin.New()
 	admin := r.Group("/api/admin")
 	RegisterResourceMatch(admin, matcher)
 	fill := service.NewEpisodeFillService(store, matcher, shares)
-	if err := fill.EnableShare115(p115.NewShareClient(), p115.NewCloudClient(), &service.STRMGenerator{Root: root}, nil, nil, "test-secret"); err != nil {
+	if err := fill.EnableShare115(client, p115.NewCloudClient(), &service.STRMGenerator{Root: root}, nil, nil, "test-secret"); err != nil {
 		t.Fatal(err)
 	}
 	RegisterEpisodeFill(admin, fill)
+	RegisterShareTasks(admin, store, tasks)
+	return fill, settings, r
+}
+
+func TestEpisodeFillShareHistoryHTTP(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"state":true,"data":{"userinfo":{"user_id":"321"},"count":1,"list":[{"fid":"1001","n":"Show.S01E01.mkv","s":"2097152000","sha":"1111111111111111111111111111111111111111"}]}}`))
+	}))
+	defer upstream.Close()
+	client := p115.NewShareClient()
+	client.WebURL = upstream.URL
+	fill, settings, r := fillHTTPFixture(t, client)
+	cfg := settings.ShareValue()
+	cfg.ReshareEnabled = false
+	cfg.Generation.Mode = "direct"
+	if err := settings.SaveShare(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); fill.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	const url = "https://115cdn.com/s/abc?password=1234"
+	p, err := fill.Plan(ctx, 72505, service.EpisodeFillInput{Source: "share115", ShareCandidates: []service.EpisodeFillShareCandidate{{Title: "测试剧集 {tmdb-72505} S01E01", ShareURL: url}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := fill.Apply(ctx, 72505, service.EpisodeFillSelection{RequestID: "http-history", PlanID: p.PlanID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/admin/p115/share/tasks?mode=direct&search=abc", nil))
+		var response struct {
+			Entries []model.ShareTask `json:"entries"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || strings.Contains(w.Body.String(), "fillLink") || strings.Contains(w.Body.String(), "SEID=private") {
+			t.Fatal("生成历史返回异常")
+		}
+		if len(response.Entries) == 0 {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		task := response.Entries[0]
+		if len(response.Entries) != 1 || task.ID != j.ID+"_0" || task.Source != "剧集补集" || task.Status != "success" || task.CanRetry || task.ShareURL != url || task.Written != 1 {
+			t.Fatal(task.Status, task.Source, task.Written, task.Error)
+		}
+		return
+	}
+	t.Fatal("后台工作器未及时写入分享历史")
+}
+
+func TestEpisodeFillHTTPContract(t *testing.T) {
+	_, settings, r := fillHTTPFixture(t, p115.NewShareClient())
+	cfg := settings.ShareValue()
 	call := func(method, url, body string, status int) map[string]any {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -71,7 +131,7 @@ func TestEpisodeFillHTTPContract(t *testing.T) {
 		return response
 	}
 	const route = "library/tv/72505/episode-fill/"
-	const share = `{"source":"share115","shareCandidates":[{"id":"https://115cdn.com/s/abc?password=1234","shareUrl":"https://115cdn.com/s/abc?password=1234","title":"测试剧集 {tmdb-72505}","episode":"S01E01","specs":["1080p"],"size":"1 GB","channelTitle":"测试","versions":[],"postedAt":"2026-01-01T01:00:00Z"}]}`
+	const share = `{"source":"share115","autoProbe":true,"shareCandidates":[{"id":"https://115cdn.com/s/abc?password=1234","shareUrl":"https://115cdn.com/s/abc?password=1234","title":"测试剧集 {tmdb-72505}","episode":"S01E01","specs":["1080p"],"size":"1 GB","channelTitle":"测试","versions":[],"postedAt":"2026-01-01T01:00:00Z"}]}`
 	for _, op := range []string{"plan", "probe"} {
 		body := share
 		if op == "probe" {

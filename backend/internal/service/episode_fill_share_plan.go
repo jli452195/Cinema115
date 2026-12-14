@@ -43,12 +43,19 @@ type EpisodeFillProbeCandidate struct {
 
 type EpisodeFillProbeInput struct {
 	EpisodeFillInput
+	problem     string
 	ProbeIDs    []string `json:"probeIds"`
 	MaxLinks    int      `json:"maxLinks"`
 	MaxRequests int      `json:"maxRequests"`
 }
 
 func (s *EpisodeFillService) Probe(ctx context.Context, id int, in EpisodeFillProbeInput) (EpisodeFillPlan, error) {
+	// 手动继续检查时，即使复用预览请求体，也只执行指定的链接和预算。
+	in.AutoProbe = false
+	return s.planWithProbe(ctx, id, in)
+}
+
+func (s *EpisodeFillService) planWithProbe(ctx context.Context, id int, in EpisodeFillProbeInput) (EpisodeFillPlan, error) {
 	if in.Source != fillSourceShare || in.MaxLinks < 0 || in.MaxRequests < 0 || len(in.ProbeIDs) > 500 {
 		return EpisodeFillPlan{}, fillError("invalid_request", "请检查分享探测来源和请求预算")
 	}
@@ -58,7 +65,16 @@ func (s *EpisodeFillService) Probe(ctx context.Context, id int, in EpisodeFillPr
 	if in.MaxRequests == 0 || in.MaxRequests > 6 {
 		in.MaxRequests = 6
 	}
-	return s.plan(ctx, id, in.EpisodeFillInput, &in)
+	p, err := s.plan(ctx, id, in.EpisodeFillInput, &in)
+	switch {
+	case err != nil:
+		s.fillLog(p.PlanID, "ERROR", "TMDB %d 的分享探测未完成", id)
+	case in.problem != "":
+		s.fillLog(p.PlanID, "WARNING", "TMDB %d 分享探测请求 %d 次，%s", id, p.Summary.ProbeRequestsUsed, in.problem)
+	case p.Summary.ProbeRequestsUsed > 0:
+		s.fillLog(p.PlanID, "INFO", "TMDB %d 分享探测请求 %d 次，可补 %d 集，涉及 %d 条分享", id, p.Summary.ProbeRequestsUsed, len(p.Episodes), p.Summary.SourceShareCount)
+	}
+	return p, err
 }
 
 type fillSharePost struct {
@@ -67,6 +83,7 @@ type fillSharePost struct {
 	cacheKey        string
 	possible        []model.EpisodeKey
 	declared        bool
+	titleOnly       bool
 	collection      bool
 	priority, score int
 	reason          string
@@ -102,17 +119,22 @@ func parseFillSharePost(c EpisodeFillShareCandidate, a P115Account, target Media
 	if resourceTMDBPattern.MatchString(c.Episode) {
 		return nil
 	}
-	for _, m := range resourceTMDBPattern.FindAllStringSubmatch(c.Title, -1) {
-		if atoi(m[1]) != target.TMDBID {
+	raw := fillShortRange.ReplaceAllString(strings.TrimSpace(c.Title+" "+c.Episode), "${1}-E${2}")
+	decision := MatchResource(target, missing, ResourceCandidate{Title: raw})
+	// 纯片名只能供管理员按需探测。不能放宽 MatchResource，也不能由帖子直接声明单集。
+	if !decision.Matched {
+		parsed := decision.Parsed
+		title := normalizeResourceTitle(parsed.Title)
+		if parsed.Kind != "" && parsed.Kind != target.Kind || parsed.Year != "" || parsed.TMDBID != 0 || resourceTMDBConflict(raw, target.TMDBID) ||
+			title == "" || title != normalizeResourceTitle(target.Title) && title != normalizeResourceTitle(target.OriginalTitle) {
+			return nil
+		}
+		decision.MatchedMissing = parsed.coveredMissing(missing)
+		if len(decision.MatchedMissing) == 0 {
 			return nil
 		}
 	}
-	raw := fillShortRange.ReplaceAllString(strings.TrimSpace(c.Title+" "+c.Episode), "${1}-E${2}")
-	decision := MatchResource(target, missing, ResourceCandidate{Title: raw})
-	if !decision.Matched {
-		return nil
-	}
-	post := &fillSharePost{input: c, share: info, cacheKey: fillCacheKey(a, info), reason: "季集范围不明确，需核对分享文件"}
+	post := &fillSharePost{input: c, share: info, cacheKey: fillCacheKey(a, info), titleOnly: !decision.Matched, reason: "季集范围不明确，需核对分享文件"}
 	posted, _ := time.Parse(time.RFC3339, c.PostedAt)
 	late := false
 	for _, ref := range decision.MatchedMissing {
@@ -139,6 +161,11 @@ func parseFillSharePost(c EpisodeFillShareCandidate, a P115Account, target Media
 		post.priority++
 	}
 	post.score = engine.Evaluate(mediaQualityFilename("", c.Title+" "+strings.Join(c.Specs, " ")+" "+strings.Join(c.Versions, " ")+".mkv", "filename").Candidate).Score
+	if post.titleOnly {
+		post.priority--
+		post.reason = "片名一致但未标年份，需探测核验目录与文件名"
+		return post
+	}
 	coords := mediafacts.ParseStandardCoordinates(raw)
 	if !collection && len(decision.Parsed.Spans) == 1 && coords.Valid && coords.Numbering.EndEpisode == 0 && len(post.possible) == 1 {
 		span := decision.Parsed.Spans[0]
@@ -153,19 +180,53 @@ func (p *fillSharePost) pending() EpisodeFillProbeCandidate {
 }
 
 // 文件名必须独立给出明确的标准正季单集。帖子声明不可替代实际文件编号。
-func fillLeafEpisode(file fillShareLeaf, id int) (model.EpisodeKey, bool) {
+func fillLeafEpisode(file fillShareLeaf, id int) (model.EpisodeKey, mediafacts.FilenameFacts) {
 	if !ed2kShareVideoAllowed(GenerateInput{}, file.Name, file.Size) || strings.ContainsAny(file.Name, "/\\\r\n\x00") {
-		return model.EpisodeKey{}, false
+		return model.EpisodeKey{}, mediafacts.FilenameFacts{}
 	}
-	facts := mediafacts.ParseFilename(file.Name)
+	facts := mediafacts.ParseFilename(strings.TrimSpace(file.Name))
 	n := facts.Coordinate.Numbering
 	k := model.EpisodeKey{Season: n.Season, Episode: n.Episode}
-	return k, facts.Coordinate.Valid && n.EndEpisode == 0 && k.Season > 0 && k.Episode > 0 && facts.Identity.Conflict == "" && (facts.Identity.TMDBID == 0 || facts.Identity.TMDBID == id)
+	if !facts.Coordinate.Valid || n.EndEpisode != 0 || k.Season < 1 || k.Episode < 1 || facts.Identity.Conflict != "" || facts.Identity.TMDBID != 0 && facts.Identity.TMDBID != id || resourceTMDBConflict(file.Name, id) {
+		return model.EpisodeKey{}, mediafacts.FilenameFacts{}
+	}
+	return k, facts
 }
 func fillLeafID(key string, file fillShareLeaf) string {
 	return "sf_" + DirectLinkKey(key, file.parent, file.ID, file.SHA1, file.Name, strconv.FormatInt(file.Size, 10))
 }
-func (p *fillSharePost) picks(entry fillShareEntry, target int, wanted map[model.EpisodeKey]bool, engine *mediaquality.Engine) ([]EpisodeFillPick, fillShareView) {
+
+// 年份必须独立成词，避免误读集数、分辨率或更长的数字。
+var fillPathYear = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])((?:19|20)[0-9]{2})\b`)
+
+// 只核验本文件的祖先，兄弟目录不能互相作证。明确的 ID 优先于年份，但多个 ID 必须全部一致。
+func fillPathIdentity(file fillShareLeaf, target MediaIdentity) (accepted, verified bool) {
+	var idMatch, yearMatch, yearConflict bool
+	for _, name := range append(file.ancestors[:], file.Name) {
+		if name == "" {
+			continue
+		}
+		if resourceTMDBConflict(name, target.TMDBID) {
+			return false, false
+		}
+		if resourceTMDBPattern.MatchString(name) {
+			idMatch = true
+		}
+		if idMatch || target.Year == "" {
+			continue
+		}
+		for _, match := range fillPathYear.FindAllStringSubmatch(strings.ReplaceAll(name, "_", "."), -1) {
+			if match[1] == target.Year {
+				yearMatch = true
+			} else {
+				yearConflict = true
+			}
+		}
+	}
+	return idMatch || !yearConflict, idMatch || yearMatch
+}
+
+func (p *fillSharePost) picks(entry fillShareEntry, target MediaIdentity, wanted map[model.EpisodeKey]bool, engine *mediaquality.Engine, memo map[fillShareLeaf]EpisodeFillPick) ([]EpisodeFillPick, fillShareView) {
 	view := entry.view()
 	if entry.expired {
 		return nil, view
@@ -178,30 +239,42 @@ func (p *fillSharePost) picks(entry fillShareEntry, target int, wanted map[model
 	}
 	var picks []EpisodeFillPick
 	for _, file := range view.leaves {
-		k, ok := fillLeafEpisode(file, target)
-		// 帖子只用于筛查链接。已读到的文件按真实编号与本次缺集范围取交集。
-		if !ok || !wanted[k] {
+		// 同一探测轮的旧页只检查可达性，不反复解析和评分。缓存不跨链接、策略或任务。
+		if pick, ok := memo[file]; ok {
+			if pick.CandidateID != "" {
+				picks = append(picks, pick)
+			}
 			continue
+		}
+		if memo != nil && view.incomplete {
+			memo[file] = EpisodeFillPick{}
+		}
+		k, facts := fillLeafEpisode(file, target.TMDBID)
+		// 帖子只用于筛查链接。已读到的文件按真实编号与本次缺集范围取交集。
+		if !wanted[k] {
+			continue
+		}
+		titleOnly := false
+		if p.titleOnly {
+			ok, verified := fillPathIdentity(file, target)
+			if !ok {
+				continue
+			}
+			titleOnly = !verified
 		}
 		id := fillLeafID(p.cacheKey, file)
-		q, err := mediaQualityPreviewCandidate(MediaQualityCandidateInput{ID: id, Name: file.Name, SizeBytes: strconv.FormatInt(file.Size, 10), SizeSource: "share115"})
-		if err != nil || q.RetentionBlocked != "" {
-			continue
-		}
-		coord := q.filename.Coordinate
+		coord := facts.Coordinate
 		name := strings.TrimSpace(file.Name)
 		stem := strings.TrimSuffix(name, path.Ext(name))
 		if !coord.Valid || coord.End > len(stem) {
 			continue
 		}
 		version := strings.Trim(stem[:coord.Start]+stem[coord.End:], " .-_")
-		var labels []string
-		for _, field := range []string{"resolution", "source", "videoCodec"} {
-			if attr := q.Attributes[field]; attr.State == mediaquality.StateKnown {
-				labels = append(labels, attr.Value)
-			}
+		label, score := fillFileQuality(engine, id, name, file.Size, fillSourceShare, facts)
+		picks = append(picks, EpisodeFillPick{EpisodeKey: k, CandidateID: id, FileName: file.Name, Size: file.Size, Version: version, QualityLabel: label, Score: score, group: strings.ToLower(version), Evidence: "snapshot", ShareURL: p.share.URL, shareKey: p.cacheKey, TransferSupported: file.owner != "", titleOnly: titleOnly})
+		if memo != nil && view.incomplete {
+			memo[file] = picks[len(picks)-1]
 		}
-		picks = append(picks, EpisodeFillPick{EpisodeKey: k, CandidateID: id, FileName: file.Name, Size: file.Size, Version: version, QualityLabel: strings.Join(labels, " · "), Score: engine.Evaluate(q.Candidate).Score, group: strings.ToLower(version), Evidence: "snapshot", ShareURL: p.share.URL, shareKey: p.cacheKey, TransferSupported: file.owner != ""})
 	}
 	return picks, view
 }
@@ -274,8 +347,9 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 	covered := make(map[model.EpisodeKey]int)
 	pending := make(map[string]fillShareView)
 	byPost := make(map[string][]EpisodeFillPick)
+	uid := p115.CookieUserID(a.Cookie)
 	total := 0
-	refresh := func(post *fillSharePost) {
+	refresh := func(post *fillSharePost, memo map[fillShareLeaf]EpisodeFillPick) {
 		for _, v := range byPost[post.cacheKey] {
 			covered[v.EpisodeKey]--
 			if covered[v.EpisodeKey] == 0 {
@@ -284,14 +358,14 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			total--
 		}
 		entry := f.cache.get(post.cacheKey)
-		picks, view := post.picks(entry, identity.TMDBID, wanted, engine)
+		picks, view := post.picks(entry, identity, wanted, engine, memo)
 		if root := entry.pages[generationSnapshotPageKey{CID: "0"}]; root != nil && root.OwnerID != "" {
 			for i := range picks {
 				if !picks[i].TransferSupported {
 					continue
 				}
 				picks[i].Ownership = "external"
-				if root.OwnerID == p115.CookieUserID(a.Cookie) {
+				if root.OwnerID == uid {
 					picks[i].Ownership = "own"
 				}
 			}
@@ -316,7 +390,7 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 			p.ProbeNotice = "候选文件已达到单次选片上限，请缩小季集范围"
 			break
 		}
-		refresh(post)
+		refresh(post, nil)
 	}
 	rank := func() EpisodeFillPlan {
 		pools := make(fillPools)
@@ -335,38 +409,65 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		return result
 	}
 	current := rank()
-	needs := func(post *fillSharePost) bool {
+	canConsolidate := func(post *fillSharePost) bool {
+		return current.Summary.SourceShareCount >= 4 && post.collection
+	}
+	fillsGap := func(post *fillSharePost) bool {
+		if len(current.Uncovered) == 0 {
+			return false
+		}
 		for _, k := range post.possible {
 			if covered[k] == 0 {
 				return true
 			}
 		}
-		return current.Summary.SourceShareCount >= 4 && post.collection
+		return false
+	}
+	needs := func(post *fillSharePost) bool {
+		return canConsolidate(post) || fillsGap(post)
 	}
 	if probe != nil {
-		links := 0
-		if a.ID == "" || a.UID == "" || a.Cookie == "" {
-			p.ProbeNotice = "请先登录明确配置的 115 主账号"
+		// 按首次选片固定本轮目的。补齐后不继续消耗剩余预算做来源合并。
+		shouldProbe := needs
+		if probe.AutoProbe {
+			if len(current.Uncovered) > 0 {
+				shouldProbe = fillsGap
+			} else {
+				shouldProbe = canConsolidate
+				probe.MaxLinks, probe.MaxRequests = 1, 4
+			}
 		}
+		allowed := make(map[string]bool, len(probe.ProbeIDs))
+		for _, id := range probe.ProbeIDs {
+			allowed[id] = true
+		}
+		links := 0
 		for _, post := range posts {
 			if p.ProbeNotice != "" || links >= probe.MaxLinks || p.Summary.ProbeRequestsUsed >= probe.MaxRequests {
 				break
 			}
-			if !needs(post) || pending[post.cacheKey].next.CID == "" || len(probe.ProbeIDs) > 0 && !slices.Contains(probe.ProbeIDs, post.share.URL) {
+			if pending[post.cacheKey].next.CID == "" || len(allowed) > 0 && !allowed[post.share.URL] || !shouldProbe(post) {
 				continue
 			}
+			if a.ID == "" || a.UID == "" || a.Cookie == "" {
+				p.ProbeNotice = "请先登录明确配置的 115 主账号"
+				probe.problem = p.ProbeNotice
+				break
+			}
 			links++
-			for n := 0; n < fillSharePageLimit && needs(post) && p.ProbeNotice == "" && p.Summary.ProbeRequestsUsed < probe.MaxRequests; n++ {
+			memo := make(map[fillShareLeaf]EpisodeFillPick)
+			for n := 0; n < fillSharePageLimit && shouldProbe(post) && p.ProbeNotice == "" && p.Summary.ProbeRequestsUsed < probe.MaxRequests; n++ {
 				next := pending[post.cacheKey].next
 				if next.CID == "" {
 					break
 				}
 				used, e := f.fetchPage(ctx, a, post.share, next)
 				p.Summary.ProbeRequestsUsed += used
-				refresh(post)
+				refresh(post, memo)
 				current = rank()
 				if e != nil {
 					p.ProbeNotice = shareProbeNotice(e)
+					probe.problem = p.ProbeNotice
 					break
 				}
 			}
@@ -383,7 +484,7 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		view := pending[post.cacheKey]
 		if view.next.CID != "" {
 			p.ProbeCandidates = append(p.ProbeCandidates, post.pending())
-			if post.collection && p.Summary.SourceShareCount >= 4 {
+			if canConsolidate(post) {
 				p.ProbeRecommendation = fmt.Sprintf("当前所选剧集分散在 %d 条分享中。探测疑似合集，有机会减少分享核验和转存请求。", p.Summary.SourceShareCount)
 			}
 		} else if view.incomplete && p.ProbeNotice == "" {
@@ -398,6 +499,8 @@ func (f *fillShareService) plan(ctx context.Context, p *EpisodeFillPlan, inputs 
 		item := &p.Episodes[i]
 		if item.Evidence == "declared" {
 			item.Reason += "，帖子声明单集，执行时核验"
+		} else if item.titleOnly {
+			item.Reason += "，仅片名一致，未标年份或 TMDB"
 		} else {
 			item.Reason += "，已核验分享文件"
 		}

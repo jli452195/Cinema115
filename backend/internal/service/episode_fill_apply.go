@@ -164,6 +164,9 @@ func (s *EpisodeFillService) Apply(ctx context.Context, id int, in EpisodeFillSe
 	if r.Job.ID != job.ID {
 		return s.replay(ctx, r, fingerprint)
 	}
+	s.fillLog(job.ID, "INFO", "已受理 TMDB %d，来源 %s，交付至%s，共 %d 集、%d 个分片", id, job.Source, fillDeliveryName(job.Delivery), job.Total, len(job.Batches))
+	// 同步投递结束后再唤醒，避免后台工作器与当前请求争抢同一任务。
+	defer s.wakeFill()
 	// 云下载是同步的远端写入，由后台工作器处理，不受网页请求中断影响。
 	if job.Delivery == fillCloud || job.Source == fillSourceShare {
 		return job, nil

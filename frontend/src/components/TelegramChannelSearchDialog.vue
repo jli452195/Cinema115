@@ -7,6 +7,7 @@ import ShareTransferDirectory from './ShareTransferDirectory.vue'
 import ShareTransferButton from './ShareTransferButton.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileList from './ED2KFileList.vue'
+import EpisodeFillJobBanner from './EpisodeFillJobBanner.vue'
 import EpisodeFillPreviewPanel from './EpisodeFillPreviewPanel.vue'
 import { useEpisodeFill } from '../composables/useEpisodeFill'
 import { useShareTransfer } from '../composables/useShareTransfer'
@@ -16,7 +17,7 @@ import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShare
 import { useTelegramChannelSources } from '../composables/useTelegramChannelSources'
 import { useTelegramED2KShare } from '../composables/useTelegramED2KShare'
 import type { MissingEpisodes } from '../types/seasonLibrary'
-import { episodeFillDeliveryLabel, episodeFillDeliveryLinkLabel, episodeFillDeliveryRoute, episodeFillStageLabel, episodeFillStatusTone, isEpisodeFillJobActive } from '../utils/episodeFill'
+import { episodeFillDeliveryLabel, episodeFillDeliveryLinkLabel, episodeFillDeliveryRoute } from '../utils/episodeFill'
 import { telegramFiles } from '../utils/telegramFiles'
 import { telegramShareCards, telegramShareIdentities, type TelegramShareCard, type TelegramShareLink } from '../utils/telegramShares'
 import { copyText } from '../utils/clipboard'
@@ -56,12 +57,6 @@ const ed2kFooterStatus = computed(() => tab.value === 'ed2k' ? ed2kShare.footerS
 const shareFillFooterVisible = computed(() => tab.value === '115' && shareFill.previewOpen.value && (shareFill.selectedEpisodes.value.length > 0 || shareFill.applying.value || !!shareFill.pendingApply.value))
 const showEd2kFooter = computed(() => (tab.value === 'ed2k' && (!!ed2kBatch.value?.visible || !!ed2kFooterStatus.value)) || shareFillFooterVisible.value)
 const activeShareFillJob = computed(() => shareFill.visibleJob.value)
-const activeShareFillTone = computed(() => activeShareFillJob.value ? episodeFillStatusTone(activeShareFillJob.value.status) : 'info')
-const activeShareFillStage = computed(() => activeShareFillJob.value ? episodeFillStageLabel(activeShareFillJob.value.stage, activeShareFillJob.value.status, activeShareFillJob.value.delivery) : '')
-const activeShareFillDelivery = computed(() => episodeFillDeliveryLabel(activeShareFillJob.value?.delivery))
-const activeShareFillRoute = computed(() => episodeFillDeliveryRoute(activeShareFillJob.value?.delivery, 'share115'))
-const activeShareFillLinkLabel = computed(() => episodeFillDeliveryLinkLabel(activeShareFillJob.value?.delivery, 'share115'))
-const activeShareFillRunning = computed(() => isEpisodeFillJobActive(activeShareFillJob.value))
 const sourcePages = useTelegramChannelSources({
   token: props.token, signal: lifecycle.signal, kind: props.kind, tmdbId: props.tmdbId,
   resources: () => result.value?.items || [],
@@ -254,31 +249,14 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
       </div>
       <ED2KFileList v-if="result.items.length" ref="ed2kList" v-show="tab === 'ed2k'" :files="files" :missing-episodes="missingEpisodes" :query="query" :token="token" :signal="lifecycle.signal" :share="ed2kShare" :kind="kind" :tmdb-id="tmdbId" :search-incomplete="ed2kSearchIncomplete" @settings="emit('close')" @navigate="navigateTo" />
       <div v-if="result.items.length" v-show="tab === '115'">
-        <div v-if="activeShareFillJob" role="status" class="tg-fill-job" :class="`is-${activeShareFillTone}`">
-          <div class="tg-fill-job-main">
-            <span class="tg-fill-job-badge">
-              <IconLoader2 v-if="activeShareFillRunning" :size="13" class="tg-spin" aria-hidden="true" />
-              <span>{{ activeShareFillStage }}</span>
-            </span>
-            <span class="tg-fill-job-text">
-              补缺 · {{ activeShareFillDelivery }}（共 {{ activeShareFillJob.total }} 集，已处理 {{ activeShareFillJob.writtenCount }} 集，已入库 {{ activeShareFillJob.inLibraryCount }} 集<template v-if="activeShareFillJob.failedCount">，失败 {{ activeShareFillJob.failedCount }} 集</template>）
-              <template v-if="activeShareFillJob.message">· {{ activeShareFillJob.message }}</template>
-            </span>
-            <p v-if="activeShareFillJob.cleanupWarning" class="tg-fill-job-warning">临时目录清理提示：{{ activeShareFillJob.cleanupWarning }}</p>
-          </div>
-          <div class="tg-fill-job-actions">
-            <button type="button" class="tg-fill-job-btn" aria-label="刷新补缺进度" @click="shareFill.refreshActiveJob()">
-              <IconRefresh :size="14" aria-hidden="true" />
-            </button>
-            <RouterLink :to="activeShareFillRoute" class="tg-share-status-link" @click="emit('close')">
-              <span>{{ activeShareFillLinkLabel }}</span>
-              <IconExternalLink :size="12" aria-hidden="true" />
-            </RouterLink>
-            <button type="button" class="tg-fill-job-btn" aria-label="收起补缺进度条" @click="shareFill.dismissJob()">
-              <IconX :size="14" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+        <EpisodeFillJobBanner
+          v-if="activeShareFillJob"
+          :job="activeShareFillJob"
+          source="share115"
+          @refresh="shareFill.refreshActiveJob()"
+          @dismiss="shareFill.dismissJob()"
+          @navigate="emit('close')"
+        />
         <EpisodeFillPreviewPanel
           v-if="shareFill.previewOpen.value"
           :controller="shareFill"
@@ -300,7 +278,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
               type="button"
               class="tg-fill-trigger"
               :disabled="shareFill.busy.value"
-              title="0 请求先按标题和本地快照匹配缺集，必要时再按预算探测疑似合集"
+              title="自动匹配缺集，必要时按最小预算核对未标集数分享"
               @click="openShareFillPreview"
             >
               <IconSparkles :size="15" aria-hidden="true" />
@@ -492,20 +470,6 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-fill-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 11px; border-radius: 999px; background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
 .tg-fill-trigger:disabled { opacity: .45; cursor: default; }
 .tg-share-fill-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.tg-fill-job { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; padding: 8px 10px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; line-height: 1.5; }
-.tg-fill-job.is-success { background: #e6f2e9; color: #246044; }
-.dark .tg-fill-job.is-success { background: #223d31; color: #a5d8b8; }
-.tg-fill-job.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
-.dark .tg-fill-job.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
-.tg-fill-job.is-error { background: rgb(239 68 68 / 10%); color: #b91c1c; }
-.dark .tg-fill-job.is-error { background: rgb(239 68 68 / 18%); color: #fca5a5; }
-.tg-fill-job-main { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; flex: 1; }
-.tg-fill-job-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; background: rgb(255 255 255 / 55%); font-size: 11px; font-weight: 600; white-space: nowrap; }
-.dark .tg-fill-job-badge { background: rgb(255 255 255 / 12%); }
-.tg-fill-job-text { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.tg-fill-job-warning { width: 100%; font-size: 11px; opacity: .9; }
-.tg-fill-job-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.tg-fill-job-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .78; }
 .tg-results { display: grid; gap: 8px; }
 .tg-resource { min-width: 0; padding: 12px; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); }
 .tg-resource h4 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }

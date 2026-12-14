@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
@@ -26,6 +25,16 @@ func fillShareMode(cfg AutomationSettings) string {
 	}
 	return "direct"
 }
+
+// 配置摘要涵盖生成方式、目录和提取码设置。写入前只比较固定快照，不替换执行凭据。
+func (s *EpisodeFillService) checkShareTarget(expected model.EpisodeFillTarget) error {
+	_, _, current, err := s.shares.prepareTarget("")
+	if err != nil || shareFillTarget(current) != expected {
+		return ErrED2KShareNotReady
+	}
+	return nil
+}
+
 func shareFillReadiness(t model.EpisodeFillTarget, setup error, cfg AutomationSettings, picks []EpisodeFillPick) EpisodeFillReadiness {
 	ready := fillReadiness(shareFillTarget(t), setup, cfg.Generation, nil)
 	if fillShareMode(cfg) == "reshare" && cfg.FixedSharePassword != "" && !sharePasswordPattern.MatchString(cfg.FixedSharePassword) {
@@ -77,7 +86,8 @@ func shareFillParts(picks []EpisodeFillPick, dir string, reorder bool, mode stri
 		}
 		b := &parts[i]
 		b.Count++
-		if !slices.Contains(b.Seasons, v.Season) {
+		// 输入按季集排序，同一分片只需比较最后一季。
+		if len(b.Seasons) == 0 || b.Seasons[len(b.Seasons)-1] != v.Season {
 			b.Seasons = append(b.Seasons, v.Season)
 		}
 		picks[n].BatchIndex = i
@@ -94,6 +104,7 @@ func (f *fillShareService) resolveLeaves(ctx context.Context, a P115Account, inf
 	if slices.ContainsFunc(items, func(it model.EpisodeFillItem) bool { return strings.HasPrefix(it.CandidateID, "sd_") }) {
 		limit = 6
 	}
+	parsed := make(map[fillShareLeaf]model.EpisodeKey)
 	for n := 0; ; n++ {
 		entry := f.cache.get(key)
 		if entry.expired {
@@ -104,7 +115,14 @@ func (f *fillShareService) resolveLeaves(ctx context.Context, a P115Account, inf
 		ids := make(map[string]int, len(view.leaves))
 		for _, leaf := range view.leaves {
 			ids[leaf.ID]++
-			if k, ok := fillLeafEpisode(leaf, id); ok {
+			k, ok := parsed[leaf]
+			if !ok {
+				k, _ = fillLeafEpisode(leaf, id)
+				if view.incomplete {
+					parsed[leaf] = k
+				}
+			}
+			if k.Season > 0 {
 				files[k] = append(files[k], leaf)
 			}
 		}
@@ -227,13 +245,12 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 		}
 		// 先固定实际选中的叶子并抢占写入权，重启后只核对，不自动重放不明写入。
 		check := func() error {
-			current, latest, target, err := s.shares.prepareTarget("")
-			if transfer {
-				if current.ID != a.ID || f.transferTargets(current)[r.Target.TargetID] != r.Target {
-					return ErrShareTransferTargetChanged
-				}
-			} else if err != nil || fillShareMode(latest) != fillShareMode(cfg) || shareFillTarget(target) != r.Target {
-				return ErrED2KShareNotReady
+			if !transfer {
+				return s.checkShareTarget(r.Target)
+			}
+			current, err := f.accounts.CloudDownloadPrimary(a.ID)
+			if err != nil || current.ID != a.ID || f.transferTargets(current)[r.Target.TargetID] != r.Target {
+				return ErrShareTransferTargetChanged
 			}
 			return nil
 		}
@@ -245,12 +262,9 @@ func (s *EpisodeFillService) dispatchShare(ctx context.Context, r *model.Episode
 		for _, it := range selected {
 			it.Status, it.Message = "preparing", b.Message
 		}
-		j.UpdatedAt = time.Now().UTC()
-		summarizeEpisodeFill(j)
-		if err := s.store.SaveEpisodeFill(ctx, *r, time.Now().Add(CloudDownloadTimeout)); err != nil {
+		if err := s.prepareFillWrite(ctx, r); err != nil {
 			return nil, err
 		}
-		r.Revision++
 		if check() != nil {
 			failFillBatch(b, items, "账号、目录或模式已变化，未执行写入")
 			return nil, nil
@@ -298,7 +312,7 @@ func (f *fillShareService) writeLeaves(ctx context.Context, a P115Account, cfg A
 	call = context.WithValue(call, generationAccountCheckKey{}, check)
 	call = context.WithValue(call, generationRootIDsKey{}, fileIDs(files))
 	call = context.WithValue(call, generationSnapshotKey{}, snap)
-	result, err := f.generator.Generate(call, input)
+	result, err := f.generator.Generate(WithGenerationSource(call, fillLogSource), input)
 	var paths []string
 	b.Status, b.Message = "completed", "分享 STRM 已写入，等待 Emby 入库"
 	for n, it := range selected {

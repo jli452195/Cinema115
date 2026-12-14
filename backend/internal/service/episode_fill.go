@@ -49,6 +49,7 @@ type EpisodeFillCandidate struct {
 }
 
 type EpisodeFillInput struct {
+	AutoProbe        bool                        `json:"autoProbe"`
 	ShareCandidates  []EpisodeFillShareCandidate `json:"shareCandidates"`
 	Source           string                      `json:"source"`
 	Strategy         string                      `json:"strategy"`
@@ -101,6 +102,7 @@ type EpisodeFillPick struct {
 	ShareURL          string `json:"shareUrl,omitempty"`
 	TransferSupported bool   `json:"transferSupported"`
 	shareKey          string
+	titleOnly         bool
 	sealed            string
 	CandidateID       string `json:"candidateId"`
 	FileName          string `json:"fileName"`
@@ -165,6 +167,7 @@ type EpisodeFillService struct {
 	CloudDownloads *CloudDownloadService
 	CloudSettings  *CloudDownloadSettings
 	active         sync.Map
+	wake           chan struct{}
 	store          *storage.Store
 	matcher        *ResourceMatchService
 	shares         *ED2KShareService
@@ -173,7 +176,7 @@ type EpisodeFillService struct {
 }
 
 func NewEpisodeFillService(store *storage.Store, matcher *ResourceMatchService, shares *ED2KShareService) *EpisodeFillService {
-	return &EpisodeFillService{store: store, matcher: matcher, shares: shares, plans: make(map[string]fillSnapshot)}
+	return &EpisodeFillService{store: store, matcher: matcher, shares: shares, plans: make(map[string]fillSnapshot), wake: make(chan struct{}, 1)}
 }
 
 func (s *EpisodeFillService) libraryScope() string {
@@ -184,6 +187,15 @@ func (s *EpisodeFillService) libraryScope() string {
 }
 
 func (s *EpisodeFillService) remember(id string, snapshot fillSnapshot) {
+	snapshot.picks = slices.Clone(snapshot.picks)
+	for i := range snapshot.picks {
+		pick := &snapshot.picks[i]
+		pick.ShareURL = ""
+		if pick.Evidence == "declared" {
+			// 帖子正文可能夹带分享参数，待核验的任务仅保留标准集号。
+			pick.FileName = episodeLabel(pick.Season, pick.Episode)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var oldest string
@@ -199,14 +211,6 @@ func (s *EpisodeFillService) remember(id string, snapshot fillSnapshot) {
 	}
 	if len(s.plans) >= 32 {
 		delete(s.plans, oldest)
-	}
-	snapshot.picks = slices.Clone(snapshot.picks)
-	for i := range snapshot.picks {
-		snapshot.picks[i].ShareURL = ""
-		if snapshot.picks[i].Evidence == "declared" {
-			// 帖子正文可能夹带分享参数，待核验的任务仅保留标准集号。
-			snapshot.picks[i].FileName = episodeLabel(snapshot.picks[i].Season, snapshot.picks[i].Episode)
-		}
 	}
 	s.plans[id] = snapshot
 }
@@ -246,6 +250,9 @@ func fillReadiness(target model.EpisodeFillTarget, setup error, generation Gener
 }
 
 func (s *EpisodeFillService) Plan(ctx context.Context, id int, in EpisodeFillInput) (EpisodeFillPlan, error) {
+	if in.Source == fillSourceShare && in.AutoProbe {
+		return s.planWithProbe(ctx, id, EpisodeFillProbeInput{EpisodeFillInput: in})
+	}
 	return s.plan(ctx, id, in, nil)
 }
 

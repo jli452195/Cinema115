@@ -11,6 +11,7 @@ type ShareTask struct {
 	Source        string          `json:"source"`
 	SourceURL     string          `json:"sourceUrl"`
 	ShareURL      string          `json:"shareUrl"`
+	OutputDir     string          `json:"outputDir,omitempty"`
 	Mode          string          `json:"mode"`
 	Status        string          `json:"status"`
 	Written       int             `json:"written"`

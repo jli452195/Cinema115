@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"time"
 
 	"strm115/backend/internal/model"
 )
@@ -75,12 +74,9 @@ func (s *EpisodeFillService) dispatchCloud(ctx context.Context, r *model.Episode
 		for n := range items {
 			items[n].Status, items[n].Message = "preparing", b.Message
 		}
-		j.UpdatedAt = time.Now().UTC()
-		summarizeEpisodeFill(j)
-		if err := s.store.SaveEpisodeFill(ctx, *r, time.Now().Add(CloudDownloadTimeout)); err != nil {
+		if err := s.prepareFillWrite(ctx, r); err != nil {
 			return err
 		}
-		r.Revision++
 		events, stopped := batch.SubmitChunk(ctx, 0)
 		b.Status, b.Message = "completed", cloudFillWritten
 		for n := range items {

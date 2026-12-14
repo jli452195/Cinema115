@@ -90,7 +90,6 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   const selectedEpisodes = computed(() =>
     (plan.value?.episodes || []).filter(item => selectedKeys.value.has(episodeKey(item.season, item.episode))),
   )
-  const selectedCandidateIDs = computed(() => selectedEpisodes.value.map(item => item.candidateId))
   const canSubmitShareForSelection = computed(() => {
     const current = plan.value
     const count = selectedEpisodes.value.length
@@ -109,12 +108,13 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   })
   const visibleJob = computed(() => (jobDismissed.value ? undefined : activeJob.value))
 
-  function buildPlanPayload(searchIncomplete: boolean): EpisodeFillPlanRequest {
+  function buildPlanPayload(searchIncomplete: boolean, autoProbe = false): EpisodeFillPlanRequest {
     if (source === 'share115') {
       return {
         source: 'share115',
         strategy: strategy.value,
         searchIncomplete,
+        autoProbe,
         shareCandidates: buildShare115EpisodeFillCandidates(lastShareCards),
       }
     }
@@ -192,7 +192,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     }
   }
 
-  async function runPlan(searchIncomplete: boolean) {
+  async function runPlan(searchIncomplete: boolean, autoProbe = source === 'share115') {
     if (!enabled.value || applying.value || probing.value || options.signal.aborted) return
     lastSearchIncomplete = searchIncomplete
     planAbort?.abort()
@@ -208,7 +208,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       const { plan: nextPlan } = await planEpisodeFill(
         options.token,
         options.tmdbId!,
-        buildPlanPayload(searchIncomplete),
+        buildPlanPayload(searchIncomplete, autoProbe),
         signal,
       )
       if (signal.aborted || revision !== planRevision) return
@@ -253,15 +253,15 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       const used = nextPlan.summary.probeRequestsUsed || 0
       const covered = nextPlan.summary.selectedCount
       toast.success(
-        nextPlan.probeNotice || `探测完成（消耗 ${used} 次 115 请求），当前可补 ${covered} / ${nextPlan.summary.missingTotal} 集。`,
-        { title: '115 分享探测完成' },
+        nextPlan.probeNotice || `已核对完成（消耗 ${used} 次 115 请求），当前可补 ${covered} / ${nextPlan.summary.missingTotal} 集。`,
+        { title: '115 分享核对完成' },
       )
     } catch (error) {
       if (signal.aborted || revision !== planRevision || isEpisodeFillAbortError(error)) return
       if (getEpisodeFillErrorStatus(error) === 401) clearPortalSession(options.token)
-      const message = getEpisodeFillErrorMessage(error, '探测 115 分享失败，请稍后重试')
+      const message = getEpisodeFillErrorMessage(error, '检查 115 分享失败，请稍后重试')
       applyError.value = message
-      toast.warning(message, { title: '探测未完成' })
+      toast.warning(message, { title: '检查未完成' })
     } finally {
       if (revision === planRevision) {
         probing.value = false
@@ -292,13 +292,16 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     applyError.value = ''
     applyNeedsReplan.value = false
     pendingApply.value = undefined
+    lastED2KFiles = []
+    lastShareCards = []
   }
 
   function setStrategy(next: EpisodeFillStrategy) {
     if (strategy.value === next || applying.value || probing.value) return
     strategy.value = next
     if (previewOpen.value) {
-      void runPlan(lastSearchIncomplete)
+      // 切换策略时直接复用已缓存的分享快照，不再重复自动请求 115。
+      void runPlan(lastSearchIncomplete, false)
     }
   }
 
@@ -330,12 +333,6 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   function clearSelectedEpisodes() {
     if (applying.value || probing.value || pendingApply.value) return
     selectedKeys.value = new Set()
-    applyError.value = ''
-  }
-
-  function selectAllEpisodes() {
-    if (applying.value || probing.value || pendingApply.value || !plan.value) return
-    selectedKeys.value = new Set(plan.value.episodes.map(item => episodeKey(item.season, item.episode)))
     applyError.value = ''
   }
 
@@ -457,6 +454,8 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   onBeforeUnmount(() => {
     planAbort?.abort()
     stopPolling()
+    lastED2KFiles = []
+    lastShareCards = []
   })
 
   return {
@@ -476,7 +475,6 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     applyNeedsReplan,
     selectedKeys,
     selectedEpisodes,
-    selectedCandidateIDs,
     canSubmitShareForSelection,
     canSubmitTransferForSelection,
     pendingApply,
@@ -491,7 +489,6 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     toggleEpisode,
     toggleSeason,
     clearSelectedEpisodes,
-    selectAllEpisodes,
     submitSelected,
     retryPendingApply,
     dismissJob,

@@ -64,6 +64,9 @@ type EpisodeFillDispatch struct {
 	// 仅用于精准转分享，敏感的发布回执一并密封，旧任务默认为原链直出。
 	Reshare     bool   `json:"reshare,omitempty"`
 	Publication string `json:"publication,omitempty"`
+	// 声明单集可能在执行时才确认来自自有分享，其历史应与聚合发布分开。
+	OwnIndexes   []int `json:"ownIndexes,omitempty"`
+	HistorySaved bool  `json:"historySaved,omitempty"`
 }
 
 type EpisodeFillRecord struct {

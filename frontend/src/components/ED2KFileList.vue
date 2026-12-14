@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, useId, watch } from 'vue'
-import { IconAdjustmentsHorizontal, IconChevronDown, IconChevronRight, IconCloudDownload, IconExternalLink, IconFile, IconLoader2, IconRefresh, IconSparkles, IconX } from '@tabler/icons-vue'
+import { IconAdjustmentsHorizontal, IconChevronDown, IconChevronRight, IconSparkles } from '@tabler/icons-vue'
 import SelectMenu from './SelectMenu.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ED2KFileRow from './ED2KFileRow.vue'
+import ED2KTargetControls from './ED2KTargetControls.vue'
+import EpisodeFillJobBanner from './EpisodeFillJobBanner.vue'
 import EpisodeFillPreviewPanel from './EpisodeFillPreviewPanel.vue'
 import { episodeCoverage, type MissingEpisodes } from '../types/seasonLibrary'
 import { applyRangeSelection } from '../utils/organizeSelection'
-import { episodeFillDeliveryLabel, episodeFillDeliveryLinkLabel, episodeFillDeliveryRoute, episodeFillStageLabel, episodeFillStatusTone, isEpisodeFillJobActive } from '../utils/episodeFill'
+import { episodeFillDeliveryLabel, episodeFillDeliveryLinkLabel, episodeFillDeliveryRoute } from '../utils/episodeFill'
 import { filterTelegramFiles, groupTelegramFiles, type TelegramFile, type TelegramFileGroup } from '../utils/telegramFiles'
 import { defaultTelegramFileFilters, resolveTelegramFileFilters, type TelegramFileFilterField } from '../utils/telegramFileFilters'
 import { useEpisodeFill } from '../composables/useEpisodeFill'
@@ -30,12 +32,6 @@ const episodeFill = useEpisodeFill({
 })
 const anyBusy = computed(() => actions.busy.value || props.share.busy.value || episodeFill.applying.value)
 const activeFillJob = computed(() => episodeFill.visibleJob.value)
-const activeFillTone = computed(() => activeFillJob.value ? episodeFillStatusTone(activeFillJob.value.status) : 'info')
-const activeFillStage = computed(() => activeFillJob.value ? episodeFillStageLabel(activeFillJob.value.stage, activeFillJob.value.status, activeFillJob.value.delivery) : '')
-const activeFillDelivery = computed(() => episodeFillDeliveryLabel(activeFillJob.value?.delivery))
-const activeFillRoute = computed(() => episodeFillDeliveryRoute(activeFillJob.value?.delivery))
-const activeFillLinkLabel = computed(() => episodeFillDeliveryLinkLabel(activeFillJob.value?.delivery))
-const activeFillRunning = computed(() => isEpisodeFillJobActive(activeFillJob.value))
 onMounted(() => { void episodeFill.loadRecentJobs() })
 const filterValues = ref(defaultTelegramFileFilters())
 const sort = ref<'episode' | 'size' | 'latest'>('episode'), view = ref<'files' | 'versions'>('files')
@@ -55,8 +51,6 @@ const filterBarTrack = useHorizontalScrollTrack(filterBar, {
 const outputLabel = computed(() => actions.targets.value.find(target => target.value === actions.targetID.value)?.label)
 const cloudReady = actions.cloudTarget.canSubmit
 const cloudTargetLabel = computed(() => actions.cloudTarget.target.value?.name)
-const cloudSingleLocked = computed(() => actions.cloudTarget.targets.value.length === 1 && !!actions.cloudTarget.selectedID.value && !actions.cloudTarget.reconfirmMessage.value)
-const strmSingleLocked = computed(() => actions.targets.value.length === 1 && !!actions.targetID.value)
 const onlyMissing = ref(false)
 // 关键词暂时没有命中时保留筛选，只有媒体库依据失效或已补齐时才自动退出。
 watch(() => props.missingEpisodes?.size, size => { if (!size) onlyMissing.value = false })
@@ -291,31 +285,14 @@ defineExpose({ batchBar })
 
 <template>
   <section class="ed-workspace" aria-label="ED2K 文件">
-    <div v-if="activeFillJob" role="status" class="ed-fill-job" :class="`is-${activeFillTone}`">
-      <div class="ed-fill-job-main">
-        <span class="ed-fill-job-badge">
-          <IconLoader2 v-if="activeFillRunning" :size="13" class="ed-fill-spin" aria-hidden="true" />
-          <span>{{ activeFillStage }}</span>
-        </span>
-        <span class="ed-fill-job-text">
-          补缺 · {{ activeFillDelivery }}（共 {{ activeFillJob.total }} 集，已处理 {{ activeFillJob.writtenCount }} 集，已入库 {{ activeFillJob.inLibraryCount }} 集<template v-if="activeFillJob.failedCount">，失败 {{ activeFillJob.failedCount }} 集</template>）
-          <template v-if="activeFillJob.message">· {{ activeFillJob.message }}</template>
-        </span>
-        <p v-if="activeFillJob.cleanupWarning" class="ed-fill-job-warning">临时目录清理提示：{{ activeFillJob.cleanupWarning }}</p>
-      </div>
-      <div class="ed-fill-job-actions">
-        <button type="button" class="ed-fill-job-btn" aria-label="刷新补缺进度" @click="episodeFill.refreshActiveJob()">
-          <IconRefresh :size="14" aria-hidden="true" />
-        </button>
-        <RouterLink :to="activeFillRoute" class="ed-fill-job-link" @click="emit('settings')">
-          <span>{{ activeFillLinkLabel }}</span>
-          <IconExternalLink :size="12" aria-hidden="true" />
-        </RouterLink>
-        <button type="button" class="ed-fill-job-btn" aria-label="收起补缺进度条" @click="episodeFill.dismissJob()">
-          <IconX :size="14" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
+    <EpisodeFillJobBanner
+      v-if="activeFillJob"
+      :job="activeFillJob"
+      source="ed2k"
+      @refresh="episodeFill.refreshActiveJob()"
+      @dismiss="episodeFill.dismissJob()"
+      @navigate="emit('settings')"
+    />
 
     <EpisodeFillPreviewPanel
       v-if="episodeFill.previewOpen.value"
@@ -324,52 +301,7 @@ defineExpose({ batchBar })
       @settings="emit('settings')"
     >
       <template #targets>
-        <div class="ed-fill-targets">
-          <div class="ed-target-controls">
-            <span v-if="actions.cloudTarget.loading.value && !actions.cloudTarget.loaded.value" class="ed-target-static"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载</span><span>读取中…</span></span>
-            <button v-else-if="actions.cloudTarget.error.value" type="button" class="ed-target-action is-error" :disabled="anyBusy || actions.cloudTarget.loading.value" :title="actions.cloudTarget.error.value" @click="actions.cloudTarget.load()"><IconCloudDownload :size="15" aria-hidden="true" /><span>云下载目录重试</span></button>
-            <span v-else-if="cloudSingleLocked" class="ed-target-static" :title="actions.cloudTarget.target.value?.targetPath"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载到</span><span class="ed-target-value">{{ cloudTargetLabel }}</span></span>
-            <SelectMenu
-              v-else-if="actions.cloudTarget.targets.value.length"
-              class="ed-target-menu"
-              :class="{ 'needs-attention': !!actions.cloudTarget.reconfirmMessage.value }"
-              :model-value="actions.cloudTarget.selectedID.value"
-              :options="actions.cloudTarget.options.value"
-              :placeholder="actions.cloudTarget.reconfirmMessage.value ? '请重新确认' : '请选择'"
-              label="云下载目标目录"
-              density="compact"
-              :menu-min-width="196"
-              :disabled="anyBusy || actions.cloudTarget.loading.value"
-              :title="actions.cloudTarget.target.value?.targetPath || '选择云下载目录'"
-              @update:model-value="actions.cloudTarget.select"
-            >
-              <template #trigger><span class="ed-target-trigger"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载到</span><span class="ed-target-value">{{ cloudTargetLabel || (actions.cloudTarget.reconfirmMessage.value ? '请重新确认' : '请选择') }}</span></span></template>
-            </SelectMenu>
-            <RouterLink v-else to="/115/cloud-download" class="ed-target-action" @click="emit('settings')"><IconCloudDownload :size="15" aria-hidden="true" /><span>配置云下载目录</span></RouterLink>
-
-            <span v-if="actions.loading.value && !actions.targets.value.length" class="ed-target-static"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM</span><span>读取中…</span></span>
-            <button v-else-if="actions.setupError.value" type="button" class="ed-target-action is-error" :disabled="anyBusy" :title="actions.setupError.value" @click="actions.loadTargets()"><IconFile :size="15" aria-hidden="true" /><span>ED2K STRM 重试</span></button>
-            <span v-else-if="strmSingleLocked" class="ed-target-static" :title="outputLabel"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel }}</span></span>
-            <SelectMenu
-              v-else-if="actions.targets.value.length"
-              v-model="actions.targetID.value"
-              class="ed-target-menu"
-              :options="actions.targets.value"
-              placeholder="请选择"
-              label="ED2K STRM 输出目录"
-              density="compact"
-              :menu-min-width="196"
-              :disabled="anyBusy || actions.loading.value"
-              :title="outputLabel || '选择 ED2K STRM 输出目录'"
-            >
-              <template #trigger><span class="ed-target-trigger"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel || '请选择' }}</span></span></template>
-            </SelectMenu>
-            <RouterLink v-else to="/115/ed2k-strm" class="ed-target-action" @click="emit('settings')"><IconFile :size="15" aria-hidden="true" /><span>配置 ED2K STRM</span></RouterLink>
-          </div>
-        </div>
-        <p v-if="actions.cloudTarget.reconfirmMessage.value" role="status" class="ed-target-hint is-warning">{{ actions.cloudTarget.reconfirmMessage.value }}</p>
-        <p v-if="actions.cloudTarget.error.value" role="alert" class="ed-target-hint is-error">{{ actions.cloudTarget.error.value }}</p>
-        <p v-if="actions.setupError.value" role="status" class="ed-target-hint is-error">{{ actions.setupError.value }}</p>
+        <ED2KTargetControls :actions="actions" :disabled="anyBusy" align-start show-hints @settings="emit('settings')" />
       </template>
     </EpisodeFillPreviewPanel>
 
@@ -406,47 +338,7 @@ defineExpose({ batchBar })
         <IconSparkles :size="15" aria-hidden="true" />
         <span>一键补缺集</span>
       </button>
-      <div class="ed-target-controls">
-        <span v-if="actions.cloudTarget.loading.value && !actions.cloudTarget.loaded.value" class="ed-target-static"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载</span><span>读取中…</span></span>
-        <button v-else-if="actions.cloudTarget.error.value" type="button" class="ed-target-action is-error" :disabled="anyBusy || actions.cloudTarget.loading.value" :title="actions.cloudTarget.error.value" @click="actions.cloudTarget.load()"><IconCloudDownload :size="15" aria-hidden="true" /><span>云下载目录重试</span></button>
-        <span v-else-if="cloudSingleLocked" class="ed-target-static" :title="actions.cloudTarget.target.value?.targetPath"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载到</span><span class="ed-target-value">{{ cloudTargetLabel }}</span></span>
-        <SelectMenu
-          v-else-if="actions.cloudTarget.targets.value.length"
-          class="ed-target-menu"
-          :class="{ 'needs-attention': !!actions.cloudTarget.reconfirmMessage.value }"
-          :model-value="actions.cloudTarget.selectedID.value"
-          :options="actions.cloudTarget.options.value"
-          :placeholder="actions.cloudTarget.reconfirmMessage.value ? '请重新确认' : '请选择'"
-          label="云下载目标目录"
-          density="compact"
-          :menu-min-width="196"
-          :disabled="anyBusy || actions.cloudTarget.loading.value"
-          :title="actions.cloudTarget.target.value?.targetPath || '选择云下载目录'"
-          @update:model-value="actions.cloudTarget.select"
-        >
-          <template #trigger><span class="ed-target-trigger"><IconCloudDownload :size="15" aria-hidden="true" /><span class="ed-target-prefix">云下载到</span><span class="ed-target-value">{{ cloudTargetLabel || (actions.cloudTarget.reconfirmMessage.value ? '请重新确认' : '请选择') }}</span></span></template>
-        </SelectMenu>
-        <RouterLink v-else to="/115/cloud-download" class="ed-target-action" @click="emit('settings')"><IconCloudDownload :size="15" aria-hidden="true" /><span>配置云下载目录</span></RouterLink>
-
-        <span v-if="actions.loading.value && !actions.targets.value.length" class="ed-target-static"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM</span><span>读取中…</span></span>
-        <button v-else-if="actions.setupError.value" type="button" class="ed-target-action is-error" :disabled="anyBusy" :title="actions.setupError.value" @click="actions.loadTargets()"><IconFile :size="15" aria-hidden="true" /><span>ED2K STRM 重试</span></button>
-        <span v-else-if="strmSingleLocked" class="ed-target-static" :title="outputLabel"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel }}</span></span>
-        <SelectMenu
-          v-else-if="actions.targets.value.length"
-          v-model="actions.targetID.value"
-          class="ed-target-menu"
-          :options="actions.targets.value"
-          placeholder="请选择"
-          label="ED2K STRM 输出目录"
-          density="compact"
-          :menu-min-width="196"
-          :disabled="anyBusy || actions.loading.value"
-          :title="outputLabel || '选择 ED2K STRM 输出目录'"
-        >
-          <template #trigger><span class="ed-target-trigger"><IconFile :size="15" aria-hidden="true" /><span class="ed-target-prefix">ED2K STRM 到</span><span class="ed-target-value">{{ outputLabel || '请选择' }}</span></span></template>
-        </SelectMenu>
-        <RouterLink v-else to="/115/ed2k-strm" class="ed-target-action" @click="emit('settings')"><IconFile :size="15" aria-hidden="true" /><span>配置 ED2K STRM</span></RouterLink>
-      </div>
+      <ED2KTargetControls :actions="actions" :disabled="anyBusy" @settings="emit('settings')" />
     </div>
     <p v-if="actions.cloudTarget.reconfirmMessage.value" role="status" class="ed-target-hint is-warning">{{ actions.cloudTarget.reconfirmMessage.value }}</p>
     <p v-if="actions.cloudTarget.error.value" role="alert" class="ed-target-hint is-error">{{ actions.cloudTarget.error.value }}</p>
@@ -499,25 +391,6 @@ defineExpose({ batchBar })
 .ed-missing-filter strong, .ed-group-missing strong { color: rgb(var(--status-warning)); }
 .ed-fill-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 11px; border-radius: 999px; background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
 .ed-fill-trigger.is-active { background: var(--search-dialog-action-hover); }
-.ed-fill-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
-.ed-fill-targets .ed-target-controls { margin-left: 0; }
-.ed-fill-job { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; padding: 8px 10px; border-radius: 10px; background: var(--search-dialog-tonal); font-size: 12px; line-height: 1.5; }
-.ed-fill-job.is-success { background: #e6f2e9; color: #246044; }
-.dark .ed-fill-job.is-success { background: #223d31; color: #a5d8b8; }
-.ed-fill-job.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
-.dark .ed-fill-job.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
-.ed-fill-job.is-error { background: rgb(239 68 68 / 10%); color: #b91c1c; }
-.dark .ed-fill-job.is-error { background: rgb(239 68 68 / 18%); color: #fca5a5; }
-.ed-fill-job-main { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; flex: 1; }
-.ed-fill-job-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; background: rgb(255 255 255 / 55%); font-size: 11px; font-weight: 600; white-space: nowrap; }
-.dark .ed-fill-job-badge { background: rgb(255 255 255 / 12%); }
-.ed-fill-job-text { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.ed-fill-job-warning { width: 100%; font-size: 11px; opacity: .9; }
-.ed-fill-job-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.ed-fill-job-link { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; color: var(--search-dialog-primary); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
-.ed-fill-job-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .78; }
-.ed-fill-spin { animation: ed-fill-spin 1s linear infinite; }
-@keyframes ed-fill-spin { to { transform: rotate(360deg); } }
 .ed-selection input { width: 15px; height: 15px; accent-color: var(--search-dialog-primary); }
 button:disabled { opacity: .45; cursor: default; }
 /* 统一规格筛选、排序下拉与文件/版本分段器为全站低饱和灰蓝圆胶囊体系，消除方圆混杂与框套框。 */
@@ -538,23 +411,6 @@ button:disabled { opacity: .45; cursor: default; }
 .ed-tool-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 13px; border: 0; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--search-dialog-text); font-size: 12px; font-weight: 500; line-height: 18px; transition: background-color .15s ease, color .15s ease; }
 .ed-tool-button.is-active { color: var(--search-dialog-primary); background: var(--search-dialog-action-background); }
 .ed-filter-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--search-dialog-primary) 16%, transparent); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
-/* 目录选择器一步直达：触发器直接承载 SelectMenu，去掉中间折叠条与多余硬框。 */
-.ed-target-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-left: auto; min-width: 0; }
-.ed-target-menu { max-width: 220px; }
-.ed-target-controls :deep(.ed-target-menu .select-menu-control) { min-height: 32px; padding: 4px 10px; gap: 5px; border: 0; border-radius: 999px; background: transparent; color: var(--search-dialog-text); font-size: 12px; font-weight: 500; line-height: 18px; box-shadow: none; transform: none; }
-.ed-target-controls :deep(.ed-target-menu .select-menu-control:hover:not(:disabled)) { background: var(--search-dialog-secondary-hover); box-shadow: none; transform: none; }
-.ed-target-controls :deep(.ed-target-menu .select-menu-control[aria-expanded="true"]) { background: var(--search-dialog-action-background); color: var(--search-dialog-primary); }
-.ed-target-controls :deep(.ed-target-menu.needs-attention .select-menu-control) { background: rgb(217 119 6 / .12); color: #b45309; }
-.dark .ed-workspace .ed-target-controls :deep(.ed-target-menu.needs-attention .select-menu-control) { color: #fcd34d; }
-.ed-target-trigger, .ed-target-static, .ed-target-action { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
-.ed-target-static, .ed-target-action { max-width: 220px; min-height: 32px; padding: 4px 8px; border-radius: 999px; font-size: 12px; line-height: 18px; color: var(--search-dialog-text); }
-.ed-target-action { color: var(--search-dialog-primary); text-decoration: none; white-space: nowrap; transition: background-color .15s ease; }
-.ed-target-action.is-error { color: #b91c1c; }
-.dark .ed-workspace .ed-target-action.is-error { color: #fca5a5; }
-.ed-target-prefix { flex: none; color: var(--search-dialog-muted); font-size: 11px; font-weight: 400; }
-.ed-target-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.ed-target-trigger svg, .ed-target-static svg, .ed-target-action svg { flex: none; color: var(--search-dialog-primary); }
-.ed-target-action.is-error svg { color: inherit; }
 .ed-target-hint { margin: 2px 0 6px; font-size: 12px; line-height: 1.5; }
 .ed-target-hint.is-warning { color: #b45309; }
 .dark .ed-workspace .ed-target-hint.is-warning { color: #fcd34d; }
@@ -631,19 +487,11 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
   .ed-selection { gap: 4px 8px; }
   .ed-missing-filter { min-height: 44px; margin-left: auto; padding-inline: 5px; }
   .ed-fill-trigger { min-height: 40px; padding-inline: 12px; }
-  .ed-fill-job-btn { width: 40px; height: 40px; }
   .ed-group-summary { flex-direction: column; gap: 0; }
   .ed-selection label { min-height: 36px; }
-  .ed-target-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; gap: 0; border: 1px solid var(--search-dialog-card-border); border-radius: 12px; background: var(--search-dialog-card); overflow: clip; }
-  .ed-target-controls > :nth-child(2) { border-left: 1px solid var(--search-dialog-card-border); }
-  .ed-target-menu, .ed-target-static, .ed-target-action { width: 100%; max-width: none; }
-  .ed-target-controls :deep(.ed-target-menu .select-menu-control), .ed-target-static, .ed-target-action { min-height: 44px; padding: 6px 10px; border-radius: 0; background: transparent; font-size: 12px; }
   .ed-group-header { padding: 2px 10px 2px 2px; }
   .ed-group-check { width: 44px; height: 44px; }
   .ed-group-toggle { min-height: 44px; }
-}
-@media (max-width: 359px) {
-  .ed-target-controls :deep(.ed-target-menu .select-menu-control), .ed-target-static, .ed-target-action { padding-inline: 7px; font-size: 11px; }
 }
 @media (forced-colors: active) { .ed-filterbar { -webkit-mask-image: none; mask-image: none; } }
 @media (prefers-reduced-motion: reduce) { .ed-tool-button, .ed-target-action { transition: none; } }

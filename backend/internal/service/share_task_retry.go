@@ -16,6 +16,9 @@ type ShareRetryResult struct {
 
 // RetryReason 旧版等待任务沿用已经通过安全检查的调度约定，不解析错误文案。
 func (s *ShareTasks) RetryReason(task model.ShareTask) string {
+	if task.Source == fillLogSource {
+		return "补集仅处理选中的单集，请在补集入口重新预览"
+	}
 	switch task.Status {
 	case "failed", "review", "waiting_review", "cancelled", "interrupted":
 	default:

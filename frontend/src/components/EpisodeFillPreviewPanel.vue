@@ -36,16 +36,31 @@ const strategyOptions = [
 ]
 
 const plan = computed(() => props.controller.plan.value)
-const seasonGroups = computed(() =>
+// 仅在计划变化时分组排序，勾选变更只走下方 O(N) 计数，避免大列表反复重排。
+const seasonBaseGroups = computed(() =>
   groupPlannedEpisodesBySeason(plan.value?.episodes || []).map(group => {
     const reasons = [...new Set(group.episodes.map(item => item.reason).filter(Boolean))]
-    // 整季共用同一条入选理由时提炼到季表头，避免每行机械重复同一段文案。
     return {
       ...group,
       sharedReason: reasons.length === 1 ? reasons[0]! : '',
     }
   }),
 )
+const seasonGroups = computed(() => {
+  const keys = props.controller.selectedKeys.value
+  return seasonBaseGroups.value.map(group => {
+    let count = 0
+    for (const item of group.episodes) {
+      if (keys.has(episodeKey(item.season, item.episode))) count++
+    }
+    return {
+      ...group,
+      selectedCount: count,
+      checked: group.episodes.length > 0 && count === group.episodes.length,
+      partial: count > 0 && count < group.episodes.length,
+    }
+  })
+})
 const uncoveredGroups = computed(() => groupUncoveredEpisodesBySeason(plan.value?.uncovered || []))
 const probeCandidates = computed(() => plan.value?.probeCandidates || [])
 const selectedCount = computed(() => props.controller.selectedEpisodes.value.length)
@@ -54,24 +69,6 @@ const isShareSource = computed(() => props.controller.source === 'share115')
 
 function isEpisodeSelected(season: number, episode: number) {
   return props.controller.selectedKeys.value.has(episodeKey(season, episode))
-}
-
-function seasonSelectedCount(season: number) {
-  const group = seasonGroups.value.find(item => item.season === season)
-  if (!group) return 0
-  return group.episodes.reduce((sum, item) => sum + Number(isEpisodeSelected(item.season, item.episode)), 0)
-}
-
-function isSeasonChecked(season: number) {
-  const group = seasonGroups.value.find(item => item.season === season)
-  return !!group && group.episodes.length > 0 && seasonSelectedCount(season) === group.episodes.length
-}
-
-function isSeasonPartial(season: number) {
-  const group = seasonGroups.value.find(item => item.season === season)
-  if (!group) return false
-  const count = seasonSelectedCount(season)
-  return count > 0 && count < group.episodes.length
 }
 
 function handleStrategyChange(value: string) {
@@ -105,7 +102,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
           </span>
           <span v-else-if="plan.summary.batchCount > 1">· 分 {{ plan.summary.batchCount }} 批</span>
           <span v-if="plan.summary.inFlightCount">· {{ plan.summary.inFlightCount }} 集补缺中</span>
-          <span v-if="plan.summary.probeRequestsUsed">· 本次探测 {{ plan.summary.probeRequestsUsed }} 次 115</span>
+          <span v-if="plan.summary.probeRequestsUsed">· 已核对分享（{{ plan.summary.probeRequestsUsed }} 次请求）</span>
         </div>
       </div>
 
@@ -136,7 +133,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
 
     <div v-if="controller.planning.value && !plan" role="status" class="ef-loading">
       <IconLoader2 :size="16" class="ef-spin" aria-hidden="true" />
-      <span>正在核对剧集缺口并按质量策略匹配唯一版本…</span>
+      <span>{{ isShareSource ? '正在核对缺集，必要时将自动检查未标集数分享…' : '正在核对剧集缺口并按质量策略匹配唯一版本…' }}</span>
     </div>
 
     <div v-else-if="controller.planError.value" role="alert" class="ef-banner is-error">
@@ -159,8 +156,8 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
       <div v-if="isShareSource && probeCandidates.length" class="ef-probe-card" :class="{ 'is-recommended': !!plan.probeRecommendation }">
         <div class="ef-probe-head">
           <div class="ef-probe-copy">
-            <strong>{{ plan.probeRecommendation ? '建议先探测疑似整季合集以减少 115 请求' : `发现 ${probeCandidates.length} 条未标集数 / 疑似合集分享` }}</strong>
-            <span>{{ plan.probeRecommendation || '默认未请求 115；点击可按预算串行探测最多 3 条（同分享探过一次即在内存复用）' }}</span>
+            <strong>{{ plan.probeRecommendation ? '可检查疑似整季合集以减少 115 请求' : `还有 ${probeCandidates.length} 条未标集数分享未检查` }}</strong>
+            <span>{{ plan.probeRecommendation || '已按最小请求预算停止；如需继续查找其余缺集，可点击继续检查（同分享检查过一次即在内存复用）' }}</span>
           </div>
           <button
             type="button"
@@ -170,11 +167,11 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
           >
             <IconLoader2 v-if="controller.probing.value && !controller.probingID.value" :size="14" class="ef-spin" aria-hidden="true" />
             <IconSearch v-else :size="14" aria-hidden="true" />
-            <span>{{ controller.probing.value && !controller.probingID.value ? '探测中…' : `探测疑似合集（最多 ${Math.min(probeCandidates.length, 3)} 条）` }}</span>
+            <span>{{ controller.probing.value && !controller.probingID.value ? '检查中…' : plan.probeRecommendation ? '检查整季合集' : `继续检查（最多 ${Math.min(probeCandidates.length, 3)} 条）` }}</span>
           </button>
         </div>
         <details class="ef-probe-details">
-          <summary>查看待探测列表（{{ probeCandidates.length }}）</summary>
+          <summary>查看未检查分享（{{ probeCandidates.length }}）</summary>
           <ul class="ef-probe-list">
             <li v-for="item in probeCandidates" :key="item.id">
               <div class="ef-probe-item-main">
@@ -192,7 +189,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
                 @click="controller.probePending([item.id])"
               >
                 <IconLoader2 v-if="controller.probing.value && controller.probingID.value === item.id" :size="13" class="ef-spin" aria-hidden="true" />
-                <span>{{ controller.probing.value && controller.probingID.value === item.id ? '探测中' : '仅探此条' }}</span>
+                <span>{{ controller.probing.value && controller.probingID.value === item.id ? '检查中' : '检查此条' }}</span>
               </button>
             </li>
           </ul>
@@ -239,7 +236,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
 
       <div v-if="!totalPlannedCount" class="ef-empty">
         <p v-if="!plan.summary.missingTotal">当前剧集已无待补的已播正季缺集。</p>
-        <p v-else-if="isShareSource && probeCandidates.length">尚未通过标题直接命中缺集，可点击上方「探测疑似合集」按预算查看未标集数分享。</p>
+        <p v-else-if="isShareSource && probeCandidates.length">尚未找到匹配缺集，可点击上方「继续检查」查看其余未标集数分享。</p>
         <p v-else>已加载的{{ isShareSource ? ' 115 分享' : ' ED2K 文件' }}中没有可直接匹配缺集的明确单集，可返回继续读取清单或调整筛选后重试。</p>
       </div>
 
@@ -250,8 +247,8 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
               <span class="ef-check-box">
                 <input
                   type="checkbox"
-                  :checked="isSeasonChecked(group.season)"
-                  :indeterminate.prop="isSeasonPartial(group.season)"
+                  :checked="group.checked"
+                  :indeterminate.prop="group.partial"
                   :disabled="controller.applying.value || !!controller.pendingApply.value"
                   :aria-label="`选择第 ${group.season} 季补缺集`"
                   @change="controller.toggleSeason(group.season)"
@@ -262,7 +259,7 @@ function onRowClick(event: MouseEvent, item: EpisodeFillPlannedEpisode) {
             </label>
             <div class="ef-season-meta">
               <span v-if="group.sharedReason" class="ef-season-reason">{{ group.sharedReason }}</span>
-              <span class="ef-season-count">已选 {{ seasonSelectedCount(group.season) }} / {{ group.episodes.length }}</span>
+              <span class="ef-season-count">已选 {{ group.selectedCount }} / {{ group.episodes.length }}</span>
             </div>
           </div>
           <ul class="ef-episode-list">

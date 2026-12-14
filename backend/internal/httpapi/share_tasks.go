@@ -59,6 +59,7 @@ func RegisterShareTasks(admin *gin.RouterGroup, store ShareTaskHistory, retries 
 		for i := range entries {
 			entries[i].CanRetry = false
 			if retry != nil {
+				retry.RestoreFillHistoryLink(&entries[i])
 				entries[i].RetryReason = retry.RetryReason(entries[i])
 				entries[i].CanRetry = entries[i].RetryReason == ""
 			}

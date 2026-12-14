@@ -106,16 +106,16 @@ func (s *EmbyService) QueueMediaRefresh(paths []string) {
 }
 
 // 补集仅刷新原媒体库中显式映射过的输出，避免把本机未映射路径发送到其他服务。
-func (s *EmbyService) queueMediaRefresh(paths []string, scope string) {
+func (s *EmbyService) queueMediaRefresh(paths []string, scope string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c := s.config
 	if !c.RefreshAfterOrganize || c.APIKey == "" || len(paths) == 0 || scope != "" && scope != embyScope(c) {
-		return
+		return 0
 	}
 	mappings, err := parseEmbyRefreshMappings(c.RefreshPathMappings)
 	if err != nil {
-		return
+		return 0
 	}
 	target := embyRefreshTarget{c.URL, c.APIKey}
 	s.refreshMu.Lock()
@@ -126,6 +126,7 @@ func (s *EmbyService) queueMediaRefresh(paths []string, scope string) {
 	if s.refreshPending[target] == nil {
 		s.refreshPending[target] = make(map[string]struct{}, min(len(paths), embyRefreshPendingLimit))
 	}
+	before := s.refreshCount
 	for _, raw := range paths {
 		if scope != "" {
 			matched := false
@@ -154,10 +155,14 @@ func (s *EmbyService) queueMediaRefresh(paths []string, scope string) {
 		s.refreshPending[target][value] = struct{}{}
 		s.refreshCount++
 	}
+	if before == s.refreshCount {
+		return 0
+	}
 	select {
 	case s.refreshWake <- struct{}{}:
 	default:
 	}
+	return s.refreshCount - before
 }
 
 func (s *EmbyService) RunMediaRefresh(ctx context.Context) {

@@ -67,6 +67,7 @@ func (s *EpisodeFillService) reconcileDirect(ctx context.Context, r *model.Episo
 		receipts = s.ED2KSTRM.fillReceipts(d.RequestID, items)
 	}
 	var paths []string
+	dir, dirErr := ResolveOutputDirectory(s.ED2KSTRM.Root, r.Target.OutputDir)
 	b.Written = 0
 	b.Status, b.Message = "preparing", "正在核验 ED2K 资料并输出 STRM"
 	failed := 0
@@ -96,7 +97,7 @@ func (s *EpisodeFillService) reconcileDirect(ctx context.Context, r *model.Episo
 			it.WrittenPath = path.Join(j.OutputDir, name)
 			it.Status, it.Message = "written", "ED2K STRM 已写入，等待 Emby 入库"
 			b.Written++
-			if dir, err := ResolveOutputDirectory(s.ED2KSTRM.Root, r.Target.OutputDir); err == nil {
+			if dirErr == nil {
 				paths = append(paths, filepath.ToSlash(filepath.Join(dir, name)))
 			}
 		case t.Status == "completed":

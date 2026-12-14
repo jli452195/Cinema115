@@ -17,13 +17,18 @@ func (w *fillPublisher) directories() []fillWorkDir {
 }
 
 func (w *fillPublisher) members(dir fillWorkDir) []int {
-	var indexes []int
-	for i, m := range w.state.Members {
-		if dir.Season == 0 || w.items[m.Index].Season == dir.Season {
-			indexes = append(indexes, i)
+	// 来源核验结束后成员顺序固定，接收、发布、回收共用同一个按季索引。
+	if w.membersBySeason == nil {
+		w.membersBySeason = make(map[int][]int)
+		for i, m := range w.state.Members {
+			season := 0
+			if !w.state.Publish.Flat {
+				season = w.items[m.Index].Season
+			}
+			w.membersBySeason[season] = append(w.membersBySeason[season], i)
 		}
 	}
-	return indexes
+	return w.membersBySeason[dir.Season]
 }
 
 func (w *fillPublisher) create(ctx context.Context, dir *fillWorkDir, parent string) error {
@@ -59,7 +64,13 @@ func (w *fillPublisher) create(ctx context.Context, dir *fillWorkDir, parent str
 		return errFillWorkspace
 	}
 	dir.Verified = true
-	return w.save(ctx)
+	if err := w.save(ctx); err != nil {
+		return err
+	}
+	if parent == "0" {
+		w.s.fillLog(w.r.Job.ID, "INFO", "已在主账号根目录创建并核验空的补集临时目录")
+	}
+	return nil
 }
 
 func (w *fillPublisher) receive(ctx context.Context) error {
