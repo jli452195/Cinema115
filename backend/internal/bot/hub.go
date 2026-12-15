@@ -4,20 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
 )
 
 // Hub 管理 Bot 配置库及运行实例。每个 Bot 最多启动一个 getUpdates 消费者。
 type Hub struct {
-	mu                    sync.RWMutex
-	moduleMu              sync.Mutex
-	profiles              *BotProfiles
+	mu            sync.RWMutex
+	moduleMu      sync.Mutex
+	profiles      *BotProfiles
+	avatarFlights singleflight.Group
+	// AvatarClient 仅在装配时注入测试端点，默认使用 Telegram Bot 专用代理。
+	AvatarClient          func() (string, *http.Client)
 	dataDir               string
 	generator             ShareGenerator
 	settings              *service.AutomationStore

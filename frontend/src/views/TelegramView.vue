@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { IconHandMove, IconInfoCircle, IconPlus, IconPuzzle, IconRefresh } from '@tabler/icons-vue'
+import { IconChevronDown, IconHandMove, IconInfoCircle, IconPlus, IconPuzzle, IconRefresh } from '@tabler/icons-vue'
 import TelegramBotEditor from '../components/TelegramBotEditor.vue'
 import TelegramBotCard from '../components/TelegramBotCard.vue'
 import TelegramModuleCard from '../components/TelegramModuleCard.vue'
@@ -20,7 +20,7 @@ const bots = ref(cached?.data.bots ?? []), modules = ref(cached?.data.modules ??
 const loading = ref(!cached), refreshing = ref(false), adding = ref(false), deleting = ref(false)
 const editingBot = ref<TelegramBotConfig>(), deletingBot = ref<TelegramBotConfig>()
 const busyModules = ref(new Set<string>()), testingBots = ref(new Set<string>())
-const draggingModuleId = ref(''), readError = ref('')
+const draggingModuleId = ref(''), readError = ref(''), rulesOpen = ref(false)
 // 存储按浏览器来源隔离；管理员编号来自已验证的登录状态，不保存凭据。
 const orderKey = portalUser.value?.id ? 'cinema115:telegram-module-order:' + portalUser.value.id : ''
 const moduleOrder = ref<Record<string, string[]>>({})
@@ -202,20 +202,45 @@ onBeforeUnmount(() => { lifecycle.abort(); if (timer) window.clearTimeout(timer)
       <button type="button" :disabled="loading || adding || assignmentBusy || !!draggingModuleId || bots.length >= 20" class="bot-action inline-flex h-9 items-center gap-1.5 rounded-xl bg-blue-600 px-3 text-sm font-medium text-white shadow-sm shadow-blue-600/20 hover:bg-blue-700 disabled:opacity-40" @click="add"><IconPlus :size="16" aria-hidden="true" />{{ adding ? '添加中' : '新增 Bot' }}</button>
     </div>
   </section>
-  <p role="note" aria-label="Bot 链接接收规则" class="mb-5 flex items-start gap-2 text-xs leading-5 text-slate-500 dark:text-slate-400"><IconInfoCircle :size="15" class="mt-0.5 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" /><span>私聊直接发送链接或上传 TXT 清单。115 分享可选网盘转存或分享 STRM，纯 ED2K 按分配的用途和目录处理；仅一个适用目标且可用时自动处理，多个目标一次选择用途和目录。磁力及与 ED2K 的混合消息整批走云下载；115 分享请与磁力、ED2K 分开发送。</span></p>
+  <div class="mb-5 space-y-2">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-5 text-slate-500 dark:text-slate-400">
+      <span class="inline-flex items-center gap-1.5">
+        <IconInfoCircle :size="15" class="shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+        <span>每项功能只归属一个 Bot，支持拖拽排序、跨 Bot 转移或在右侧直接分配。</span>
+      </span>
+      <button
+        type="button"
+        class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/50"
+        :aria-expanded="rulesOpen"
+        aria-controls="bot-private-rules"
+        @click="rulesOpen = !rulesOpen"
+      >
+        <span>私聊接收规则</span>
+        <IconChevronDown :size="14" class="transition-transform duration-150" :class="{ 'rotate-180': rulesOpen }" aria-hidden="true" />
+      </button>
+    </div>
+    <p
+      v-if="rulesOpen"
+      id="bot-private-rules"
+      role="note"
+      aria-label="Bot 链接接收规则"
+      class="max-w-4xl rounded-xl border border-slate-200/80 bg-white/85 px-3.5 py-2.5 text-xs leading-5 text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400"
+    >
+      私聊直接发送链接或上传 TXT 清单。115 分享可选网盘转存或分享 STRM，纯 ED2K 按分配的用途和目录处理；仅一个适用目标且可用时自动处理，多个目标一次选择用途和目录。磁力及与 ED2K 的混合消息整批走云下载；115 分享请与磁力、ED2K 分开发送。
+    </p>
+  </div>
   <p v-if="loading" role="status" class="py-8 text-sm text-slate-500 dark:text-slate-400">正在读取 Bot 和功能配置…</p>
-  <div v-else class="bot-workspace grid items-start gap-5">
-    <section aria-labelledby="bot-list-title" class="bot-primary min-w-0">
-      <header class="mb-3 flex items-center justify-between gap-3"><div><h2 id="bot-list-title" class="text-sm font-semibold text-slate-800 dark:text-slate-100">Bot 配置</h2><p class="mt-1 text-xs text-slate-500 dark:text-slate-400">每项功能只归属一个 Bot；Bot 启用后运行已分配功能。</p></div><span class="rounded-full bg-slate-100 px-2 py-1 text-xs tabular-nums text-slate-500 dark:bg-slate-800 dark:text-slate-400">{{ bots.length }} / 20</span></header>
+  <div v-else class="bot-workspace grid items-start gap-5" :class="{ 'is-single-bot': bots.length === 1 }">
+    <section aria-label="Bot 列表" class="bot-primary min-w-0">
       <TransitionGroup v-if="bots.length" name="bot-list" tag="div" class="bot-grid relative grid min-w-0 items-start gap-4">
-        <TelegramBotCard v-for="bot in bots" :key="bot.id" :bot="bot" :modules="moduleByBot(bot.id)" :busy-module-ids="busyModules" :testing="testingBots.has(bot.id)" :disabled="assignmentBusy" @edit="editingBot = $event" @remove="deletingBot = $event" @test="testBot" @unassign-module="unassignModule" @start="startDrag" @end="endDrag" @update-modules="stageList(bot.id, $event)" @move="moveModule" />
+        <TelegramBotCard v-for="bot in bots" :key="bot.id" :token="token" :bot="bot" :modules="moduleByBot(bot.id)" :busy-module-ids="busyModules" :testing="testingBots.has(bot.id)" :disabled="assignmentBusy" :dragging="!!draggingModuleId" @edit="editingBot = $event" @remove="deletingBot = $event" @test="testBot" @unassign-module="unassignModule" @start="startDrag" @end="endDrag" @update-modules="stageList(bot.id, $event)" @move="moveModule" />
       </TransitionGroup>
       <div v-else class="rounded-2xl border border-dashed border-slate-300 px-4 py-12 text-center dark:border-slate-700"><p class="text-sm font-medium text-slate-700 dark:text-slate-200">{{ readError ? '暂时无法读取 Bot 配置' : '还没有 Bot 配置' }}</p><p class="mt-2 text-xs text-slate-500 dark:text-slate-400">{{ readError || '新增 Bot 后填写 Token，再分配实际功能。' }}</p><button v-if="readError" type="button" class="mt-4 rounded-xl bg-blue-600 px-3 py-2 text-sm font-medium text-white" :disabled="refreshing" @click="refresh(true)">重新读取</button><button v-else type="button" class="mt-4 rounded-xl bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-40" :disabled="adding" @click="add">新增 Bot</button></div>
     </section>
-    <aside aria-labelledby="pending-modules-title" class="module-pool-panel min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
+    <aside aria-labelledby="pending-modules-title" class="module-pool-panel min-w-0 overflow-hidden rounded-2xl border border-slate-200/90 bg-white dark:border-slate-800 dark:bg-slate-900" :class="{ 'is-drop-active': !!draggingModuleId }">
       <header class="flex items-center gap-3 px-4 pb-3 pt-4"><span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"><IconPuzzle :size="19" aria-hidden="true" /></span><div class="min-w-0 flex-1"><h2 id="pending-modules-title" class="text-sm font-semibold text-slate-800 dark:text-slate-100">待分配功能</h2><p class="mt-1 text-xs text-slate-500 dark:text-slate-400">每项功能只归属一个 Bot</p></div><span class="rounded-full border border-blue-200 bg-blue-50 px-2 py-1 text-xs tabular-nums text-blue-700 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-300">{{ unassigned.length }} 项</span></header>
       <p class="mx-4 mb-4 flex items-start gap-2 rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-500 dark:text-slate-400 dark:bg-slate-950/50"><IconInfoCircle :size="15" class="mt-0.5 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />拖动卡片排序或移入 Bot，也可直接选择 Bot 分配。</p>
-      <div role="region" aria-label="待分配功能列表" tabindex="0" class="module-pool-content min-h-32 border-y border-slate-100 bg-white p-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 dark:border-slate-800 dark:bg-zinc-900">
+      <div role="region" aria-label="待分配功能列表" tabindex="0" class="module-pool-content min-h-32 border-y border-slate-100 bg-white p-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 dark:border-slate-800 dark:bg-slate-900">
         <SortableList class="bot-module-list" :model-value="unassigned" :item-key="item => item.id" group="telegram-modules" :pull="true" :put="true" direction="vertical" item-class="w-full" handle=".telegram-module-card" filter="button:not([data-drag-handle]), a, input, select, textarea, label, [role=combobox]" :disabled="assignmentBusy" @update:model-value="stageList('', $event)" @start="startDrag" @end="endDrag">
           <template #item="{ item }"><TelegramModuleCard :module="item" :bots="bots" placement="pool" :busy="assignmentBusy || adding" @assign="assign" @create-bot="add" @move="moveModule" /></template>
           <template #empty><div class="grid w-full justify-items-center gap-2 px-3 py-6 text-center"><IconPuzzle :size="24" class="text-slate-300 dark:text-slate-600" aria-hidden="true" /><p class="text-xs leading-5 text-slate-500 dark:text-slate-400">所有功能均已分配<br />拖回此处可解除分配</p></div></template>
@@ -235,13 +260,18 @@ onBeforeUnmount(() => { lifecycle.abort(); if (timer) window.clearTimeout(timer)
 .bot-workspace { grid-template-columns: minmax(0, 1fr); gap: 24px; }
 .bot-primary { container-type: inline-size; }
 .bot-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; }
-.module-pool-panel { display: flex; flex-direction: column; border-color: #e4e4e7; box-shadow: 0 2px 15px rgb(0 0 0 / .04), 0 0 1px rgb(0 0 0 / .1); }
+.module-pool-panel { display: flex; flex-direction: column; box-shadow: 0 2px 15px rgb(15 23 42 / .04), 0 0 1px rgb(15 23 42 / .08); transition: border-color 150ms ease, box-shadow 150ms ease; }
+.module-pool-panel.is-drop-active { @apply border-blue-400/90 ring-2 ring-blue-500/20 dark:border-blue-500/70 dark:ring-blue-500/25; }
 .module-pool-content { min-height: 0; }
 .bot-module-list { flex-direction: column; align-items: stretch; gap: 12px; min-height: 116px; }
-:global(.dark) .module-pool-panel { border-color: rgb(255 255 255 / .08); background: #18181b; }
+:global(.dark) .module-pool-panel { box-shadow: inset 0 1px 0 rgb(255 255 255 / .04), 0 8px 24px rgb(0 0 0 / .22); }
 @container (min-width: 760px) { .bot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 1280px) {
   .bot-workspace { grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr); }
+  /* 仅 1 个 Bot 时保持黄金卡片比例，待分配池紧邻右侧，避免中间出现大片空白断层 */
+  .bot-workspace.is-single-bot { grid-template-columns: minmax(0, 620px) minmax(340px, 420px); }
+  .bot-workspace.is-single-bot .bot-grid { grid-template-columns: minmax(0, 1fr); }
+  .bot-workspace.is-single-bot :deep(.telegram-bot-card) { max-width: none; }
   .module-pool-panel { position: sticky; top: 5rem; max-height: min(640px, calc(100dvh - 6rem)); }
   .module-pool-content { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #94a3b8 transparent; }
   :global(.dark) .module-pool-content { scrollbar-color: #64748b transparent; }

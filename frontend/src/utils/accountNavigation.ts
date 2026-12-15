@@ -5,7 +5,7 @@ import {
   IconBell, IconLogout, IconShare, IconCloudDownload, IconFolderCog,
   IconFolderShare, IconBooks, IconListSearch, IconArrowsShuffle,
   IconDatabaseCog, IconUsers, IconMovie, IconSearch, IconLink,
-  IconLayoutSidebar, IconLayoutSidebarLeftCollapse, IconCalendar, IconSubtitles,
+  IconLayoutSidebar, IconLayoutSidebarLeftCollapse, IconCalendarStar, IconSubtitles,
   IconChevronRight, IconArrowLeft, IconX,
 } from '@tabler/icons-vue'
 import { managementCategories, resourceSources } from './managementFeatures'
@@ -16,7 +16,7 @@ export const accountIcons = {
   user: IconUserCircle,
   playback: IconPlayerPlay,
   follows: IconHeart,
-  anime: IconCalendar,
+  anime: IconCalendarStar,
   subtitles: IconSubtitles,
   management: IconListCheck,
   invite: IconUserPlus,

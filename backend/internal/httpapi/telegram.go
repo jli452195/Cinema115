@@ -3,11 +3,12 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"github.com/gin-gonic/gin"
 	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/bot"
 	"strm115/backend/internal/service"
-	"time"
 )
 
 func RegisterTelegram(admin *gin.RouterGroup, manager *bot.Manager, sinks ...*service.GenerationLogs) {
@@ -84,6 +85,24 @@ func RegisterTelegramHub(admin *gin.RouterGroup, hub *bot.Hub, sinks ...*service
 		c.JSON(code, gin.H{"error": err.Error()})
 	}
 	group.GET("/bots", func(c *gin.Context) { c.JSON(200, gin.H{"bots": hub.List()}) })
+	group.GET("/bots/:botID/avatar", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+		defer cancel()
+		data, contentType, err := hub.BotAvatar(ctx, c.Param("botID"))
+		switch {
+		case err == nil:
+			c.Header("X-Content-Type-Options", "nosniff")
+			c.Data(http.StatusOK, contentType, data)
+		case errors.Is(err, bot.ErrBotMissing), errors.Is(err, bot.ErrAvatarUnavailable):
+			c.JSON(http.StatusNotFound, gin.H{"error": "Bot 头像不可用"})
+		case errors.Is(err, bot.ErrConfig):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Bot 配置无效"})
+		case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded):
+			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "获取 Telegram Bot 头像超时"})
+		default:
+			c.JSON(http.StatusBadGateway, gin.H{"error": "获取 Telegram Bot 头像失败"})
+		}
+	})
 	group.GET("/modules", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 		defer cancel()

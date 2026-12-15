@@ -52,9 +52,10 @@ type botProfileDocument struct {
 }
 
 type BotProfiles struct {
-	mu    sync.RWMutex
-	store *service.SessionStore
-	value botProfileDocument
+	mu      sync.RWMutex
+	store   *service.SessionStore
+	value   botProfileDocument
+	avatars map[string]avatarEntry
 }
 
 func OpenBotProfiles(dataDir, secret string) (*BotProfiles, error) {
@@ -144,6 +145,10 @@ func (p *BotProfiles) List() []BotProfile {
 func (p *BotProfiles) Get(id string) (BotProfile, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.getLocked(id)
+}
+
+func (p *BotProfiles) getLocked(id string) (BotProfile, error) {
 	for _, profile := range p.value.Profiles {
 		if profile.ID == id {
 			return profile, nil
@@ -192,7 +197,7 @@ func (p *BotProfiles) Update(profile BotProfile, revision uint64) error {
 		}
 		profile.Revision = current.Revision + 1
 		value.Profiles[i] = profile
-		return p.commit(value)
+		return p.commitProfileChange(value, profile.ID)
 	}
 	return ErrBotMissing
 }
@@ -215,9 +220,17 @@ func (p *BotProfiles) Delete(id string, revision uint64) error {
 		if value.ED2KShareBotID == id {
 			value.ED2KShareBotID = ""
 		}
-		return p.commit(value)
+		return p.commitProfileChange(value, id)
 	}
 	return ErrBotMissing
+}
+
+func (p *BotProfiles) commitProfileChange(value botProfileDocument, id string) error {
+	if err := p.commit(value); err != nil {
+		return err
+	}
+	delete(p.avatars, id)
+	return nil
 }
 
 func (p *BotProfiles) ed2kShareBotID() string {

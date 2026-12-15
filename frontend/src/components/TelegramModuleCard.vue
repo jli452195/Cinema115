@@ -47,6 +47,14 @@ const isShareTransfer = computed(() => moduleKind.value === 'share_transfer')
 const isED2KSTRM = computed(() => moduleKind.value === 'ed2k_strm')
 const isED2KShare = computed(() => moduleKind.value === 'ed2k_share')
 
+// 待分配池底部语义分类标签，替代重复的“待分配”文字
+const categoryLabel = computed(() => {
+  if (isCloudDownload.value || isShareTransfer.value) return '转存'
+  if (isED2KSTRM.value) return 'STRM'
+  if (isED2KShare.value || moduleKind.value === 'share_notifications') return '分享 STRM'
+  return '通知'
+})
+
 const icon = computed(
   () =>
     ({
@@ -158,12 +166,6 @@ function handleDragHandleKeydown(event: KeyboardEvent) {
             >
               待配置
             </span>
-            <span
-              v-else
-              class="shrink-0 rounded-full border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-300"
-            >
-              {{ assignedBot?.connected ? '已连接' : assignedBot?.enabled ? '已启用' : '已停用' }}
-            </span>
           </div>
           <p class="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400" :title="module.description">
             {{ module.description }}
@@ -259,12 +261,14 @@ function handleDragHandleKeydown(event: KeyboardEvent) {
       </div>
     </div>
 
-    <!-- 待分配池底部操作栏：按 0 / 1 / 多 Bot 数量一步直达 -->
+    <!-- 待分配池底部操作栏：展示功能类别，按 0 / 1 / 多 Bot 数量一步直达 -->
     <div
       v-if="placement === 'pool'"
       class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800"
     >
-      <span class="text-[11px] text-slate-500 dark:text-slate-400">待分配</span>
+      <span class="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+        {{ categoryLabel }}
+      </span>
 
       <!-- 0 个 Bot：直接提供创建入口 -->
       <button

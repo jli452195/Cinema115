@@ -18,27 +18,33 @@ async function downloadAvatar(signal: AbortSignal, load: () => Promise<void>) {
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-const props = withDefaults(defineProps<{ token: string; peerId: string; avatarId?: string; size?: number }>(), { size: 36 })
+const props = withDefaults(
+  defineProps<{ token: string; peerId?: string; avatarId?: string; src?: string; size?: number }>(),
+  { peerId: '', size: 36 },
+)
 const element = ref<HTMLElement>(), image = ref('')
 let observer: IntersectionObserver | undefined, controller: AbortController | undefined
 let visible = false
 function clear() { controller?.abort(); if (image.value) URL.revokeObjectURL(image.value); image.value = '' }
 async function load() {
   clear()
-  if (!visible || !props.avatarId || !props.token) return
+  const path = props.src
+    || (props.peerId && props.avatarId
+      ? `/api/admin/telegram-relay/avatars/${encodeURIComponent(props.peerId)}?photo=${encodeURIComponent(props.avatarId)}`
+      : '')
+  if (!visible || !path || !props.token) return
   const request = new AbortController(); controller = request
-  const path = `/api/admin/telegram-relay/avatars/${encodeURIComponent(props.peerId)}?photo=${encodeURIComponent(props.avatarId)}`
   const token = props.token
   await downloadAvatar(request.signal, async () => {
     try {
       const response = await fetch(path, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal: AbortSignal.any([request.signal, AbortSignal.timeout(12000)]) })
       if (!response.ok) return
       const blob = await response.blob()
-      if (!request.signal.aborted && blob.size <= (128 << 10) && ['image/jpeg', 'image/png', 'image/webp'].includes(blob.type)) image.value = URL.createObjectURL(blob)
+      if (!request.signal.aborted && blob.size <= (256 << 10) && ['image/jpeg', 'image/png', 'image/webp'].includes(blob.type)) image.value = URL.createObjectURL(blob)
     } catch { /* Unavailable avatars keep the existing SVG fallback. */ }
   })
 }
-watch(() => [props.peerId, props.avatarId, props.token], load)
+watch(() => [props.src, props.peerId, props.avatarId, props.token], load)
 onMounted(() => {
   if (typeof IntersectionObserver === 'undefined') { visible = true; void load(); return }
   observer = new IntersectionObserver(entries => {
