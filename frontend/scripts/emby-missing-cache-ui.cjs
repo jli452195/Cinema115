@@ -18,7 +18,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const exclusions = Array.from({ length: 49 }, (_, i) => ({ id: `excluded-${i}`, seriesId: `series-${i}`, tmdbId: String(300 + i), title: `排除剧${String(i + 1).padStart(3, '0')}`, libraryId: 'tv', episodeCount: 3, excludedAt: '2026-10-16T05:00:00Z' }))
     const service = 's'.repeat(64)
     let failOffset = -1, listDelay = 0, excludedDelay = 0, gate, statusSyncedAt = '2026-10-16T02:00:00Z'
-    let config = { url: 'http://emby:8096', configured: true, libraryIds: ['tv', 'movies'], serverId: 'server', serverName: '家庭媒体库', webhookPath: '/api/webhook/emby?token=mock', webhookBaseUrl: 'http://cinema:3002' }
+    let config = { syncSettings: { enabled: true, intervalDays: 7, time: '03:00' }, url: 'http://emby:8096', configured: true, libraryIds: ['tv', 'movies'], serverId: 'server', serverName: '家庭媒体库', webhookPath: '/api/webhook/emby?token=mock', webhookBaseUrl: 'http://cinema:3002' }
     await page.route('**/api/**', async route => {
       const req = route.request(), url = new URL(req.url()), p = url.pathname
       requests.push({ p, method: req.method(), q: url.searchParams.get('q') || '', offset: Number(url.searchParams.get('offset') || 0) })
@@ -153,10 +153,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await resultTab()
     assert.equal(await resultSearch().inputValue(), '保留结果草稿')
     excludedDelay = 0
-    // Explicit synchronization and saved scope changes invalidate both views.
+    // 概况中的手动校准和同步范围保存都会使两个列表缓存失效。
     await page.locator('main').getByRole('link', { name: '媒体库同步', exact: true }).click()
     await page.locator('.library-option').last().waitFor()
-    await page.getByRole('button', { name: '开始全量同步', exact: true }).click()
+    await page.locator('.library-overview').getByRole('button', { name: '立即全量校准', exact: true }).click()
     await page.getByText('已加入后台队列，离开页面也会继续。', { exact: true }).waitFor()
     const beforeSyncReturn = listReads()
     await page.goBack(); await idle()
@@ -164,14 +164,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.locator('main').getByRole('link', { name: '媒体库同步', exact: true }).click()
     await page.locator('.library-option').last().waitFor()
     await page.locator('.library-option').filter({ hasText: '电影' }).locator('input').uncheck()
-    await page.locator('.library-save-row button[type=submit]').click()
-    await page.getByText('连接与范围已保存。首次使用或调整范围后，请执行全量同步。', { exact: true }).waitFor()
+    await page.locator('.library-save-row').getByRole('button', { name: '保存同步范围' }).click()
+    await page.getByText('连接与范围已保存。首次配置或范围变更后会自动在后台同步。', { exact: true }).waitFor()
     const beforeScopeReturn = listReads()
     await page.goBack(); await idle()
     assert.equal(listReads(), beforeScopeReturn + 1)
     statusSyncedAt = '2026-10-16T04:00:00Z'
     await page.locator('main').getByRole('link', { name: '媒体库同步', exact: true }).click()
-    await page.getByText('已建立索引', { exact: true }).first().waitFor()
+    await page.getByText('完整索引已建立', { exact: true }).first().waitFor()
     const beforeCompletedSync = listReads()
     await page.goBack(); await idle()
     assert.equal(listReads(), beforeCompletedSync + 1, 'observing a completed snapshot also invalidates cached pages')
@@ -196,6 +196,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         await page.screenshot({ path: path.join(__dirname, `../test-results/missing-pagination-${theme}-${width}.png`) })
       }
     }
+    // 后续操作使用桌面端的上级导航与账号菜单。
+    await page.setViewportSize({ width: 1440, height: 1000 })
     // Unmounted page expires after two minutes; returning still remembers its location.
     await leave(); assert.ok(await page.evaluate(() => window.posterObjects.size > 0))
     await page.clock.fastForward(120_001)

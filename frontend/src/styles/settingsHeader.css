@@ -1,0 +1,9 @@
+.settings-page .management-heading-actions { flex-wrap: wrap; gap: 8px; }
+.settings-header-link { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; min-height: 40px; padding: 0 13px; border-radius: 10px; background: rgb(var(--surface-card)); color: rgb(var(--content-secondary)); border: 1px solid rgb(var(--line-default)); font-size: 13px; font-weight: 550; }
+.settings-header-link:focus-visible { outline: 2px solid rgb(var(--focus)); outline-offset: 3px; }
+@media (hover: hover) {
+  .settings-header-link:hover { background: rgb(var(--surface-hover)); color: rgb(var(--content-primary)); }
+}
+@media (max-width: 639px) {
+  .settings-header-link { min-height: 44px; padding-inline: 8px; font-size: 12px; }
+}

@@ -62,6 +62,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await libraryDialog.getByRole('button', { name: '保存并暂停注册', exact: true }).click()
   await librarySummary.getByText('已保存，仅用于之后创建的新账号。', { exact: true }).waitFor()
   assert.deepEqual(writes.at(-1), { path: '/api/admin/member-playback/registration-settings', body: { libraryIds: [] } })
+  await librarySummary.getByText('尚未选择媒体库，邀请注册和新建子账号已暂停。').waitFor()
+  await page.locator('.management-heading').getByRole('button', { name: '生成邀请' }).click()
+  await page.getByRole('dialog', { name: '生成注册邀请' }).getByRole('button', { name: '设置媒体库' }).click()
+  await libraryDialog.getByRole('button', { name: '取消', exact: true }).click()
   const writesBeforeProxySave = writes.length
   await page.goto(base + '/emby/proxy')
   const proxySettings = page.getByRole('region', { name: '反代设置', exact: true })
@@ -81,7 +85,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.deepEqual(settings.libraryIds, [])
   assert.equal(settings.publicUrl, publicUrl)
   await page.setViewportSize({ width: 390, height: 844 })
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  // 等待管理布局完成断点切换，再断言窄屏没有横向溢出。
+  await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth, null, { timeout: 2500 })
   assert.deepEqual(errors, [])
   console.log('Permission ownership UI passed: template isolation, empty template, existing permissions, playback retry, mobile layout')
  } finally { await browser.close() }

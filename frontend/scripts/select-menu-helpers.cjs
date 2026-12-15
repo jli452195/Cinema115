@@ -28,4 +28,16 @@ async function selectOptions(control) {
   return values
 }
 
-module.exports = { selectOption, inputValue, selectOptions }
+// 对比同一行控件的实际外观，避免主题或禁用样式覆盖公共下拉框。
+async function assertMatchingFields(fields, disabled = false) {
+  const assert = require('node:assert/strict')
+  const styles = await fields.evaluateAll(elements => elements.map(element => {
+    const { height, backgroundColor, border, borderRadius, opacity, boxShadow } = getComputedStyle(element)
+    return { height, backgroundColor, border, borderRadius, opacity, boxShadow, disabled: element.matches(':disabled') }
+  }))
+  assert.equal(styles.length, 2)
+  assert.equal(styles[0].disabled, disabled)
+  assert.deepEqual(styles[0], styles[1])
+}
+
+module.exports = { selectOption, inputValue, selectOptions, assertMatchingFields }

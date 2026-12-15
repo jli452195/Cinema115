@@ -1,3 +1,4 @@
+const { assertMatchingFields } = require('./select-menu-helpers.cjs')
 const path = require('node:path'), os = require('node:os'), fs = require('node:fs'), assert = require('node:assert/strict')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homedir(), '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'))
 ;(async () => {
@@ -11,7 +12,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     })
     const page = await context.newPage(), errors = [], writes = []
     page.on('pageerror', error => errors.push(error.message))
-    let config = { url: 'http://emby:8096', configured: true, libraryIds: ['movies', 'tv'], serverId: 'server', serverName: '家庭媒体库', webhookPath: '/api/webhook/emby?token=mock-secret', webhookBaseUrl: 'http://cinema:3002', refreshAfterOrganize: false, refreshPathMappings: '' }
+    let config = { syncSettings: { enabled: true, intervalDays: 7, time: '03:00' }, url: 'http://emby:8096', configured: true, libraryIds: ['movies', 'tv'], serverId: 'server', serverName: '家庭媒体库', webhookPath: '/api/webhook/emby?token=mock-secret', webhookBaseUrl: 'http://cinema:3002', refreshAfterOrganize: false, refreshPathMappings: '' }
     let status = { status: 'idle', configured: true, count: 134674, scanned: 0, syncedAt: '2026-10-12T13:56:25Z', lastError: '', webhookAt: '2026-10-07T08:43:11Z', webhookEvent: 'library.new', webhookError: '', pending: 0, failed: 8, connected: true, connectionError: '', eventError: '缺少季号或集号', metadataPending: 0, metadataFailed: 8, updatesReady: true, updatesError: '', updatesStatus: 'ready' }
     let libraries = [{ ItemId: 'movies', Name: '电影', CollectionType: 'movies' }, { ItemId: 'tv', Name: '电视剧', CollectionType: 'tvshows' }, { ItemId: 'music', Name: '音乐', CollectionType: 'music' }]
     let failConfig = false, failLibraries = false, failStatus = false, failSave = false, failWebhook = false, failSync = false, statusReads = 0
@@ -27,6 +28,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
           if (failSave) { code = 400; data = { error: '模拟保存失败' } }
           else { const input = req.postDataJSON(); config = { ...config, url: input.url, configured: true, libraryIds: input.libraryIds }; data = config }
         } else if (failConfig) { code = 500; data = { error: '模拟配置读取失败' } } else data = config
+      } else if (p.endsWith('/emby/sync-settings')) {
+        config = { ...config, syncSettings: req.postDataJSON() }; data = config
       } else if (p.endsWith('/emby/refresh-config')) {
         config = { ...config, ...req.postDataJSON() }; data = config
       } else if (p.endsWith('/emby/deep-delete-config')) {
@@ -51,33 +54,57 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       await route.fulfill({ status: code, contentType: 'application/json', body: JSON.stringify(data) })
     })
     await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/emby/library')
-    const save = page.locator('.library-save-row button[type=submit]'), sync = page.getByRole('button', { name: '开始全量同步', exact: true })
+    page.setDefaultTimeout(6000)
+    const tabs = page.getByRole('navigation', { name: '媒体库设置' })
+    const syncTab = tabs.getByRole('button', { name: '同步与校准' })
+    const connectionTab = tabs.getByRole('button', { name: '连接与 Webhook' })
+    const save = page.locator('.library-save-row button[type=submit]'), sync = page.locator('.library-overview').getByRole('button', { name: '立即全量校准', exact: true })
     const options = page.locator('.library-option'), savedURL = page.getByLabel('已保存的 Webhook 地址', { exact: true })
     await options.last().waitFor()
     assert.equal(await options.count(), 3)
     assert.equal(await options.locator('input:checked').count(), 2)
     assert.equal(await page.locator('#library-connection-fields').count(), 0)
-    assert.equal(await savedURL.getAttribute('type'), 'password')
+    assert.equal(await syncTab.getAttribute('aria-pressed'), 'true')
+    assert.equal(await savedURL.isVisible(), false)
+    assert.equal(await save.innerText(), '保存同步范围')
     assert.equal(await save.isDisabled(), true)
     const search = page.getByRole('searchbox', { name: '搜索同步媒体库', exact: true })
+    await search.fill('剧集')
+    assert.equal(await options.count(), 1)
+    await page.getByRole('button', { name: '清除搜索结果', exact: true }).click()
+    await search.fill('tvshows')
+    await page.getByRole('button', { name: '选择搜索结果', exact: true }).click()
     await search.fill('电影'); await page.getByRole('button', { name: '清除搜索结果', exact: true }).click()
     await search.fill(''); assert.equal(await options.locator('input:checked').count(), 1)
     assert.equal(await sync.isDisabled(), true)
     await page.locator('.library-save-row').getByRole('button', { name: '撤销修改', exact: true }).click()
     assert.equal(await options.locator('input:checked').count(), 2)
     await page.locator('.library-option').filter({ hasText: '音乐' }).locator('input').check()
+    await page.locator('#library-sync-time').fill('04:15')
+    await page.getByRole('button', { name: '管理连接' }).click()
+    await page.getByText('同步与校准有未保存修改').waitFor()
+    assert.equal(await savedURL.getAttribute('type'), 'password')
+    await page.getByRole('button', { name: '显示 Webhook 地址' }).click()
+    assert.equal(await savedURL.getAttribute('type'), 'text')
     await page.locator('.library-webhook-edit summary').click()
     const base = page.getByLabel('Emby 能访问的 Cinema115 基础地址', { exact: true })
     await base.fill('http://new-cinema:3002')
     await page.getByRole('button', { name: '复制地址', exact: true }).click()
     assert.equal((await page.evaluate(() => window.__copies)).at(-1), 'http://cinema:3002/api/webhook/emby?token=mock-secret')
-    await save.click(); await page.getByText('连接与范围已保存。首次使用或调整范围后，请执行全量同步。', { exact: true }).waitFor()
+    await syncTab.click()
+    await page.getByText('连接与 Webhook 有未保存修改').waitFor()
+    assert.equal(await page.locator('#library-sync-time').inputValue(), '04:15')
+    await save.click(); await page.getByText('连接与范围已保存。首次配置或范围变更后会自动在后台同步。', { exact: true }).waitFor()
+    assert.equal(await page.locator('#library-sync-time').inputValue(), '04:15')
+    await page.locator('.library-sync-settings').getByRole('button', { name: '撤销修改' }).click()
     assert.equal(await page.locator('#library-connection-fields').count(), 0, 'scope saves do not expand credentials')
     assert.equal(await base.inputValue(), 'http://new-cinema:3002')
     assert.equal(config.webhookBaseUrl, 'http://cinema:3002')
     assert.equal('webhookBaseUrl' in writes.find(w => w.p.endsWith('/config')).body, false)
     await page.locator('.library-option').filter({ hasText: '电视剧' }).locator('input').uncheck()
     const draftedSelected = await options.locator('input:checked').count()
+    await connectionTab.click()
+    assert.equal(await savedURL.getAttribute('type'), 'password')
     await page.getByRole('button', { name: '保存地址', exact: true }).click()
     await page.getByText('地址已保存。请复制完整地址，并更新 Emby 中的 Webhook 配置。', { exact: true }).waitFor()
     assert.equal(await options.locator('input:checked').count(), draftedSelected)
@@ -88,14 +115,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const url = page.getByLabel('服务器地址', { exact: true }), key = page.getByLabel('API Key', { exact: true })
     await key.fill('new-key')
     assert.equal(await options.count(), 0, 'credential changes invalidate old library identity')
+    await syncTab.click()
+    await page.getByRole('button', { name: '前往连接设置读取媒体库' }).click()
+    assert.equal(await key.inputValue(), 'new-key')
     await page.getByRole('button', { name: '测试并读取', exact: true }).click()
     await page.getByText('连接成功：家庭媒体库，已读取 3 个媒体库。', { exact: true }).waitFor()
     await key.fill('changed-key'); assert.equal(await page.getByText('连接成功：家庭媒体库，已读取 3 个媒体库。', { exact: true }).count(), 0)
     await page.getByRole('button', { name: '刷新运行状态', exact: true }).click()
     assert.equal(await key.inputValue(), 'changed-key')
-    failSave = true; await save.click(); await page.getByText('模拟保存失败', { exact: true }).waitFor()
+    failSave = true; await page.getByRole('button', { name: '验证并保存连接' }).click(); await page.getByText('模拟保存失败', { exact: true }).waitFor()
     assert.equal(await key.inputValue(), 'changed-key')
-    failSave = false; await page.locator('.library-save-row').getByRole('button', { name: '撤销修改', exact: true }).click()
+    failSave = false
+    await page.locator('.library-connection').getByRole('button', { name: '撤销修改' }).click()
+    await syncTab.click()
     await options.last().waitFor()
     libraries = libraries.filter(l => l.ItemId !== 'tv')
     await page.getByRole('button', { name: '刷新列表', exact: true }).click()
@@ -109,7 +141,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('button', { name: '移除失效选择', exact: true }).click()
     assert.equal(await save.isDisabled(), false)
     saveDelay = 300
-    await save.dblclick(); await page.getByText('连接与范围已保存。首次使用或调整范围后，请执行全量同步。', { exact: true }).waitFor()
+    await save.dblclick(); await page.getByText('连接与范围已保存。首次配置或范围变更后会自动在后台同步。', { exact: true }).waitFor()
     assert.equal(writes.filter(w => w.p.endsWith('/config')).length, 3, 'double clicks must submit once')
     saveDelay = 0
     failStatus = true; await page.getByRole('button', { name: '刷新运行状态', exact: true }).click()
@@ -117,12 +149,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await page.getByText('134,674', { exact: true }).innerText(), '134,674')
     failStatus = false; await page.getByRole('button', { name: '刷新运行状态', exact: true }).click()
     await page.getByText('连接正常', { exact: true }).waitFor()
-    // Invalid URL is rejected by the native form without issuing a test request.
+    // 非法 URL 不应发出请求。
+    await connectionTab.click()
     if (!(await url.isVisible())) await page.getByRole('button', { name: '编辑连接', exact: true }).click()
     const testsBefore = writes.filter(w => w.p.endsWith('/test')).length
     await url.fill('invalid'); await page.getByRole('button', { name: '测试并读取', exact: true }).click()
     assert.equal(writes.filter(w => w.p.endsWith('/test')).length, testsBefore)
-    await page.locator('.library-save-row').getByRole('button', { name: '撤销修改', exact: true }).click()
+    await page.locator('.library-connection').getByRole('button', { name: '撤销修改', exact: true }).click()
     failWebhook = true; await base.fill('http://retry:3002'); await page.getByRole('button', { name: '保存地址', exact: true }).click()
     await page.getByText('模拟地址保存失败', { exact: true }).waitFor(); assert.equal(await base.inputValue(), 'http://retry:3002')
     failWebhook = false; await page.getByRole('button', { name: '保存地址', exact: true }).click()
@@ -131,7 +164,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await sync.isDisabled(), false)
     failSync = false; statusDelay = 250
     await page.getByRole('button', { name: '刷新运行状态', exact: true }).click()
-    await sync.dblclick(); await page.getByRole('button', { name: '同步进行中', exact: true }).waitFor()
+    await sync.dblclick(); await page.getByRole('button', { name: '校准进行中', exact: true }).waitFor()
     await page.getByText('等待后台开始', { exact: true }).waitFor(); statusDelay = 0
     assert.equal(writes.filter(w => w.p.endsWith('/sync')).length, 2)
     status = { ...status, status: 'running', scanned: 2350 }
@@ -139,39 +172,89 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await page.getByRole('progressbar').count(), 0)
     status = { ...status, status: 'idle' }
     await page.getByRole('button', { name: '刷新运行状态', exact: true }).click()
+    assert.equal(await page.getByText('8 个条目元数据待补全', { exact: true }).count(), 1)
     await page.locator('.library-warning-link').click(); assert.equal(await page.locator('.library-metadata').evaluate(el => el.open), true)
     await page.reload(); await options.last().waitFor()
     fs.mkdirSync(path.join(__dirname, '../test-results'), { recursive: true })
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => document.documentElement.classList.toggle('dark', theme === 'dark'), theme)
-      for (const [width, height] of [[1440,1000],[1024,900],[768,1024],[390,844],[320,780],[844,390]]) {
+      const syncFields = page.locator('.library-sync-fields :is(.select-menu-control, #library-sync-time)')
+      const syncSwitch = page.locator('.library-sync-settings .setting-switch')
+      await page.mouse.move(0, 0)
+      await page.waitForTimeout(220)
+      await assertMatchingFields(syncFields)
+      await syncSwitch.click()
+      assert.equal(await syncFields.count(), 0)
+      await page.getByText('保存后将停止定时校准和重试', { exact: false }).waitFor()
+      await syncSwitch.click()
+      for (const [width, height] of [[1920,1080],[1440,1000],[1024,900],[768,1024],[390,844],[320,780],[844,390]]) {
         await page.setViewportSize({ width, height }); await page.evaluate(() => window.scrollTo(0,0))
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, theme + width)
         assert.equal(await page.locator('h1').evaluate(el => el.getBoundingClientRect().height < 40), true)
-        if (width < 900) assert.ok((await page.locator('.library-sync').boundingBox()).y < (await page.locator('.library-settings').boundingBox()).y)
+        const scopeBox = await page.locator('.library-settings').boundingBox(), syncBox = await page.locator('.library-sync').boundingBox()
+        if (width < 900) assert.ok(syncBox.y >= scopeBox.y + scopeBox.height)
+        else assert.ok(syncBox.x > scopeBox.x && syncBox.y === scopeBox.y)
+        if (width >= 1440) assert.equal(await page.locator('main').evaluate(el => getComputedStyle(el).maxWidth), '1600px')
+        if (width === 1920) assert.ok(scopeBox.width + syncBox.width > 1400)
         if (theme === 'dark') assert.equal(await page.locator('.library-metric-value').first().evaluate(el => getComputedStyle(el).color), 'rgb(243, 244, 245)')
         await page.screenshot({ path: path.join(__dirname, `../test-results/library-${theme}-${width}.png`), fullPage: true })
+        await connectionTab.click()
         await page.locator('.library-webhook-edit summary').click(); await page.locator('.library-webhook-guide summary').click()
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+        await page.evaluate(() => window.scrollTo(0,0))
+        await page.screenshot({ path: path.join(__dirname, `../test-results/connection-${theme}-${width}.png`), fullPage: true })
         await page.locator('.library-webhook-edit summary').click(); await page.locator('.library-webhook-guide summary').click()
+        await syncTab.click()
       }
     }
-    // The initial unconfigured flow must not automatically select any returned library.
-    config = { ...config, configured: false, libraryIds: [], serverName: '', webhookPath: '', webhookBaseUrl: '' }
+    // 已配置服务器可直接换密钥。换地址则必须重新读取并在同步范围中确认。
+    await connectionTab.click()
+    await page.getByRole('button', { name: '编辑连接' }).click()
+    await key.fill('same-server-key')
+    await page.getByRole('button', { name: '验证并保存连接' }).click()
+    await page.locator('.library-connection [role=status]').waitFor()
+    assert.equal(writes.filter(item => item.p.endsWith('/config')).at(-1).body.apiKey, 'same-server-key')
+    await page.getByRole('button', { name: '编辑连接' }).click()
+    await url.fill('http://changed:8096')
+    await key.fill('different-server-key')
+    assert.equal(await page.getByRole('button', { name: '验证并保存连接' }).count(), 0)
+    await syncTab.click()
+    assert.equal(await save.isDisabled(), true)
+    await connectionTab.click()
+    await page.getByRole('button', { name: '测试并读取' }).click()
+    await page.getByRole('button', { name: '前往同步范围选择并保存' }).click()
+    assert.equal(await save.innerText(), '验证并保存')
+    await save.click()
+    await page.locator('.library-settings .library-alert.is-success').waitFor()
+    assert.equal(config.url, 'http://changed:8096')
+    const calibration = page.locator('.library-sync-settings')
+    await calibration.locator('.setting-switch').click()
+    await calibration.getByRole('button', { name: '保存校准设置' }).click()
+    await calibration.getByText('关闭期间仍可手动校准，范围变更后会自动同步。').waitFor()
+    assert.equal(config.syncSettings.enabled, false)
+    assert.equal(await calibration.locator('input[type=time]').count(), 0)
+    // 首次接入时默认打开连接页，读取完成后必须由管理员选择范围。
+    config = { ...config, configured: false, url: '', libraryIds: [], serverName: '', webhookPath: '', webhookBaseUrl: '' }
     await page.reload(); await page.getByLabel('API Key', { exact: true }).waitFor()
     assert.equal(await options.count(), 0)
+    assert.equal(await connectionTab.getAttribute('aria-pressed'), 'true')
+    assert.equal(await url.inputValue(), '')
+    await url.fill('http://first-emby:8096')
     await page.getByLabel('API Key', { exact: true }).fill('initial-key')
-    await page.getByRole('button', { name: '测试并读取', exact: true }).click(); await options.last().waitFor()
+    await page.getByRole('button', { name: '测试并读取', exact: true }).click()
+    await page.getByRole('button', { name: '前往同步范围选择并保存' }).click()
+    await options.last().waitFor()
     assert.equal(await options.locator('input:checked').count(), 0)
     assert.equal(await save.isDisabled(), true)
     await page.getByRole('button', { name: '全选', exact: true }).click(); await save.click()
-    await page.getByText('连接与范围已保存。首次使用或调整范围后，请执行全量同步。', { exact: true }).waitFor()
-    // Failure scopes and retry remain independent.
+    await page.getByText('连接与范围已保存。首次配置或范围变更后会自动在后台同步。', { exact: true }).waitFor()
+    // 保存后重试与原有表单互不干扰。
     config = { ...config, configured: true, webhookPath: '/api/webhook/emby?token=mock-secret' }
     failLibraries = true; await page.reload(); await page.getByText('模拟媒体库读取失败', { exact: true }).waitFor()
     assert.equal(await sync.isDisabled(), false)
     failLibraries = false; await page.getByRole('button', { name: '重新读取', exact: true }).click(); await options.last().waitFor()
-    // Background status polling pauses while hidden and never overwrites field drafts.
+    // 页面隐藏时暂停轮询，回到前台后保留草稿。
+    await connectionTab.click()
     if (await page.getByRole('button', { name: '编辑连接', exact: true }).count()) await page.getByRole('button', { name: '编辑连接', exact: true }).click()
     await page.getByLabel('API Key', { exact: true }).fill('keep-draft')
     await page.clock.install()
@@ -184,7 +267,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await page.getByLabel('API Key', { exact: true }).inputValue(), 'keep-draft')
     await page.clock.resume()
     failConfig = true; await page.reload(); await page.getByText('模拟配置读取失败', { exact: true }).waitFor()
-    assert.equal(await save.isDisabled(), true)
+    assert.equal(await save.count(), 0)
+    assert.equal(await sync.isDisabled(), true)
     failConfig = false; await page.getByRole('button', { name: '重试读取', exact: true }).click(); await options.last().waitFor()
     assert.equal(await page.getByRole('checkbox', { name: '整理后通知 Emby', exact: true }).count(), 0)
     // 刷新配置通过首页独立入口保存，不读取媒体库或轮询同步状态。
@@ -249,6 +333,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       }
     }
     assert.ok(statusReads > 5); assert.deepEqual(errors, [])
-    console.log('Library mocked UI passed: automatic library loading, scoped selection, independent saves/copy, invalidation, retained missing IDs, validation, retries, no duplicate submits, real sync counts, six viewports and both themes.')
+    console.log('Library mocked UI passed: automatic library loading, scoped selection, independent saves/copy, invalidation, retained missing IDs, validation, retries, no duplicate submits, real sync counts, seven viewports and both themes.')
   } finally { await browser.close() }
 })().catch(error => { console.error(error); process.exitCode = 1 })
