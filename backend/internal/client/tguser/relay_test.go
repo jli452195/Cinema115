@@ -275,9 +275,9 @@ func seedRelay(c *Client) *relayMemoryState {
 func TestRelaySharedConnectionDoesNotHoldGateAndLogoutJoins(t *testing.T) {
 	c, f := relayClient(t)
 	store := seedRelay(c)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	ready := make(chan struct{})
+	authenticated, finishStartup := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
 		done <- c.RunRelay(ctx, store, func(ctx context.Context, owner int64, message *tg.Message) error {
@@ -285,37 +285,67 @@ func TestRelaySharedConnectionDoesNotHoldGateAndLogoutJoins(t *testing.T) {
 				if owner != 42 {
 					return ErrLogin
 				}
-				close(ready)
+				close(authenticated)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-finishStartup:
+				}
 			}
 			return nil
 		}, nil)
 	}()
 	select {
-	case <-ready:
-	case <-time.After(time.Second):
+	case <-authenticated:
+	case err := <-done:
+		t.Fatal("relay stopped before authentication", err)
+	case <-ctx.Done():
 		t.Fatal("relay did not authenticate")
 	}
-	if !c.RelayConnected() {
+	// 认证回调期间连接已建立，但只有回调成功返回后才能借用。
+	// 提前申请独占权限会按设计取消尚未就绪的连接。
+	c.mu.Lock()
+	connection := c.relayConnection
+	c.mu.Unlock()
+	if connection == nil || !c.RelayConnected() {
 		t.Fatal("ready callback was fired before connection state")
 	}
-	release, err := c.exclusive(context.Background())
+	select {
+	case <-connection.ready:
+		t.Fatal("relay published ready before startup callback returned")
+	default:
+	}
+	close(finishStartup)
+	select {
+	case <-connection.ready:
+	case err := <-done:
+		t.Fatal("relay stopped before becoming ready", err)
+	case <-ctx.Done():
+		t.Fatal("relay did not become ready")
+	}
+	release, err := c.exclusive(ctx)
 	if err != nil {
 		t.Fatal("persistent watcher held normal operation gate", err)
 	}
 	release()
-	if err := c.Check(context.Background()); err != nil {
+	if err := c.Check(ctx); err != nil {
 		t.Fatal("normal operation could not borrow active client", err)
 	}
 	if f.starts.Load() != 1 {
 		t.Fatal("normal operation started a second client sharing one session", f.starts.Load())
 	}
-	if err := c.Disconnect(context.Background()); err != nil {
+	if err := c.Disconnect(ctx); err != nil {
 		t.Fatal("logout", err)
 	}
 	select {
-	case <-done:
-	case <-time.After(time.Second):
+	case <-connection.done:
+	default:
 		t.Fatal("logout did not join persistent connection")
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("relay did not return after logout")
 	}
 	if c.RelayConnected() || c.View().HasSession || c.View().Authorized || c.relayPeers.OwnerID != 42 {
 		t.Fatal("logout left an active connection or erased forwarding selections")
