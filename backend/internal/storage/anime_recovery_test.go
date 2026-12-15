@@ -151,18 +151,21 @@ func TestAnimeRecoverySingleLeaseAndExpiredOwnerFencing(t *testing.T) {
 	if err := f.store.RecordAnimeSubmitOutcome(ctx, op.ID, "confirmed", "", receipt, next.Token); err != nil {
 		t.Fatal(err)
 	}
+	if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, now+2, nil); err != nil || found {
+		t.Fatal("首查不得绕过提交租约", found, err)
+	}
 	if err := f.store.CompleteAnimeDownloadWork(ctx, next, "", now+3); err != nil {
 		t.Fatal(err)
 	}
 	got, err := f.store.GetAnimeDownloadJob(ctx, job.ID)
-	if err != nil || got.DownloadState != "accepted" || got.NextRunAt == nil || *got.NextRunAt > time.Now().Add(time.Second).UnixMilli() {
+	if err != nil || got.DownloadState != "accepted" || got.NextRunAt != nil {
 		t.Fatal("success delayed first completion check", got, err)
 	}
-	if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, *got.NextRunAt-1, nil); err != nil || found {
-		t.Fatal("immediate duplicate status query", found, err)
-	}
-	if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, *got.NextRunAt, nil); err != nil || !found {
+	if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, now+3, nil); err != nil || !found {
 		t.Fatal("accepted receipt not trackable", found, err)
+	}
+	if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, now+3, nil); err != nil || found {
+		t.Fatal("immediate duplicate status query", found, err)
 	}
 }
 

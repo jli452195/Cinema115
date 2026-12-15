@@ -368,16 +368,15 @@ func (s *Store) RecordAnimeSubmitOutcome(ctx context.Context, operationID, state
 				downloadState = "blocked"
 			}
 		}
+		// 首次受理尚未查询状态，NULL 表示立即可读，不能用回执的墙钟时间推迟首查。
 		var next *int64
-		if state != "failed" {
-			due := now + int64(5*time.Minute/time.Millisecond)
-			if state == "confirmed" {
-				due = now // First completion check is ready as soon as acceptance is durable.
-				if observation.Kind == "matched" {
-					// Recovery just read this exact task; avoid another immediate GET.
-					due += 5000
-				}
-			}
+		switch {
+		case state == "confirmed" && observation.Kind == "matched":
+			// 恢复时已精确查询过一次，保留最小查询间隔。
+			due := now + (5 * time.Second).Milliseconds()
+			next = &due
+		case state == "unknown":
+			due := now + (5 * time.Minute).Milliseconds()
 			next = &due
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE anime_download_jobs SET download_state=?,block_code=NULLIF(?,''),revision=revision+1,next_run_at=?,updated_at=? WHERE id=?`, downloadState, code, next, now, job.ID); err != nil {

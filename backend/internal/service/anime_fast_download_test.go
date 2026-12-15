@@ -9,6 +9,45 @@ import (
 	"strm115/backend/internal/model"
 )
 
+func TestAnimeAcceptedFirstPollAfterClockRollback(t *testing.T) {
+	f, _, _, job := animeSubmitFixture(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	runner := newAnimeControlRunner(t, f, &now)
+	inspects, submits, statuses := 0, 0, 0
+	f.service.SubmitGateway = &animeSubmitGatewayStub{
+		inspect: func(context.Context, string, string) (p115.AnimeTaskObservation, error) {
+			inspects++
+			return p115.AnimeTaskObservation{}, nil
+		},
+		submit: func(context.Context, string, string, string) error {
+			submits++
+			// 回执仍按墙钟写入，调度器的下一次读数确定早于回执，不依赖磁盘速度。
+			now -= (2 * time.Second).Milliseconds()
+			return nil
+		},
+	}
+	f.service.StatusGateway = animeStatusReaderFunc(func(context.Context, string, string) (model.AnimeOfflineStatus, error) {
+		statuses++
+		return serviceAnimeStatus(job, "running", 50), nil
+	})
+	if err := runner.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.service.Store.GetAnimeDownloadJob(ctx, job.ID)
+	if err != nil || got.DownloadState != "downloading" || statuses != 1 || submits != 1 || inspects != 1 || got.NextRunAt == nil || *got.NextRunAt < now+5000 {
+		t.Fatal("首轮未按预期完成一次状态查询", got.DownloadState, statuses, submits, inspects, err)
+	}
+	now = *got.NextRunAt - 1
+	if err := runner.PollOnce(ctx); err != nil || statuses != 1 {
+		t.Fatal("提前重复查询", statuses, err)
+	}
+	now++
+	if err := runner.PollOnce(ctx); err != nil || statuses != 2 || submits != 1 || inspects != 1 {
+		t.Fatal("到期后应仅查询状态", statuses, submits, inspects, err)
+	}
+}
+
 func TestAnimeInstantDownloadOrganizesInOnePassWithoutReadbacks(t *testing.T) {
 	f, db, _, job, drive := animeOrganizeFixture(t)
 	cleanup := animeEnableCleanup(f, drive)
@@ -42,7 +81,7 @@ func TestAnimeInstantDownloadOrganizesInOnePassWithoutReadbacks(t *testing.T) {
 		statuses++
 		return serviceAnimeStatus(job, "finished", 100), nil
 	})
-	now := time.Now().Add(time.Second)
+	now := time.Now()
 	runner := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return now }}
 	if err := runner.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)

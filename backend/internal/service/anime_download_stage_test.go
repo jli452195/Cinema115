@@ -62,7 +62,7 @@ func animeEnabledStageWithConfig(t *testing.T, configure func(*animeDownloadFixt
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Add(time.Second)
+	now := time.Now()
 	discovery := &AnimeDiscoveryRunner{Admin: f.service, now: func() time.Time { return now }, Feeds: animeRSSFunc(func(_ context.Context, _ *AnimeSourceBudget, in AnimeSourceInput) (AnimeSourceResult, error) {
 		return AnimeSourceResult{SourcePage: animefeed.SourcePage{Kind: in.Kind, Source: in.Source, ObservedAt: now, RawCount: 1, RequestedTake: in.Take, Completeness: "visible_end", Releases: []animefeed.SourceRelease{row}}}, nil
 	})}
@@ -126,7 +126,7 @@ func TestAnimeDownloadStageEndToEndMinimumRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 			if unknown {
-				if current.DownloadState != "unknown" {
+				if current.DownloadState != "unknown" || current.NextRunAt == nil || statuses != 0 {
 					t.Fatal(current)
 				}
 				if _, err := f.service.JobAction(ctx, "admin", "unknown_no_retry", job.ID, "retry", AnimeControlInput{ExpectedRevision: current.Revision}); !errors.Is(err, storage.ErrAnimeTransition) {
@@ -138,13 +138,20 @@ func TestAnimeDownloadStageEndToEndMinimumRequests(t *testing.T) {
 					t.Fatal(err)
 				}
 				current, err = f.service.DownloadJob(ctx, job.ID)
-				if err != nil || current.DownloadState != "accepted" {
+				if err != nil || current.DownloadState != "accepted" || statuses != 0 || current.NextRunAt == nil || *current.NextRunAt < now+5000 {
 					t.Fatal(current, err)
 				}
-			}
-			now = *current.NextRunAt + 1
-			if err := runner.PollOnce(ctx); err != nil {
-				t.Fatal(err)
+				// 对账已读取过任务，按持久化的到期时间核对查询间隔。
+				now = *current.NextRunAt - 1
+				if err := runner.PollOnce(ctx); err != nil || statuses != 0 || inspects != 2 {
+					t.Fatal("对账后过早重复查询", statuses, inspects, err)
+				}
+				now++
+				if err := runner.PollOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else if current.WorkflowState != "original_saved" || current.NextRunAt != nil || statuses != 1 {
+				t.Fatal("正常提交应在首轮完成文件核验", current, statuses)
 			}
 			view, err := f.service.JobView(ctx, job.ID)
 			if err != nil || view.FileState != "verified" || view.WorkflowState != "original_saved" || view.PermittedActions.Reconcile || len(view.Files) != 2 || view.Files[1].Size != "9223372036854770000" {

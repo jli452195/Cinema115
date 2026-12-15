@@ -62,12 +62,17 @@ func TestAnimeControlRunnerPauseResumeWithoutNewJobOrSubmit(t *testing.T) {
 		t.Fatal("paused task made upstream requests")
 	}
 	serviceControlAnime(t, f.service, job.Snapshot.Source.SubscriptionID, "resume")
-	now = time.Now().UnixMilli() + 1
+	statuses := 0
+	f.service.StatusGateway = animeStatusReaderFunc(func(context.Context, string, string) (model.AnimeOfflineStatus, error) {
+		statuses++
+		return serviceAnimeStatus(job, "pending", 0), nil
+	})
+	now = time.Now().UnixMilli()
 	if err := runner.PollOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := f.service.Store.GetAnimeDownloadJob(ctx, job.ID)
-	if submits != 1 || lookups != 2 || got.DownloadState != "accepted" || got.Generation != job.Generation || !reflect.DeepEqual(got.Snapshot, job.Snapshot) {
+	if submits != 1 || lookups != 2 || statuses != 1 || got.DownloadState != "accepted" || got.Generation != job.Generation || !reflect.DeepEqual(got.Snapshot, job.Snapshot) {
 		t.Fatal("resume duplicated intent", got, lookups, submits)
 	}
 	page, err := f.service.SubscriptionJobs(ctx, job.Snapshot.Source.SubscriptionID, 1, 20)
@@ -118,8 +123,8 @@ func TestAnimeControlRunnerInFlightSubmitReceiptOrUnknown(t *testing.T) {
 			if uncertain {
 				want = "unknown"
 			}
-			if got.DownloadState != want || lookups != 1 || submits != 1 || got.NextRunAt == nil {
-				t.Fatal("lost receipt or immediate extra query", got, lookups, submits)
+			if got.DownloadState != want || lookups != 1 || submits != 1 || got.NextRunAt == nil || (uncertain && statuses != 0) || (!uncertain && statuses != 1) {
+				t.Fatal("lost receipt or immediate extra query", got, lookups, submits, statuses)
 			}
 			if uncertain {
 				now = *got.NextRunAt
@@ -127,7 +132,7 @@ func TestAnimeControlRunnerInFlightSubmitReceiptOrUnknown(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, _ = f.service.Store.GetAnimeDownloadJob(ctx, job.ID)
-				if got.DownloadState != "accepted" || lookups != 2 || submits != 1 {
+				if got.DownloadState != "accepted" || lookups != 2 || submits != 1 || statuses != 0 {
 					t.Fatal("unknown write replayed", got, lookups, submits)
 				}
 			}

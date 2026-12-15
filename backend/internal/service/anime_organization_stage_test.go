@@ -104,7 +104,7 @@ func TestAnimeOrganizationStageDownloadToArchiveAndRestart(t *testing.T) {
 				v.TargetCID, v.ResultID = "200", "200"
 				return v, nil
 			})
-			now := time.Now().Add(time.Second).UnixMilli()
+			now := time.Now().UnixMilli()
 			runner := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return time.UnixMilli(now) }}
 			tick := func() model.AnimeDownloadJob {
 				t.Helper()

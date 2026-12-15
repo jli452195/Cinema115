@@ -413,7 +413,8 @@ func TestAnimeOrganizeLargeCollectionYieldsToAnotherRSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Add(time.Second).UnixMilli()
+	// 另一任务的到期时间设在 now-1，排序必须晚于当前任务的创建时间。
+	now := max(time.Now().UnixMilli(), job.CreatedAt+2)
 	addDiscoveryServiceBackup(t, db, source, now)
 	if _, err := db.Exec(`UPDATE anime_subscription_sources SET provider='mikan',item_id='2259',binding_json=json_remove(binding_json,'$.review') WHERE id='standby-source'`); err != nil {
 		t.Fatal(err)
@@ -507,7 +508,7 @@ func TestAnimeOrganizeLargeCollectionYieldsToAnotherRSS(t *testing.T) {
 func TestAnimeOrganizeYieldSurvivesRestartAndUnknownReceipt(t *testing.T) {
 	f, db, _, job, drive := animeOrganizeCollection(t, 60)
 	cleanup := animeEnableCleanup(f, drive)
-	now := time.Now().Add(time.Second).UnixMilli()
+	now := time.Now().UnixMilli()
 	runner := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return time.UnixMilli(now) }}
 	if err := runner.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -533,7 +534,16 @@ func TestAnimeOrganizeYieldSurvivesRestartAndUnknownReceipt(t *testing.T) {
 		t.Fatal("restart replayed confirmed batches or lost the uncertain move", op.Progress.State, err, drive.renames, drive.moves)
 	}
 	drive.lost = ""
-	now += 5001
+	uncertain, err := f.service.Store.GetAnimeDownloadJob(context.Background(), job.ID)
+	if err != nil || uncertain.NextRunAt == nil || *uncertain.NextRunAt < now+5000 {
+		t.Fatal("未保留不确定写入的恢复间隔", uncertain.NextRunAt, err)
+	}
+	now = *uncertain.NextRunAt - 1
+	reads := drive.reads
+	if err := runner.PollOnce(context.Background()); err != nil || drive.reads != reads || drive.moves != 1 {
+		t.Fatal("过早恢复不确定写入", drive.reads, drive.moves, err)
+	}
+	now++
 	if err := runner.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -564,18 +574,19 @@ func TestAnimeOrganizeReadFailureCooldownAndCredentialDenial(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			f, _, session, job, d := animeOrganizeFixture(t)
 			d.readErr = &p115.HTTPError{Status: status, RetryAfter: time.Hour}
+			before := time.Now()
 			op := organizeTestCall(t, f, session, job.ID)
 			got, err := f.service.Store.GetAnimeDownloadJob(context.Background(), job.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if status == 429 && (op.Progress.Code != "TASK_RATE_LIMITED" || got.NextRunAt == nil || *got.NextRunAt < time.Now().Add(59*time.Minute).UnixMilli()) {
+			if status == 429 && (op.Progress.Code != "TASK_RATE_LIMITED" || got.NextRunAt == nil || *got.NextRunAt < before.Add(time.Hour).UnixMilli()) {
 				t.Fatal("Retry-After lost", op.Progress, got.NextRunAt)
 			}
-			if status == 403 && (op.Progress.State != "working" || op.Progress.Code != "TASK_ACCESS_DENIED" || got.NextRunAt == nil || *got.NextRunAt < time.Now().Add(4*time.Minute).UnixMilli()) {
+			if status == 403 && (op.Progress.State != "working" || op.Progress.Code != "TASK_ACCESS_DENIED" || got.NextRunAt == nil || *got.NextRunAt < before.Add(5*time.Minute).UnixMilli()) {
 				t.Fatal("credential denial lost its recovery cooldown", op.Progress)
 			}
-			r := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return time.Now().Add(time.Minute) }}
+			r := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return time.UnixMilli(*got.NextRunAt - 1) }}
 			if err := r.PollOnce(context.Background()); err != nil {
 				t.Fatal(err)
 			}

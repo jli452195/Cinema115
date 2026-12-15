@@ -128,10 +128,10 @@ func TestAnimeControlDispatchedSubmitKeepsReceiptAcrossStop(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _ := f.store.GetAnimeDownloadJob(ctx, job.ID)
-			if got.DownloadState != "accepted" || got.Generation != job.Generation {
+			if got.DownloadState != "accepted" || got.Generation != job.Generation || got.NextRunAt != nil {
 				t.Fatal(got)
 			}
-			if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, *got.NextRunAt, nil); err != nil || !found {
+			if _, found, err := f.store.ReserveAnimeStatusPoll(ctx, now+1, nil); err != nil || !found {
 				t.Fatal("stopped subscription lost read tracking", found, err)
 			}
 		})

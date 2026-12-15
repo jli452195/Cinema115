@@ -97,7 +97,7 @@ func TestAnimeRecoveryRunnerMinimalRequestsUntilFinished(t *testing.T) {
 		// submission receipt already binds it; files stay scoped to our CID.
 		return serviceAnimeStatus(job, "finished", 100), nil
 	})
-	now := time.Now().Add(time.Second).UnixMilli()
+	now := time.Now().UnixMilli()
 	r := &AnimeStatusRunner{Admin: f.service, now: func() time.Time { return time.UnixMilli(now) }}
 	if err := r.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)

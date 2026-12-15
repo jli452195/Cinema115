@@ -216,7 +216,8 @@ func (s *Store) CheckpointAnimeOrganization(ctx context.Context, expected model.
 	var due *int64
 	if next.State == "done" {
 		workflow = "organized"
-	} else if next.State == "working" || next.State == "unknown" {
+	} else if next.State == "unknown" || (next.State == "working" && next.RetryAt > 0) {
+		// 无退避的进行中检查点保持立即可续，释放租约时由调度器记录本轮时间。
 		at := now
 		if next.State == "unknown" {
 			at += (5 * time.Second).Milliseconds()

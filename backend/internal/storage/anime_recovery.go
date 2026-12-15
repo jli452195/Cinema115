@@ -217,13 +217,16 @@ func (s *Store) CompleteAnimeDownloadWork(ctx context.Context, work AnimeDownloa
 		}
 	} else if job.WorkflowState != "active" || job.DownloadState == "failed" || job.DownloadState == "blocked" || job.FileState == "verified" || job.FileState == "needs_review" {
 		next = nil
+	} else if code == "" && job.DownloadState == "accepted" {
+		// 首次受理保持 NULL。对账命中已有查询时间，释放租约时也要保证调度器不会立即重复查询。
+		if next != nil {
+			due := max(*next, now+(5*time.Second).Milliseconds())
+			next = &due
+		}
 	} else {
 		switch code {
 		case "", "SUBMIT_UNCERTAIN", "TASK_READ_FAILED", "TASK_POLL_CANCELLED", "DIRECTORY_CREATE_UNCERTAIN", "DIRECTORY_READ_FAILED", "TASK_ACCESS_DENIED":
 			delay := int64(5 * time.Minute / time.Millisecond)
-			if code == "" && job.DownloadState == "accepted" {
-				delay = 0
-			}
 			if tracking.Failures > 0 {
 				delay = max(delay, animeDiscoveryBackoff(tracking.Failures))
 			}

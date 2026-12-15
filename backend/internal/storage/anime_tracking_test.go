@@ -274,12 +274,11 @@ func TestAnimeStatusInitializingResultUsesOnlyBoundedEarlyChecks(t *testing.T) {
 				t.Fatal(op, err)
 			}
 			job, err = f.store.GetAnimeDownloadJob(ctx, job.ID)
-			if err != nil || job.NextRunAt == nil {
+			if err != nil || job.NextRunAt != nil {
 				t.Fatal(job, err)
 			}
-			// The outcome write can occur more than one millisecond after dispatch.
-			// Start at its persisted due time rather than before it was scheduled.
-			when := *job.NextRunAt
+			// 固定在授权时刻开始，磁盘写入耗时不占用初始化查询窗口。
+			when := *op.AuthorizedAt
 			for i := 0; i < 3; i++ {
 				poll := takeAnimeStatusPoll(t, f, when)
 				observation := animeStatusObservation(job, "", 100)

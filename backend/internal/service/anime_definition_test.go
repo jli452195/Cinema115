@@ -246,7 +246,7 @@ func TestAnimeDefinitionSaveWithoutPreviewAndWorkerInitialization(t *testing.T) 
 	if err != nil || sub.FirstEnabledAt == nil {
 		t.Fatal("save created execution baseline", sub, err)
 	}
-	now := time.Now().Add(time.Second)
+	now := time.Now()
 	checks := 0
 	runner := AnimeDiscoveryRunner{Admin: s, now: func() time.Time { return now }, Feeds: animeRSSFunc(func(_ context.Context, _ *AnimeSourceBudget, input AnimeSourceInput) (AnimeSourceResult, error) {
 		if checks == 0 && (input.Kind != "history" || input.Take != 2000) || checks > 0 && input.Kind != "rss" {
@@ -315,7 +315,7 @@ func TestAnimeDefinitionInitializationFailurePauseAndEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Add(time.Second)
+	now := time.Now()
 	reads := 0
 	r := AnimeDiscoveryRunner{Admin: s, now: func() time.Time { return now }, Feeds: animeRSSFunc(func(context.Context, *AnimeSourceBudget, AnimeSourceInput) (AnimeSourceResult, error) {
 		reads++
