@@ -1,16 +1,54 @@
+import { ed2kRequestID } from '../utils/ed2kSTRM'
+import { sha256 } from 'js-sha256'
+import type { CloudDownloadTargetSnapshot } from './cloud-download'
+
+// 只在页面内保存摘要。整批按原始顺序复用编号，拆分或换序后不能把待核对项当作新请求。
+export function createCloudSubmissionHistory() {
+  const pending = new Map<string, { id: string; resources: Set<string> }>()
+  return (target: CloudDownloadTargetSnapshot, urls: string[]) => {
+    const scope = [target.accountId, target.targetCID]
+    const key = sha256(JSON.stringify([...scope, urls]))
+    const resources = urls.map(url => {
+      const ed2k = /^ed2k:\/\/\|file\|[^|]+\|\d+\|([a-f\d]{32})\|/i.exec(url)
+      return sha256(JSON.stringify([...scope, ed2k?.[1]?.toLowerCase() || magnetKey(url) || url]))
+    })
+    const previous = pending.get(key)
+    const previouslyUnknown = resources.flatMap((resource, i) => previous?.resources.has(resource) ? [i] : [])
+    const id = previous?.id ?? ed2kRequestID()
+    const blocked = new Set<number>()
+    for (const [other, record] of pending) {
+      if (other === key) continue
+      resources.forEach((resource, i) => {
+        if (record.resources.has(resource)) blocked.add(i)
+      })
+    }
+    function finish(unknown: number[] = []) {
+      pending.delete(key)
+      if (!unknown.length) return
+      pending.set(key, { id, resources: new Set(unknown.map(i => resources[i]!)) })
+      if (pending.size > 16) pending.delete(pending.keys().next().value!)
+    }
+    return { id, blocked, previouslyUnknown, finish }
+  }
+}
+
 export interface CloudBatchEvent {
   type: 'ready' | 'start' | 'result' | 'done'
   index: number
   total: number
   accepted?: boolean
+  relayed?: boolean
+  relayJobId?: string
   outcomeUncertain?: boolean
   error?: string
   stopped?: boolean
 }
 
-export function trackCloudBatch(total: number) {
+export function trackCloudBatch(total: number, previouslyUnknown: number[] = []) {
   const active = new Set<number>()
   const completed = new Set<number>()
+  // 重放在前一组提前停止时，后续未处理项的原回执仍然未知。
+  const uncertain = new Set(previouslyUnknown)
   let done = false
 
   function accept(event: CloudBatchEvent) {
@@ -29,10 +67,19 @@ export function trackCloudBatch(total: number) {
       return
     }
     if (!active.delete(event.index)) throw new Error('批量提交回执顺序异常')
+    // 服务端会省略 false 字段，只有明确的失败信息才能证明拒绝受理。
+    const rejected = typeof event.error === 'string' && !!event.error.trim()
+    if (event.outcomeUncertain || (event.accepted !== true && !rejected)) uncertain.add(event.index)
+    else uncertain.delete(event.index)
     completed.add(event.index)
   }
 
-  return { accept, completed, get done() { return done } }
+  function unknownIndexes() {
+    const indexes = new Set(uncertain)
+    if (!done) for (let i = 0; i < total; i++) if (!completed.has(i)) indexes.add(i)
+    return [...indexes]
+  }
+  return { accept, completed, uncertain, unknownIndexes, get done() { return done } }
 }
 
 export function magnetKey(raw: string): string {
@@ -54,10 +101,10 @@ export function magnetKey(raw: string): string {
   } catch { return '' }
 }
 
-export async function submitCloudBatch(token: string, target: { profileId: string; accountId: string; targetCID: string }, urls: string[], signal: AbortSignal, onEvent: (event: CloudBatchEvent) => void): Promise<void> {
+export async function submitCloudBatch(token: string, target: { profileId: string; accountId: string; targetCID: string }, urls: string[], signal: AbortSignal, onEvent: (event: CloudBatchEvent) => void, requestId = ed2kRequestID()): Promise<void> {
   const response = await fetch('/api/admin/p115/cloud-download/tasks/batch', {
     method: 'POST', cache: 'no-store', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ profileId: target.profileId, accountId: target.accountId, targetCID: target.targetCID, urls }), signal,
+    body: JSON.stringify({ profileId: target.profileId, accountId: target.accountId, targetCID: target.targetCID, urls, requestId }), signal,
   })
   await readCloudBatch(response, onEvent)
 }
@@ -66,7 +113,8 @@ export async function submitCloudBatch(token: string, target: { profileId: strin
 export async function readCloudBatch(response: Response, onEvent: (event: CloudBatchEvent) => void): Promise<void> {
   if (!response.ok) {
     const data = await response.json().catch(() => null)
-    const rejectedBeforeStart = [400, 401, 403, 404, 409, 413, 422].includes(response.status) && !!data?.error
+    const rejectedBeforeStart = [400, 401, 403, 404, 409, 413, 422].includes(response.status)
+      && typeof data?.error === 'string' && !!data.error.trim() && !data.outcomeUncertain && data.accepted !== true
     throw Object.assign(new Error(data?.error || `批量提交失败（HTTP ${response.status}）`), {
       beforeStart: rejectedBeforeStart,
       status: response.status,

@@ -16,6 +16,9 @@ type ED2KTaskObservation struct {
 	TargetCID string
 	ResultID  string
 	State     string
+	// 只在本次查询中用于核对网盘规范化后的文件名，不保存上游原文。
+	Name string `json:"-"`
+	Size int64  `json:"-"`
 }
 
 // ED2KTaskRejection 仅公开经过解析的数字业务码。
@@ -75,7 +78,16 @@ func parseED2KTask(raw []byte, hash string) (ED2KTaskObservation, error) {
 	if out.Hash == "" {
 		return out, ErrAnimeOfflineResponse
 	}
-	out.TargetCID, err = animeTaskID(p, "wp_path_id")
+	var size json.Number
+	if json.Unmarshal(p["size"], &size) == nil {
+		if n, err := size.Int64(); err == nil && n > 0 {
+			out.Size = n
+		}
+	}
+	if name, ok := p["name"]; ok {
+		_ = json.Unmarshal(name, &out.Name)
+	}
+	out.TargetCID, err = taskDriveID(p, true, "wp_path_id")
 	if err != nil {
 		return out, err
 	}

@@ -3,12 +3,14 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"github.com/gin-gonic/gin"
 	"net/http"
 	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
-	"time"
 )
 
 func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPlaybackService) {
@@ -23,6 +25,20 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			message, code = err.Error(), 409
 		}
 		c.JSON(code, gin.H{"error": message})
+	}
+	poolFail := func(c *gin.Context, err error) {
+		switch {
+		case errors.Is(err, service.ErrPoolBusy):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "检测过于频繁或正在检测中，请 15 秒后重试"})
+		case errors.Is(err, service.ErrPoolCooling):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "账号或共享池正在限流冷却，请稍后再检"})
+		case errors.Is(err, p115.ErrRateQueueFull):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "115 请求队列繁忙，请稍后重试"})
+		case errors.Is(err, service.ErrMemberPlayback), errors.Is(err, service.ErrAccountChanged):
+			fail(c, err)
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "共享池操作失败，请稍后重试"})
+		}
 	}
 	guard := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
@@ -291,13 +307,22 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		c.JSON(200, gin.H{"settings": s.Pool.Settings(), "accounts": s.AccountOptions()})
 	})
 	manage.POST("/pool", func(c *gin.Context) {
-		var input model.PlaybackPoolSettings
+		var input struct {
+			model.PlaybackPoolSettings
+			RelayMode *string `json:"ed2kRelayMode"`
+		}
 		if c.ShouldBindJSON(&input) != nil {
 			c.JSON(400, gin.H{"error": "池设置无效"})
 			return
 		}
-		if err := s.ConfigurePool(c.Request.Context(), input); err != nil {
-			fail(c, err)
+		if input.RelayMode != nil {
+			input.ED2KRelayMode = *input.RelayMode
+			if input.ED2KRelayMode == "" {
+				input.ED2KRelayMode = "prefer_pool"
+			}
+		}
+		if err := s.ConfigurePool(c.Request.Context(), input.PlaybackPoolSettings); err != nil {
+			poolFail(c, err)
 			return
 		}
 		c.JSON(200, gin.H{"settings": s.Pool.Settings()})
@@ -322,14 +347,29 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			return
 		}
 		if err := s.Pool.SetMode(c.Request.Context(), c.Param("accountID"), input.Mode); err != nil {
-			fail(c, err)
+			poolFail(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"accounts": s.AccountOptions()})
+	})
+	manage.POST("/pool/:accountID/ed2k-relay", func(c *gin.Context) {
+		var input struct {
+			Enabled  *bool   `json:"enabled"`
+			Revision *uint64 `json:"revision"`
+		}
+		if c.ShouldBindJSON(&input) != nil || input.Enabled == nil {
+			c.JSON(400, gin.H{"error": "中转设置无效"})
+			return
+		}
+		if err := s.SetED2KRelay(c.Request.Context(), c.Param("accountID"), *input.Enabled, input.Revision); err != nil {
+			poolFail(c, err)
 			return
 		}
 		c.JSON(200, gin.H{"accounts": s.AccountOptions()})
 	})
 	manage.POST("/pool/:accountID/check", func(c *gin.Context) {
 		if err := s.CheckPoolAccount(c.Request.Context(), c.Param("accountID")); err != nil {
-			fail(c, err)
+			poolFail(c, err)
 			return
 		}
 		c.JSON(200, gin.H{"accounts": s.AccountOptions()})

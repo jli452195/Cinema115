@@ -73,13 +73,15 @@ export function useTelegramFileActions(token: string, lifecycle: AbortSignal) {
           cloud.statuses.value[file.id] = { busy: true }
           return
         }
-        if (event.accepted) {
+        if (receipts.uncertain.has(event.index)) {
+          uncertain++
+          cloud.statuses.value[file.id] = { uncertain: true, message: '接收结果尚未确认，请核对 115 云下载及 ED2K 中转进度。' }
+        } else if (event.accepted === true) {
           accepted++
           cloud.statuses.value[file.id] = { success: true, message: cloudDownloadNotice(snapshot.targetPath) }
         } else {
-          if (event.outcomeUncertain) uncertain++
-          else failed++
-          cloud.statuses.value[file.id] = { uncertain: event.outcomeUncertain, message: event.error || '提交失败' }
+          failed++
+          cloud.statuses.value[file.id] = { message: event.error || '提交失败' }
         }
       }
       dispatched = true

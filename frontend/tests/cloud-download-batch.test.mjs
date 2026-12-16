@@ -14,13 +14,43 @@ function load(file) {
   return module.exports
 }
 const { useCloudDownloadBatch } = load(fileURLToPath(new URL('../src/composables/useCloudDownloadBatch.ts', import.meta.url)))
-const { magnetKey, readCloudBatch } = load(fileURLToPath(new URL('../src/lib/cloud-download-batch.ts', import.meta.url)))
+const { createCloudSubmissionHistory, magnetKey, readCloudBatch, trackCloudBatch } = load(fileURLToPath(new URL('../src/lib/cloud-download-batch.ts', import.meta.url)))
 const resource = n => ({ id: String(n), title: '资源' + n, magnet: 'magnet:?xt=urn:btih:' + n.toString(16).padStart(40, '0') })
 const event = (type, index = 0, extra = {}, total = 3) => ({ type, index, total, ...extra })
 const response = events => new Response(events.map(e => JSON.stringify(e)).join('\n') + '\n', { headers: { 'Content-Type': 'application/x-ndjson' } })
 const target = { profileId: 'download', accountId: 'fixed-main', targetCID: '99', targetPath: '/fixed' }
 const selection = { snapshot: () => target }
 function mock(t, handler) { const original = globalThis.fetch; globalThis.fetch = handler; t.after(() => { globalThis.fetch = original }) }
+
+test('未确认提交仅复用同账号同目录的原批次，隔离拆单并限制为最近十六笔', () => {
+  const prepare = createCloudSubmissionHistory()
+  const batch = [resource(1).magnet, resource(2).magnet]
+  const original = prepare(target, batch)
+  original.finish([1])
+  assert.equal(prepare(target, [batch[0]]).blocked.size, 0)
+  assert(prepare(target, [batch[1] + '&dn=别名']).blocked.has(0))
+  assert(prepare(target, [...batch].reverse()).blocked.has(0))
+  assert.notEqual(prepare({ ...target, targetCID: '0' }, batch).id, original.id)
+  assert.notEqual(prepare({ ...target, accountId: 'another' }, batch).id, original.id)
+  for (let i = 3; i < 18; i++) prepare(target, [resource(i).magnet]).finish([0])
+  assert.equal(prepare({ ...target, profileId: 'renamed', targetPath: '/changed' }, batch).id, original.id)
+  prepare(target, [resource(18).magnet]).finish([0])
+  assert.notEqual(prepare(target, batch).id, original.id)
+})
+
+test('批量回执缺失、显式待核对或缺少受理信息时不能据此重投', () => {
+  const tracker = trackCloudBatch(4)
+  for (let i = 0; i < 4; i++) tracker.accept(event('start', i, {}, 4))
+  tracker.accept(event('result', 0, { error: '拒绝' }, 4))
+  tracker.accept(event('result', 1, { outcomeUncertain: true, error: '需核对' }, 4))
+  tracker.accept(event('result', 2, {}, 4))
+  assert.deepEqual(tracker.unknownIndexes(), [1, 2, 3])
+  const replay = trackCloudBatch(4, tracker.unknownIndexes())
+  replay.accept(event('start', 1, {}, 4))
+  replay.accept(event('result', 1, { accepted: true }, 4))
+  replay.accept(event('done', 0, { stopped: true }, 4))
+  assert.deepEqual(replay.unknownIndexes(), [2, 3])
+})
 
 test('normalizes hex/base32 magnets and rejects unrelated URLs', () => {
   assert.equal(magnetKey('magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'), '00443214c74254b635cf84653a56d7c675be77df')
@@ -40,12 +70,27 @@ test('selection deduplicates resources and includes rows beyond one upstream bat
   b.clear(); assert.equal(b.count.value, 0)
 })
 
+test('批量结果缺受理且无明确错误或同时标记待核对时，阻止直接重选', async t => {
+  const b = useCloudDownloadBatch('token', new AbortController().signal, selection)
+  mock(t, async () => response([event('ready'), event('start'), event('start', 1), event('start', 2),
+    event('result'), event('result', 1, { accepted: false, error: '  ' }),
+    event('result', 2, { accepted: true, outcomeUncertain: true }), event('done')]))
+  const rows = [1, 2, 3].map(resource)
+  b.selectAll(rows)
+  await b.submit()
+  assert.equal(b.count.value, 0)
+  assert.equal(b.uncertain.value, 3)
+  assert.equal(b.failed.value + b.accepted.value, 0)
+  for (const row of rows) assert.equal(b.eligible(row), false)
+})
+
 test('partial batch receipts remove accepted/uncertain rows and preserve definite failures', async t => {
   let posts = 0
   mock(t, async (url, init) => {
     assert.equal(url, '/api/admin/p115/cloud-download/tasks/batch')
     posts++
-    const body = JSON.parse(init.body)
+    const { requestId, ...body } = JSON.parse(init.body)
+    assert.match(requestId, /^[a-f0-9-]{36}$/)
     assert.deepEqual(body, { profileId: 'download', accountId: 'fixed-main', targetCID: '99', urls: [1, 2, 3].map(index => resource(index).magnet) })
     return response([event('ready'), event('start'), event('start', 1), event('start', 2), event('result', 0, { accepted: true }), event('result', 1, { error: '拒绝' }), event('result', 2, { error: '中断', outcomeUncertain: true }), event('done', 0, { stopped: true })])
   })

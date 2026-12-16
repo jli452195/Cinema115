@@ -37,8 +37,38 @@ func (s *MemberPlaybackService) CheckPoolAccount(ctx context.Context, id string)
 	if err != nil || !eligiblePoolAccount(a) {
 		return memberError("小号未完成登录或目录配置")
 	}
-	return s.probePoolAccount(ctx, a)
+	if err := s.probePoolAccount(ctx, a); err != nil {
+		return err
+	}
+	if s.Pool.AccountStatus(a).State != "ready" {
+		return nil
+	}
+	// 先刷新配额，资料查询单独限时，失败不改变探针结果。后台探针不走此入口。
+	if s.RelayQuotaClient != nil {
+		s.refreshRelayQuota(ctx, a)
+	}
+	if s.PoolSummaryClient != nil && ctx.Err() == nil && s.Pool.AccountStatus(a).State == "ready" {
+		s.refreshPoolSummary(ctx, a)
+	}
+	return nil
 }
+
+func (s *MemberPlaybackService) refreshPoolSummary(ctx context.Context, a P115Account) {
+	current, err := s.accounts.Get(a.ID)
+	if err != nil || current.Revision != a.Revision {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.RelayBackground(ctx), 4*time.Second)
+	defer cancel()
+	summary, valid, err := s.PoolSummaryClient.QuerySummary(ctx, a.ID, a.Cookie)
+	_ = s.PersistPoolCooling()
+	if err != nil || !valid || ctx.Err() != nil {
+		return
+	}
+	// SaveSummary 在写锁内再次核对原版本和凭据，仅更新展示资料。
+	_ = s.accounts.SaveSummary(a, summary)
+}
+
 func (s *MemberPlaybackService) probePoolAccount(ctx context.Context, a P115Account) error {
 	sequence, release, err := s.Pool.beginProbe(a, false)
 	if err != nil {
@@ -50,7 +80,7 @@ func (s *MemberPlaybackService) probePoolAccount(ctx context.Context, a P115Acco
 
 func (s *MemberPlaybackService) executePoolProbe(ctx context.Context, a P115Account, sequence uint64) error {
 	if s.Pool.CoolingUntil().After(time.Now()) {
-		return memberError("共享池正在限流冷却，请稍后检查")
+		return ErrPoolCooling
 	}
 	select {
 	case s.driveHealthGate <- struct{}{}:
@@ -132,6 +162,13 @@ func (s *MemberPlaybackService) refreshPoolHealth(ctx context.Context) {
 		live[v.ID] = true
 	}
 	changed := false
+	for id, opt := range d.Accounts {
+		a, err := s.accounts.Get(id)
+		if err != nil || a.Cookie == "" || a.UID != opt.ED2KRelayUID || a.RelayEpoch != opt.ED2KRelayEpoch || !live[id] {
+			delete(d.Accounts, id)
+			changed = true
+		}
+	}
 	for id := range d.Health {
 		if !live[id] {
 			delete(d.Health, id)

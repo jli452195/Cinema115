@@ -75,6 +75,9 @@ func (a *AccountClient) QuerySummary(ctx context.Context, id, cookie string) (mo
 }
 
 func (a *AccountClient) summaryJSON(ctx context.Context, address, cookie string, out any) error {
+	if err := WaitRequestBudget(ctx, cookie); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return fmt.Errorf("创建账号资料请求: %w", err)
@@ -87,6 +90,7 @@ func (a *AccountClient) summaryJSON(ctx context.Context, address, cookie string,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		ObserveRequestBudget(ctx, resp.StatusCode, retryAfter(resp.Header.Get("Retry-After")))
 		return fmt.Errorf("账号资料接口返回 HTTP %d", resp.StatusCode)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(out); err != nil {

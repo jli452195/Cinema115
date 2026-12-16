@@ -37,10 +37,14 @@ type ed2kShareDirectoryState struct {
 }
 
 type ed2kShareFileState struct {
-	Directory ed2kShareDirectoryState `json:"directory"`
-	Stage     string                  `json:"stage,omitempty"`
-	ResultID  string                  `json:"resultId,omitempty"`
-	File      p115.ShareFile          `json:"file"`
+	DeliveryPath string                  `json:"deliveryPath,omitempty"`
+	RelayJobID   string                  `json:"relayJobId,omitempty"`
+	RelayAttempt int                     `json:"relayAttempt,omitempty"`
+	RelayMessage string                  `json:"relayMessage,omitempty"`
+	Directory    ed2kShareDirectoryState `json:"directory"`
+	Stage        string                  `json:"stage,omitempty"`
+	ResultID     string                  `json:"resultId,omitempty"`
+	File         p115.ShareFile          `json:"file"`
 }
 
 // advanceED2KShareDirectory 先保存建目录意图，回执未知时按同一父目录和确切名称核对空目录。

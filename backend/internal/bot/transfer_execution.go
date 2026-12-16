@@ -41,7 +41,15 @@ func (b *Telegram) cloudBatchExecution(batch *messageBatch) (service.CloudDownlo
 	for i, item := range batch.Items {
 		urls[i] = item.URL
 	}
-	execution, err := b.CloudDownloads.PrepareBatch(batch.CloudTarget, urls)
+	var execution service.CloudDownloadBatchExecution
+	var err error
+	if keyed, ok := b.CloudDownloads.(interface {
+		PrepareBatchWithKey(service.CloudDownloadConfig, []string, string) (service.CloudDownloadBatchExecution, error)
+	}); ok {
+		execution, err = keyed.PrepareBatchWithKey(batch.CloudTarget, urls, fmt.Sprintf("telegram:%s:%d", b.BotID, batch.UpdateID))
+	} else {
+		execution, err = b.CloudDownloads.PrepareBatch(batch.CloudTarget, urls)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("准备云下载批次: %w", err)
 	}

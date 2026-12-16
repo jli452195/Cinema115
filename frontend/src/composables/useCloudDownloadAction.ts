@@ -1,5 +1,5 @@
 import { computed, ref, type Ref } from 'vue'
-import { cloudDownloadNotice, isCloudDownloadUncertain, isCloudTargetChangedError, submitCloudDownload } from '../lib/cloud-download'
+import { cloudDownloadFeedback, isCloudDownloadUncertain, isCloudTargetChangedError, submitCloudDownload } from '../lib/cloud-download'
 import { magnetKey } from '../lib/cloud-download-batch'
 import type { CloudDownloadTargetController } from './useCloudDownloadTarget'
 
@@ -32,9 +32,10 @@ export function useCloudDownloadAction(
     statuses.value[key] = { busy: true }
     try {
       // 提交时固定当前选中的目录快照，切换目录不改写已发出请求的账号、目录与回执。
-      await submitCloudDownload(token, snapshot, url, signal)
+      const receipt = await submitCloudDownload(token, snapshot, url, signal)
       if (signal.aborted) return
-      return statuses.value[key] = { success: true, message: cloudDownloadNotice(snapshot.targetPath) }
+      const feedback = cloudDownloadFeedback(snapshot.targetPath, receipt)
+      return statuses.value[key] = { success: feedback.kind === 'success', message: feedback.message }
     } catch (reason) {
       if (signal.aborted) return
       const message = reason instanceof Error ? reason.message : '提交 115 云下载失败'

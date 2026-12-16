@@ -368,6 +368,7 @@ func (b *Telegram) Run(ctx context.Context) error {
 	now := time.Now()
 	b.pruneModes(&state, now)
 	changed := b.sanitizeShareSnapshots(&state)
+	changed = b.recoverCloudRelay(ctx, &state) || changed
 	changed = b.prunePanels(&state, now) || changed
 	// 先核验完整回复，再处理旧版遗留的长文本，避免截断使原文摘要失效。
 	changed = b.restoreShareResults(&state) || changed

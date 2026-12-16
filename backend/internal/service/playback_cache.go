@@ -60,6 +60,7 @@ type playbackCacheClient interface {
 	DriveDownloadURLWithUA(context.Context, string, string, string, string) (string, error)
 }
 type PlaybackCache struct {
+	excludeRelay      func(uid, id, cid string) bool
 	Members           *MemberPlaybackService // wired before listeners start
 	foregroundWaiting atomic.Int64
 	sourceMappings    map[string]string                // bounded, memory-only; guarded by runtimeMu
@@ -358,6 +359,9 @@ func (snap PlaybackCacheSnapshot) Select(embyURL, userID string) (*PlaybackCache
 }
 
 func (s *PlaybackCache) put(e PlaybackCacheEntry) error {
+	if s.relayExcluded(e) {
+		return fmt.Errorf("中转临时文件不能登记为播放副本")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if store, ok := s.store.(interface {

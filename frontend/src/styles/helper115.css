@@ -25,8 +25,8 @@
 .helper115 .drive-link:hover { text-decoration:underline; }
 .helper115 :is(.drive-link,.drive-more):disabled { opacity:.5; }
 .helper115 .drive-alert { font-size:13px; }
-.helper115 .account-line { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1.12fr) minmax(86px,1fr) minmax(72px,1fr) minmax(112px,1fr); gap:16px; align-items:center; }
-@container drive (max-width:660px){
+.helper115 .account-line { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(100px,1fr) minmax(86px,1fr) minmax(86px,.9fr) minmax(124px,1.35fr) 106px; gap:16px; align-items:center; }
+@container drive (max-width:760px){
   .helper115 .account-line { grid-template-columns:minmax(0,1fr) auto; gap:9px; }
 }
 @media(max-width:639px){

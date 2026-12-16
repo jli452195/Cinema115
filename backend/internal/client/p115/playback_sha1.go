@@ -76,7 +76,7 @@ func (c *ShareClient) findPlaybackFileBySHA1(ctx context.Context, hash, cookie s
 			if !strings.EqualFold(f.SHA1, hash) {
 				continue
 			}
-			if missing[f.ID.String()] {
+			if missing[f.ID.String()] || c.ExcludeRelayFile != nil && c.ExcludeRelayFile(CookieUserID(cookie), f.ID.String(), f.CID.String()) {
 				continue
 			}
 			if !validDriveID(f.ID.String(), false) || !validDriveID(f.CID.String(), true) || !instantPickCode.MatchString(f.PickCode) {

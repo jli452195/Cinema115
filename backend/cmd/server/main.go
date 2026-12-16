@@ -457,11 +457,17 @@ func main() {
 		log.Fatal(err)
 	}
 	defer playbackCache.Close()
-	memberPlayback, err := service.NewMemberPlayback(ctx, database, accounts, embyService, shareAPI.Client, p115.NewAccountClient(), p115.NewClient())
+	memberAccountClient := p115.NewAccountClient()
+	memberPlayback, err := service.NewMemberPlayback(ctx, database, accounts, embyService, shareAPI.Client, memberAccountClient, p115.NewClient())
 	if err != nil {
 		log.Fatal(err)
 	}
+	memberPlayback.PoolSummaryClient = memberAccountClient
 	playbackCache.Members = memberPlayback
+	ed2kRelay, err := service.NewED2KRelayService(ctx, database, memberPlayback, playbackCache, shareAPI.Client, cloudClient, downloadCoordinator)
+	if err != nil {
+		log.Fatal(err)
+	}
 	ed2kSTRM, err := service.NewED2KSTRMService(ctx, database, accounts, shareAPI.Client, cloudClient, cloudDownloads, shareAPI.OutputRoot)
 	if err != nil {
 		log.Fatal(err)
@@ -527,6 +533,8 @@ func main() {
 		log.Fatal(err)
 	}
 	episodeFill.ED2KSTRM, episodeFill.CloudDownloads, episodeFill.CloudSettings = ed2kSTRM, cloudDownloads, cloudDownloadSettings
+	ed2kRelay.Bind(ed2kShares, ed2kSTRM, cloudDownloads, episodeFill)
+	httpapi.RegisterED2KRelay(admin, ed2kRelay)
 	httpapi.RegisterEpisodeFill(admin, episodeFill)
 	telegram.CloudDownloads = cloudDownloads
 	telegram.ED2KSTRM = ed2kSTRM
@@ -603,6 +611,13 @@ func main() {
 	go func() { defer workers.Done(); runDatabaseMaintenance(ctx, database, log.Printf) }()
 	workers.Add(1)
 	go func() { defer workers.Done(); memberPlayback.Run(ctx) }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		if err := ed2kRelay.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Print("ED2K 中转调度停止，请检查数据库状态")
+		}
+	}()
 	workers.Add(1)
 	go func() { defer workers.Done(); tmdbImages.Run(ctx) }()
 	workers.Add(1)

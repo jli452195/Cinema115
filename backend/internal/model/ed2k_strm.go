@@ -53,6 +53,8 @@ type ED2KSTRMCache struct {
 
 // ED2KSTRMResource 的内容身份长期保存；缓存位置与任务状态允许独立恢复。
 type ED2KSTRMResource struct {
+	RelayJobID       string    `json:"-"`
+	RelayAttempt     int       `json:"-"`
 	Hash             string    `json:"hash"`
 	SHA1             string    `json:"sha1"`
 	Size             int64     `json:"size"`

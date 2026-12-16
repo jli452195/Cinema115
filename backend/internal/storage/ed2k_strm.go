@@ -23,6 +23,8 @@ CREATE INDEX IF NOT EXISTS ed2k_strm_task_status ON ed2k_strm_tasks(status,updat
 
 // 持久记录单独封装，避免任务凭据快照等内部字段出现在管理 API。
 type ed2kSTRMStored struct {
+	RelayJobID       string                 `json:"relayJobId,omitempty"`
+	RelayAttempt     int                    `json:"relayAttempt,omitempty"`
 	Resource         model.ED2KSTRMResource `json:"resource"`
 	AccountID        string                 `json:"accountId"`
 	UID              string                 `json:"uid"`
@@ -85,6 +87,7 @@ func (s *Store) SaveED2KSTRMCache(ctx context.Context, v model.ED2KSTRMCache) er
 
 func encodeED2KSTRM(v model.ED2KSTRMResource) (string, error) {
 	w := ed2kSTRMStored{Resource: v, AccountID: v.AccountID, UID: v.UID, AccountRevision: v.AccountRevision, CredentialScope: v.CredentialScope, DirectoryPending: v.DirectoryPending, FileID: v.FileID, PickCode: v.PickCode, Stage: v.Stage, Attempts: v.Attempts, NextRunAt: v.NextRunAt.Format(time.RFC3339Nano)}
+	w.RelayJobID, w.RelayAttempt = v.RelayJobID, v.RelayAttempt
 	w.CacheTargetCID, w.CacheTargetPath, w.CacheParentCID = v.CacheTargetCID, v.CacheTargetPath, v.CacheParentCID
 	raw, err := json.Marshal(w)
 	return string(raw), err
@@ -96,6 +99,7 @@ func decodeED2KSTRM(raw string) (model.ED2KSTRMResource, error) {
 		return w.Resource, err
 	}
 	v := w.Resource
+	v.RelayJobID, v.RelayAttempt = w.RelayJobID, w.RelayAttempt
 	v.AccountID, v.UID, v.AccountRevision, v.CredentialScope = w.AccountID, w.UID, w.AccountRevision, w.CredentialScope
 	v.CacheTargetCID, v.CacheTargetPath, v.CacheParentCID = w.CacheTargetCID, w.CacheTargetPath, w.CacheParentCID
 	v.DirectoryPending, v.FileID, v.PickCode = w.DirectoryPending, w.FileID, w.PickCode

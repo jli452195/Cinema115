@@ -77,12 +77,15 @@ export function useCloudDownloadBatch(token: string, lifecycle: AbortSignal, tar
           return
         }
         processed.value++
-        if (event.accepted) {
+        if (receipts.uncertain.has(event.index)) {
+          statuses.value[key] = { uncertain: true, message: '提交结果尚未确认，请先到 115 云下载核对。' }
+          selected.value.delete(key); uncertain.value++
+        } else if (event.accepted === true) {
           statuses.value[key] = { success: true, message: cloudDownloadNotice(snapshot.targetPath) }
           selected.value.delete(key); accepted.value++
         } else {
-          statuses.value[key] = { uncertain: event.outcomeUncertain, message: event.error || '提交失败' }
-          if (event.outcomeUncertain) { selected.value.delete(key); uncertain.value++ } else failed.value++
+          statuses.value[key] = { message: event.error || '提交失败' }
+          failed.value++
         }
       }
       dispatched = true

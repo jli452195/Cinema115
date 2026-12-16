@@ -40,6 +40,9 @@ func (s *PlaybackCache) donorCandidates(selected *PlaybackCacheSelection, entrie
 	sort.Slice(entries, func(i, j int) bool { return entries[i].LastUsed.After(entries[j].LastUsed) })
 	out := make([]playbackDonor, 0, len(byUID))
 	for _, e := range entries {
+		if s.relayExcluded(e) {
+			continue
+		}
 		a, ok := byUID[e.UID]
 		state := s.donorStates[e.UID]
 		if !ok || state.busy || time.Now().Before(state.until) || time.Now().Before(s.donorFiles[e.Key]) || e.Status != "ready" || e.File.ID == "" || e.File.PickCode == "" || e.File.Size != m.Size || !strings.EqualFold(e.File.SHA1, m.SHA1) {

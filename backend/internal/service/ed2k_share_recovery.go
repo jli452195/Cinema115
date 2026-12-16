@@ -40,6 +40,10 @@ func (s *ED2KShareService) canReplaceRecycledED2KTask(ctx context.Context, batch
 			return false, err
 		}
 		f := value.File
+		// 秒传交付的文件编号不能作为主账号原离线任务的删除凭证。
+		if f.DeliveryPath == "relay" {
+			return false, nil
+		}
 		if f.Stage != ed2kShareFileReady || f.ResultID != task.ResultID || f.File.Size != size ||
 			!organizeID(f.Directory.CID) || f.Directory.CID == "0" || !validMaterialHash(f.File.SHA1) ||
 			task.TargetCID != "" && task.TargetCID != f.Directory.CID {

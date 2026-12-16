@@ -78,6 +78,7 @@ func (s *MemberPlaybackService) CurrentView(ctx context.Context, id string) (Mem
 
 func (s *MemberPlaybackService) AccountOptions() []PoolAccountView {
 	accounts := s.accounts.List()
+	primary, _ := s.accounts.Primary("")
 	out := make([]PoolAccountView, 0, len(accounts))
 	for _, a := range accounts {
 		if !a.Primary && a.OwnerUserID == "" && a.Ownership != "member" && !IsMemberAccount(a.ID) {
@@ -86,7 +87,11 @@ func (s *MemberPlaybackService) AccountOptions() []PoolAccountView {
 			if s.Pool != nil {
 				status = s.Pool.AccountStatus(account)
 			}
-			out = append(out, PoolAccountView{P115AccountView: a, Pool: status})
+			view := PoolAccountView{P115AccountView: a, Pool: status}
+			if s.Pool != nil && account.Revision == a.Revision {
+				s.relayView(&view, account, primary)
+			}
+			out = append(out, view)
 		}
 	}
 	return out
@@ -160,6 +165,10 @@ func (s *MemberPlaybackService) UsePersonalDrive(ctx context.Context, id string)
 }
 
 type PoolAccountView struct {
-	Pool PoolAccountStatus `json:"pool"`
+	ED2KRelayEnabled  bool              `json:"ed2kRelayEnabled"`
+	ED2KRelayEligible bool              `json:"ed2kRelayEligible"`
+	ED2KRelayHint     string            `json:"ed2kRelayHint"`
+	ED2KRelayQuota    ED2KRelayQuota    `json:"ed2kRelayQuota"`
+	Pool              PoolAccountStatus `json:"pool"`
 	P115AccountView
 }

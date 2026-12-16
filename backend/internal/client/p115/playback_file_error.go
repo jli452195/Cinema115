@@ -58,6 +58,8 @@ func driveAPIError(path string, raw []byte, response shareResponse) error {
 		cause = ErrShareLoginRequired
 	case errors.Is(category, ErrShareThrottled):
 		cause = ErrShareThrottled
+	case path == "/files/get_info" && code == 800001 && !conflict && confirmedMissingDirectory(raw):
+		cause = errDriveDirectoryMissing
 	// Observed on get_info for a nonexistent ID. A download rejection,
 	// generic "文件错误", HTTP 404 or an empty success is never deletion proof.
 	case path == "/files/get_info" && code == 20018 && !conflict && string(response.State) == "false":

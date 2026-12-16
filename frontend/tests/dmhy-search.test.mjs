@@ -10,7 +10,7 @@ function loadModule(file, imports = {}) {
   new Function('module', 'exports', 'require', code)(module, module.exports, name => imports[name] || require(name))
   return module.exports
 }
-const batchUtils = loadModule('lib/cloud-download-batch')
+const batchUtils = loadModule('lib/cloud-download-batch', { '../utils/ed2kSTRM': loadModule('utils/ed2kSTRM') })
 const { searchDmhyResources, readDmhyMagnet } = loadModule('lib/dmhy-search', { './cloud-download-batch': batchUtils })
 const specs = loadModule('utils/resourceSpecFilters')
 const { ref } = require('vue')

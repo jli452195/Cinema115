@@ -51,6 +51,7 @@ type CloudDownloadReceipt struct {
 // Each call resolves one explicit account and snapshots its cookie before the
 // upstream request; it never falls back to another account.
 type CloudDownloadService struct {
+	Relay       *ED2KRelayService
 	Accounts    *P115Accounts
 	Client      cloudDownloadClient
 	Coordinator *CloudDownloadCoordinator
@@ -70,12 +71,45 @@ func (s *CloudDownloadService) snapshot(config CloudDownloadConfig) (P115Account
 	return account, nil
 }
 
-// Submit 直接新增普通云下载任务，只使用提交接口本次返回的结果。
+// Submit 复用单条提交分流，旧调用方仍只检查是否受理。
 func (s *CloudDownloadService) Submit(ctx context.Context, config CloudDownloadConfig, rawURL string) error {
+	_, err := s.SubmitWithKey(ctx, config, rawURL, "")
+	return err
+}
+
+func (s *CloudDownloadService) SubmitWithKey(ctx context.Context, config CloudDownloadConfig, rawURL, key string) (*ED2KRelayJobView, error) {
 	account, err := s.snapshot(config)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if key != "" {
+		prev, err := s.Relay.existingCloud(ctx, "web-single:"+key, rawURL, account, strings.TrimSpace(config.TargetCID))
+		if err != nil {
+			return nil, err
+		}
+		if prev != nil {
+			view := s.Relay.View(*prev)
+			return &view, nil
+		}
+	}
+	if mode, relay := s.Relay.relayPolicy(); relay && CanRelayED2K(rawURL) {
+		if key == "" {
+			key, err = organizeToken()
+			if err != nil {
+				return nil, err
+			}
+		}
+		job, err := s.Relay.Submit(ctx, ED2KRelayInput{InitialPolicy: mode, SourceModule: "cloud_download", RequestKey: "web-single:" + key, RawURL: rawURL, PrimaryAccountID: account.ID, PrimaryRevision: account.Revision, PrimaryTargetCID: strings.TrimSpace(config.TargetCID), PrimaryTargetPath: strings.TrimSpace(config.TargetPath)})
+		if err != nil {
+			return nil, &cloudDirectSubmitError{cause: err, message: "未能确认中转入队，请核对原请求编号和目标目录", uncertain: CloudDownloadUncertain(err)}
+		}
+		view := s.Relay.View(job)
+		return &view, nil
+	}
+	return nil, s.submitDirect(ctx, config, account, rawURL)
+}
+
+func (s *CloudDownloadService) submitDirect(ctx context.Context, config CloudDownloadConfig, account P115Account, rawURL string) error {
 	ctx, cancel := context.WithTimeout(ctx, CloudDownloadTimeout)
 	defer cancel()
 	resource, err := p115.ParseCloudResource(rawURL)
@@ -87,6 +121,9 @@ func (s *CloudDownloadService) Submit(ctx context.Context, config CloudDownloadC
 		return err
 	}
 	defer release()
+	if err := s.checkDirectRelay(ctx, account, strings.TrimSpace(config.TargetCID), rawURL, resource); err != nil {
+		return err
+	}
 	return s.addDirectURL(ctx, account.Cookie, rawURL, strings.TrimSpace(config.TargetCID))
 }
 

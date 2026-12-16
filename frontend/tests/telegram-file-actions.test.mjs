@@ -2,11 +2,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
+import { createRequire } from 'node:module'
 import { computed, ref } from 'vue'
 
 const code = ts.transpileModule(readFileSync(new URL('../src/composables/useTelegramFileActions.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
 const batchCode = ts.transpileModule(readFileSync(new URL('../src/lib/cloud-download-batch.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
-const loadBatchModule = new Function('module', 'exports', 'fetch', batchCode)
+const require = createRequire(import.meta.url)
+const loadBatchModule = new Function('module', 'exports', 'fetch', 'require', batchCode)
 const files = [{ id: 'file-a', url: 'ed2k://a' }, { id: 'file-b', url: 'ed2k://b' }]
 const manyFiles = (total = 545) => Array.from({ length: total }, (_, index) => ({ id: `file-${String(index).padStart(4, '0')}`, url: `ed2k://|file|Show.S01E${String(index + 1).padStart(3, '0')}.mkv|1000|${index.toString(16).padStart(32, '0')}|/` }))
 
@@ -28,7 +30,7 @@ function harness(options = {}) {
     return new Response(events.map(event => JSON.stringify(event)).join('\n') + '\n', { headers: { 'Content-Type': 'application/x-ndjson' } })
   }
   const batchModule = { exports: {} }
-  loadBatchModule(batchModule, batchModule.exports, fetch)
+  loadBatchModule(batchModule, batchModule.exports, fetch, id => id === '../utils/ed2kSTRM' ? { ed2kRequestID: () => 'batch-id' } : require(id))
   const { submitCloudBatch, trackCloudBatch } = batchModule.exports
   const dependencies = {
     vue: { computed, ref },
@@ -52,11 +54,27 @@ test('批量云下载固定一次目录快照并一次提交整批，按文件�
   const context = harness()
   await context.actions.download(files)
   assert.equal(context.targetSnapshots(), 1)
-  assert.deepEqual(context.writes, [{ url: '/api/admin/p115/cloud-download/tasks/batch', body: { profileId: 'download', accountId: 'main', targetCID: '123', urls: ['ed2k://a', 'ed2k://b'] } }])
+  assert.deepEqual(context.writes, [{ url: '/api/admin/p115/cloud-download/tasks/batch', body: { requestId: 'batch-id', profileId: 'download', accountId: 'main', targetCID: '123', urls: ['ed2k://a', 'ed2k://b'] } }])
   assert.equal(context.actions.cloudStatus(files[0]).success, true)
   assert.equal(context.actions.cloudStatus(files[1]).success, true)
   assert.equal(context.actions.cloudEligible(files[0]), false)
   assert.equal(context.actions.busy.value, false)
+})
+
+test('缺受理且无拒绝信息、受理状态冲突都按待核对处理', async () => {
+  const context = harness({ receipts: (onEvent, total) => {
+    onEvent({ type: 'start', index: 0, total })
+    onEvent({ type: 'start', index: 1, total })
+    onEvent({ type: 'result', index: 0, total })
+    onEvent({ type: 'result', index: 1, total, accepted: true, outcomeUncertain: true })
+    onEvent({ type: 'done', total })
+  } })
+  await context.actions.download(files)
+  assert.match(context.actions.notice.value, /已提交 0 条，待核对 2 条/)
+  for (const file of files) {
+    assert.equal(context.actions.cloudStatus(file).uncertain, true)
+    assert.equal(context.actions.cloudEligible(file), false)
+  }
 })
 
 test('流中断保留已确认成功，未获回执的文件阻止直接重试', async () => {

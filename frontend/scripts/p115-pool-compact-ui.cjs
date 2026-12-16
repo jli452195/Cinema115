@@ -34,7 +34,8 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||path.join(os.homedir(),'
   })
   await page.goto((process.env.CINEMA_URL||'http://127.0.0.1:5173')+'/115/pool')
   const card=page.locator('article');await card.getByRole('heading',{name:'小号-1'}).waitFor()
-  assert.equal(await card.locator('input,select').count(),0)
+  assert.equal(await card.locator('input:not([role="switch"]),select').count(),0)
+  assert.equal(await card.getByRole('switch',{name:/ED2K/}).count(),1)
   assert(!(await page.locator('body').innerText()).includes('换号时的新网盘目录编号'))
   const cardHeight=(await card.boundingBox()).height;assert(cardHeight<320)
   const more=card.getByRole('button',{name:'更多操作'}),menu=page.getByRole('group',{name:'账号操作'})
@@ -75,6 +76,8 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||path.join(os.homedir(),'
    await page.evaluate(d=>document.documentElement.classList.toggle('dark',d),dark)
    const height=(await card.boundingBox()).height
    await card.getByRole('button',{name:'更多操作'}).click();assert.equal((await card.boundingBox()).height,height)
+   // 原生弹层异步触发 toggle，等待定位与焦点移动完成再量取边界。
+   await menu.locator('button:focus').waitFor()
    const menuBounds=await menu.boundingBox();assert(menuBounds.x>=0&&menuBounds.x+menuBounds.width<=width)
    await card.getByRole('heading').click();assert.equal(await menu.count(),0)
    assert(menuBounds.y>=0&&menuBounds.y+menuBounds.height<=844)

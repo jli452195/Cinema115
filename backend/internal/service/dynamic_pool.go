@@ -27,6 +27,7 @@ type poolStore interface {
 // DynamicPool coordinates a single active backend. Every change is persisted
 // before publishing. Remote probes always execute outside mu.
 type DynamicPool struct {
+	relayQuota          map[string]ED2KRelayQuota
 	mu                  sync.Mutex
 	store               poolStore
 	doc                 model.PlaybackPoolDocument
@@ -66,6 +67,11 @@ func NewDynamicPool(ctx context.Context, store poolStore) (*DynamicPool, error) 
 }
 
 func validatePoolSettings(s model.PlaybackPoolSettings) error {
+	switch s.ED2KRelayMode {
+	case "", "prefer_pool", "pool_only", "primary_only":
+	default:
+		return memberError("ED2K 中转策略无效")
+	}
 	if s.UIDIntervalMS < 100 || s.UIDIntervalMS > 10000 || s.GlobalIntervalMS < 10 || s.GlobalIntervalMS > 1000 || s.GlobalIntervalMS > s.UIDIntervalMS {
 		return memberError("UID 请求间隔须为 100–10000 毫秒，全局间隔须为 10–1000 毫秒且不大于 UID 间隔")
 	}
@@ -84,10 +90,15 @@ func (p *DynamicPool) clone() model.PlaybackPoolDocument {
 	d := p.doc
 	d.Leases, d.Health, d.Modes = maps.Clone(d.Leases), maps.Clone(d.Health), maps.Clone(d.Modes)
 	d.Assignments = maps.Clone(d.Assignments)
+	d.Accounts = maps.Clone(d.Accounts)
 	d.Events = append([]model.PlaybackPoolEvent(nil), d.Events...)
 	return d
 }
 func (p *DynamicPool) save(ctx context.Context, d model.PlaybackPoolDocument) error {
+	// 与旧文档缺省字段保持一致，最后一个授权关闭后也不保留空映射。
+	if len(d.Accounts) == 0 {
+		d.Accounts = nil
+	}
 	if err := p.store.SavePlaybackPool(ctx, d); err != nil {
 		return err
 	}
@@ -115,6 +126,9 @@ func (p *DynamicPool) ConfigureOptions(ctx context.Context, s model.PlaybackPool
 	defer p.mu.Unlock()
 	d := p.clone()
 	s.NotificationBotID = d.Settings.NotificationBotID
+	if s.ED2KRelayMode == "" {
+		s.ED2KRelayMode = d.Settings.ED2KRelayMode
+	}
 	d.Settings = s
 	return p.save(ctx, d)
 }
@@ -136,6 +150,10 @@ func (p *DynamicPool) SetMode(ctx context.Context, id, mode string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := p.clone()
+	// 同时清除旧版本排空时留下的授权，恢复分配也必须重新授权。
+	if mode != "enabled" || d.Modes[id] == "draining" || d.Modes[id] == "disabled" {
+		delete(d.Accounts, id)
+	}
 	d.Modes[id] = mode
 	return p.save(ctx, d)
 }

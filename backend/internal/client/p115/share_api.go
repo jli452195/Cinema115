@@ -30,9 +30,11 @@ var ErrReceiveRejected = errors.New("115 明确拒绝分享转存")
 
 // ShareClient 只请求固定的 115 API 地址，分享链接不作为网络请求目标。
 type ShareClient struct {
-	HTTP   *http.Client
-	WebURL string
-	AppURL string
+	// 启动时挂载，查询函数自身同步活跃中转排除集。
+	ExcludeRelayFile func(uid, fileID, cid string) bool
+	HTTP             *http.Client
+	WebURL           string
+	AppURL           string
 	// 请求策略在启动时设置，开始使用后不可并发修改。
 	RequestInterval     time.Duration
 	ReadRetryDelays     []time.Duration
@@ -257,12 +259,14 @@ func (c *ShareClient) DownloadURL(ctx context.Context, share *ShareInfo, fileID,
 // DownloadURLWithUA binds link acquisition to the actual player, without changing shared client state.
 // DownloadInfo preserves source metadata for instant upload. Signed URLs never serialize.
 type DownloadInfo struct {
-	FileID          string `json:"-"` // Verified source identity; never a destination ID.
-	Name            string `json:"name"`
-	Size            int64  `json:"size"`
-	SHA1            string `json:"sha1"`
-	URL             string `json:"-"`
-	loadPlaybackURL func(context.Context) (string, error)
+	// 仅本次请求使用，写入与读取二次校验片段前再次确认授权。
+	CheckInstantAuthorization func() error `json:"-"`
+	FileID                    string       `json:"-"` // Verified source identity; never a destination ID.
+	Name                      string       `json:"name"`
+	Size                      int64        `json:"size"`
+	SHA1                      string       `json:"sha1"`
+	URL                       string       `json:"-"`
+	loadPlaybackURL           func(context.Context) (string, error)
 	// Request-local resolver. Credentials, URLs and callbacks never serialize.
 	ResolveRangeSHA1 func(context.Context, int64, int64) (string, error) `json:"-"`
 	// Started before the target search for fresh playback material, or before

@@ -175,6 +175,11 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 		if err := s.dispatchCloud(ctx, &r); err != nil {
 			return before, err
 		}
+		for n, it := range j.Items {
+			if it.RelayJobID != "" && it.Status == "written" && (before.Items[n].Status == "relay_wait" || before.Items[n].Status == "attention") {
+				paths = append(paths, path.Join(r.Target.StagingPath, it.FileName))
+			}
+		}
 	}
 	pos := 0
 	for i := range j.Batches {
@@ -253,7 +258,7 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	}
 	var owned map[model.EpisodeKey]bool
 	awaiting := func(v model.EpisodeFillItem) bool {
-		return v.Status == "written" || (j.Delivery == fillCloud || j.Source == fillSourceShare) && v.Status == "attention"
+		return v.Status == "written" || (j.Delivery == fillCloud || j.Source == fillSourceShare) && v.Status == "attention" && v.RelayJobID == ""
 	}
 	if slices.ContainsFunc(j.Items, awaiting) {
 		owned = s.owned(ctx, r)
@@ -276,6 +281,9 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	}
 	summarizeEpisodeFill(j)
 	next := time.Now().Add(10 * time.Second)
+	if j.Stage == "relay_wait" {
+		next = time.Now().Add(3 * time.Second)
+	}
 	if j.Status == "written" || j.Status == "attention" || j.Status == "partial" {
 		next = time.Now().Add(time.Minute)
 	}
@@ -339,6 +347,8 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 	}
 	name := fillDeliveryName(j.Delivery)
 	switch {
+	case slices.ContainsFunc(j.Batches, func(b model.EpisodeFillBatch) bool { return b.Status == "relay_wait" }):
+		j.Status, j.Stage, j.Message = "running", "relay_wait", fmt.Sprintf("等待中转交付，已写入 %d/%d 集", j.WrittenCount, j.Total)
 	case j.InLibraryCount == j.Total:
 		j.Status, j.Stage, j.Message = "in_library", "in_library", "所选剧集已在 Emby 入库"
 	case j.WrittenCount == j.Total:

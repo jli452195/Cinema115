@@ -24,6 +24,7 @@ const { useAnimeResourceActions } = source('composables/useAnimeResourceActions'
 const { useMediaResourceActions } = source('composables/useMediaResourceActions')
 const { useCloudDownloadBatch } = source('composables/useCloudDownloadBatch')
 const { magnetKey } = source('lib/cloud-download-batch')
+const { cloudDownloadFeedback } = source('lib/cloud-download')
 const magnet = 'magnet:?xt=urn:btih:' + 'a'.repeat(40)
 const alias = 'magnet:?xt=urn:btih:' + 'A'.repeat(40) + '&dn=另一个标题'
 const target = { profileId: 'download', accountId: 'fixed-main', targetCID: '99', targetPath: '/fixed' }
@@ -64,7 +65,9 @@ test('同磁力只提交一次，提交期间切换目录不改变本次目标�
   selection.selected.value = { profileId: 'replacement', accountId: 'new-main', targetCID: '100', targetPath: '/new' }
   receipt.resolve(Response.json({ accepted: true }))
   await first
-  assert.deepEqual(posts[0], { profileId: target.profileId, accountId: target.accountId, targetCID: target.targetCID, url: magnet })
+  const { requestId, ...payload } = posts[0]
+  assert.match(requestId, /^[a-f0-9-]{36}$/)
+  assert.deepEqual(payload, { profileId: target.profileId, accountId: target.accountId, targetCID: target.targetCID, url: magnet })
   assert.match(action.statuses.value[magnetKey(magnet)].message, /\/fixed/)
   assert.equal(action.busy.value, false)
   await action.submit(alias)
@@ -75,13 +78,15 @@ test('同磁力只提交一次，提交期间切换目录不改变本次目标�
   assert.equal(posts[1].targetCID, '100')
 })
 
-for (const failure of ['structured', 'network', 'truncated', 'malformed']) {
+for (const failure of ['structured', 'network', 'truncated', 'malformed', 'exception', 500, 502, 503, 504, 599]) {
   test(`${failure} 未知回执阻止原磁力和别名自动重发`, async t => {
     const selection = targetSelection()
     let posts = 0
     mockFetch(t, async () => {
       posts++
       if (failure === 'network') throw new TypeError('连接中断')
+      if (failure === 'exception') throw new Error('请求状态未知')
+      if (typeof failure === 'number') return Response.json({ error: '网关未能获取回执' }, { status: failure })
       if (failure === 'truncated') return new Response('{"accepted":', { status: 202 })
       if (failure === 'malformed') return Response.json({ accepted: 'true' }, { status: 202 })
       return Response.json({ error: '115 接收结果未知，请核对', outcomeUncertain: true }, { status: 504 })
@@ -95,6 +100,24 @@ for (const failure of ['structured', 'network', 'truncated', 'malformed']) {
     assert.equal(posts, 1)
   })
 }
+
+test('中转回执展示任务号、目标目录和实际执行方式，未分配时不预告离线或秒传', () => {
+  const receipt = { accepted: true, relayed: true, relayJobId: 'relay-001' }
+  const pending = cloudDownloadFeedback('/电影', receipt)
+  assert.match(pending.message, /已受理.*电影.*relay-001/)
+  assert.doesNotMatch(pending.message, /小号|离线|秒传/)
+  for (const [executorKind, label] of [['primary', '主账号直下'], ['instant', '零额度秒传'], ['pool', '小号中转']]) {
+    const job = { id: 'relay-002', status: 'running', executorKind, primaryTargetPath: '/原目录' }
+    const running = cloudDownloadFeedback('/电影', { accepted: true, job })
+    assert.match(running.message, /处理中.*原目录.*relay-002/)
+    assert.ok(running.message.includes(label))
+    for (const [status, kind] of [['completed', 'success'], ['attention', 'warning'], ['failed', 'error'], ['cancelled', 'warning']]) {
+      const feedback = cloudDownloadFeedback('/电影', { ...receipt, job: { ...job, id: receipt.relayJobId, status } })
+      assert.equal(feedback.kind, kind)
+      assert.ok(feedback.message.includes('relay-001') && feedback.message.includes(label))
+    }
+  }
+})
 
 test('未选目录不提交，过期目录明确失败且重新确认后可重试', async t => {
   const selection = targetSelection(null)

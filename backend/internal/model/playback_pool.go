@@ -2,6 +2,7 @@ package model
 
 // Pool records never contain credentials, tokens or CDN URLs.
 type PlaybackPoolSettings struct {
+	ED2KRelayMode     string `json:"ed2kRelayMode,omitempty"`
 	NotificationBotID string `json:"notificationBotId"`
 	MaxSessions       int    `json:"maxSessions"`
 	MaxAttempts       int    `json:"maxAttempts"`
@@ -57,7 +58,14 @@ type PlaybackPoolAssignment struct {
 	Generation uint64 `json:"generation"`
 }
 
+type PlaybackPoolAccount struct {
+	ED2KRelayEnabled bool   `json:"ed2kRelayEnabled,omitempty"`
+	ED2KRelayUID     string `json:"ed2kRelayUid,omitempty"`
+	ED2KRelayEpoch   uint64 `json:"ed2kRelayEpoch,omitempty"`
+}
+
 type PlaybackPoolDocument struct {
+	Accounts      map[string]PlaybackPoolAccount    `json:"accounts,omitempty"`
 	Assignments   map[string]PlaybackPoolAssignment `json:"assignments,omitempty"`
 	Events        []PlaybackPoolEvent               `json:"events,omitempty"`
 	EventSequence uint64                            `json:"eventSequence"`

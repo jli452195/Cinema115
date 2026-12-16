@@ -33,7 +33,15 @@ const summary = computed(() => {
 const lifecycle = new AbortController()
 const interactingAccounts = new Set<string>()
 let loadController: AbortController | undefined, sequence = 0, timer: ReturnType<typeof setInterval> | undefined, noticeTimer: ReturnType<typeof setTimeout> | undefined
-function notify(message: string) { notice.value = message; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => notice.value = '', 5000) }
+function notify(message: string, id?: string) {
+  clearTimeout(noticeTimer)
+  if (id) accountNotice.value = { id, message }
+  else notice.value = message
+  noticeTimer = setTimeout(() => {
+    if (id && accountNotice.value?.id === id && accountNotice.value.message === message) accountNotice.value = undefined
+    else notice.value = ''
+  }, 5000)
+}
 function invalidateRead() { sequence++; loadController?.abort(); refreshing.value = false }
 async function load(force = false) {
   if (pendingAccount.value || (refreshing.value && !force)) return
@@ -54,30 +62,39 @@ async function load(force = false) {
   } catch (e) { if (!lifecycle.signal.aborted && current === sequence && !controller.signal.aborted) refreshError.value = e instanceof Error ? e.message : '读取共享池失败' }
   finally { if (current === sequence) refreshing.value = false }
 }
-async function updateAccount(account: P115Account, action: 'check' | 'mode', value?: string, revision?: number) {
+type PoolChange = { action: 'check' } | { action: 'mode'; mode: string } | { action: 'relay'; enabled: boolean }
+async function updateAccount(account: P115Account, change: PoolChange, revision = account.revision) {
   if (pendingAccount.value || !snapshot.value) return
-  if (revision !== undefined && accounts.value.find(a => a.id === account.id)?.revision !== revision) {
+  if (accounts.value.find(a => a.id === account.id)?.revision !== revision) {
     accountError.value = { id: account.id, message: '账号配置已变化，请重新发起操作' }; return
   }
-  onlyIssues.value = false
+  if (change.action !== 'relay') onlyIssues.value = false
+  notice.value = ''
   invalidateRead(); pendingAccount.value = account.id; accountError.value = undefined; accountNotice.value = undefined
   try {
-    const data = await memberRequest(props.token, lifecycle.signal, `/pool/${encodeURIComponent(account.id)}${action === 'check' ? '/check' : ''}`, action === 'check' ? {} : { mode: value }) as { accounts: P115Account[] }
+    const suffix = change.action === 'check' ? '/check' : change.action === 'relay' ? '/ed2k-relay' : ''
+    const body = change.action === 'relay' ? { enabled: change.enabled, revision } : change.action === 'mode' ? { mode: change.mode } : {}
+    const data = await memberRequest(props.token, lifecycle.signal, `/pool/${encodeURIComponent(account.id)}${suffix}`, body) as { accounts: P115Account[] }
     if (lifecycle.signal.aborted) return
     snapshot.value = { ...snapshot.value, accounts: data.accounts }; emit('accountsChanged', data.accounts)
+    if (change.action === 'relay') {
+      notify(change.enabled ? '已开启 ED2K 离线中转' : '已关闭 ED2K 离线中转', account.id)
+      return
+    }
     const latest = data.accounts.find(a => a.id === account.id)
     // HTTP 成功不代表健康检查通过。
-    const message = action === 'check'
+    const message = change.action === 'check'
       ? latest?.revision !== account.revision ? '账号配置已变化，已刷新最新状态，请重新检查' : `检查结果：${poolHealthLabel(latest?.pool?.state)}`
-      : value === 'draining' ? '已暂停新分配，已有播放不受影响。'
-        : value === 'disabled' ? '已禁用账号。' : '已恢复分配。'
-    if (action === 'check' && (latest?.revision !== account.revision || ['invalid_credentials', 'invalid_directory', 'cooldown', 'throttled'].includes(latest?.pool?.state || ''))) accountError.value = { id: account.id, message }
+      : change.mode === 'draining' ? '已暂停新分配，已有播放不受影响。'
+        : change.mode === 'disabled' ? '已禁用账号。' : '已恢复分配。'
+    if (change.action === 'check' && (latest?.revision !== account.revision || ['invalid_credentials', 'invalid_directory', 'cooldown', 'throttled'].includes(latest?.pool?.state || ''))) accountError.value = { id: account.id, message }
     else accountNotice.value = { id: account.id, message }
   } catch (e) { if (!lifecycle.signal.aborted) accountError.value = { id: account.id, message: e instanceof Error ? e.message : '操作失败，请重试' } }
   finally { pendingAccount.value = ''; if (!lifecycle.signal.aborted) void load(true) }
 }
 function saved(settings: DynamicPoolSettings) {
   invalidateRead()
+  accountNotice.value = undefined
   if (snapshot.value) snapshot.value = { ...snapshot.value, settings }
   settingsOpen.value = false; notify('池设置已保存'); void load(true)
 }
@@ -106,9 +123,10 @@ onBeforeUnmount(() => {
     <p v-if="refreshError" role="alert" class="drive-alert text-sm">{{ snapshot ? '状态刷新失败，显示上次成功更新的数据。' : '读取共享池失败。' }}{{ refreshError }} <button :disabled="refreshing || !!pendingAccount" class="drive-btn" @click="load(true)">重试</button></p>
     <p v-if="!snapshot && !refreshError" role="status" class="drive-note">正在读取共享池…</p>
     <template v-if="snapshot && accounts.length">
+      <p v-if="snapshot.settings.ed2kRelayMode === 'primary_only'" class="drive-note">当前调度策略为仅使用主账号，小号 ED2K 中转已暂停。</p>
       <P115StatusFilters v-if="accounts.length >= 6 || query || onlyIssues" v-model:only-issues="onlyIssues" v-model:query="query" placeholder="搜索名称或 UID" :issues="capacity.issues" :search="accounts.length >= 6" />
       <div v-if="visibleAccounts.length" class="pool-accounts drive-panel">
-        <div class="account-line pool-head" aria-hidden="true"><span>账号</span><span>状态</span><span>剩余空间</span><span>播放名额</span><span class="text-right">操作</span></div>
+        <div class="account-line pool-head" aria-hidden="true"><span>账号</span><span>状态</span><span>剩余空间</span><span>播放名额</span><span>ED2K 中转</span><span class="text-right">操作</span></div>
         <P115ManagedAccountCard v-for="account in visibleAccounts" :key="account.id" :account="account" :token="token"
           :max-sessions="snapshot.settings.maxSessions" :shared-configs="capacity.uids.get(account.uid)?.count"
           :pool-busy="!!pendingAccount" :pool-working="pendingAccount === account.id"
@@ -116,14 +134,19 @@ onBeforeUnmount(() => {
           :pool-notice="accountNotice?.id === account.id ? accountNotice.message : ''"
           :start-login="loginAccountId === account.id" @login-started="emit('loginStarted')"
           @interaction="editing => editing ? interactingAccounts.add(account.id) : interactingAccounts.delete(account.id)"
-          @changed="load(true)" @pool-mode="(mode, revision) => updateAccount(account, 'mode', mode, revision)"
-          @pool-check="updateAccount(account, 'check', undefined, account.revision)" />
+          @changed="load(true)" @pool-mode="(mode, revision) => updateAccount(account, { action: 'mode', mode }, revision)"
+          @pool-relay="enabled => updateAccount(account, { action: 'relay', enabled })"
+          @pool-check="updateAccount(account, { action: 'check' })" />
       </div>
       <div v-else class="drive-panel text-center text-sm">没有匹配的小号 <button class="drive-link ml-2" @click="resetFilters">清除筛选</button></div>
     </template>
     <div v-else-if="snapshot" class="drive-panel text-center">
       <h3 class="font-semibold">共享池还没有小号</h3><p class="drive-note my-3">登录并设置秒传目录后，小号就能分配给用户播放。</p>
-      <button :disabled="adding" aria-label="添加共享小号" class="drive-btn primary-button-accent" @click="addAccount">添加第一个小号</button>
+      <p v-if="snapshot.settings.ed2kRelayMode === 'pool_only'" class="drive-caution mb-3 text-sm">当前 ED2K 中转仅使用小号池。请添加并授权小号或修改调度策略，任务不会回退主账号。</p>
+      <div class="flex flex-wrap justify-center gap-2">
+        <button :disabled="!!pendingAccount" class="drive-btn" @click="settingsOpen = true"><P115Icon name="settings" />调度设置</button>
+        <button :disabled="adding" aria-label="添加共享小号" class="drive-btn primary-button-accent" @click="addAccount">添加第一个小号</button>
+      </div>
     </div>
     <p v-if="notice" role="status" class="drive-note">{{ notice }}</p>
   </section>
@@ -136,7 +159,7 @@ h2 { font-size:17px; font-weight:600; }
 .pool-summary { font-size:14px; color:rgb(var(--content-secondary)); }
 .pool-accounts.drive-panel { container:drive / inline-size; padding-block:0; }
 .pool-head { padding:13px 0; border-bottom:1px solid rgb(var(--line-default)); font-size:13px; color:rgb(var(--content-secondary)); }
-@container drive (max-width:660px){ .pool-head.account-line { display:none; } }
+@container drive (max-width:760px){ .pool-head.account-line { display:none; } }
 @media(max-width:639px){
   .pool-header { gap:6px; }
   .pool-title h2,.pool-summary:not(.drive-caution) { font-size:14px; font-weight:600; color:rgb(var(--content-primary)); }

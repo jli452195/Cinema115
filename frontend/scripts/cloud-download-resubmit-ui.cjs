@@ -55,6 +55,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         data = configWrites.at(-1) || { accountId, targetCID: '987', targetPath: '/测试目标' }
       }
       else if (url.pathname.endsWith('/download-organize/jobs')) data = { jobs: [], pipelines: [] }
+      else if (url.pathname.endsWith('/ed2k-relay/jobs')) data = { jobs: [], hasMore: false }
       else if (url.pathname.endsWith('/cloud-download/tasks')) {
         if (route.request().method() === 'GET') {
           taskReads++
@@ -68,7 +69,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
           return route.fulfill({ status: 409, json: { code: 'cloud_target_changed', error: '所选目录已变更' } })
         }
         if (scenario === 'gateway') return route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Timeout</html>' })
-        if (failures[scenario]) { status = scenario === 'uncertain' ? 504 : 502; data = { accepted: false, outcomeUncertain: scenario === 'uncertain', error: failures[scenario] } }
+        if (scenario === 'proxy') return route.fulfill({ status: 502, json: { error: '代理错误' } })
+        if (failures[scenario]) { status = scenario === 'uncertain' ? 504 : 400; data = { accepted: false, outcomeUncertain: scenario === 'uncertain', error: failures[scenario] } }
         else { status = 202; data = { accepted: true } }
       }
       else if (url.pathname.endsWith('/cloud-download/tasks/batch')) {
@@ -153,7 +155,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     // 下方目录管理用例可能自动选过根目录，单独初始化后续提交用例。
     await page.evaluate(() => localStorage.clear())
     for (const source of ['web', 'gying', 'mikan']) {
-      for (const mode of ['new', 'failed', 'uncertain', 'gateway', 'unconfigured']) {
+      for (const mode of ['new', 'failed', 'uncertain', 'gateway', 'proxy', 'unconfigured']) {
         scenario = mode
         accountId = mode === 'unconfigured' ? '' : 'selected-account'
         const before = calls.length
@@ -180,11 +182,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         if (mode === 'unconfigured') {
           assert.equal(calls.length, before)
         } else {
-          const text = mode === 'new' ? '已提交 1 条（/测试目标）' : mode === 'gateway' ? /处理结果尚未确认，请先到 115 云下载核对/ : failures[mode]
+          const text = mode === 'new' ? '已提交 1 条（/测试目标）' : mode === 'failed' ? failures.failed : /尚未确认.*(?:115 云下载.*ED2K 中转进度|ED2K 中转进度.*115 云下载)/
           try { await page.getByText(text, { exact: false }).first().waitFor() }
           catch (error) { throw new Error(`${source}:${mode}: ${await page.locator('[role="alert"], [role="status"]').allTextContents()}\n${error.message}`) }
           assert.equal(calls.length, before + 1)
-          assert.deepEqual(calls.at(-1), { profileId: 'download', accountId: 'selected-account', url: magnet, targetCID: '987' })
+          const { requestId, ...payload } = calls.at(-1)
+          assert.match(requestId, /^[a-f0-9-]{36}$/)
+          assert.deepEqual(payload, { profileId: 'download', accountId: 'selected-account', url: magnet, targetCID: '987' })
           if (mode === 'uncertain') assert.equal(await page.getByRole('link', { name: '前往配置' }).count(), 0)
         }
         passed.push(source + ':' + mode)
@@ -199,8 +203,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.getByRole('button', { name: '提交', exact: true }).click()
     await page.getByText('已提交 100 条', { exact: true }).waitFor()
     await page.getByRole('alert').filter({ hasText: '1 条提交结果待核对' }).filter({ hasText: '1 条提交失败' }).waitFor()
-    assert.deepEqual(batches, [{ profileId: 'download', accountId: 'selected-account', targetCID: '987', urls }])
+    assert.match(batches[0].requestId, /^[a-f0-9-]{36}$/)
+    assert.deepEqual(batches.map(({ requestId, ...payload }) => payload), [{ profileId: 'download', accountId: 'selected-account', targetCID: '987', urls }])
     assert.equal(await textbox.inputValue(), urls[100])
+    await page.getByRole('alert').filter({ hasText: 'ED2K 中转进度与 115 云下载' }).waitFor()
+    const submitted = calls.length
+    await textbox.fill(urls[101])
+    await page.getByRole('button', { name: '提交', exact: true }).click()
+    await page.getByRole('alert').filter({ hasText: '本次未提交' }).waitFor()
+    assert.equal(await textbox.inputValue(), '')
+    assert.equal(calls.length, submitted, '未确认的混批项不能换单条编号重投')
+    await textbox.fill(urls[100])
     // 已加载的同一目录被另一页修改时，即使唯一候选也必须重新确认。
     targets['cloud-download'][0].targetCID = '988'
     targets['cloud-download'][0].targetPath = '/修改后的目标'

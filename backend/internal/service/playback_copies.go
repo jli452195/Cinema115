@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+func (s *PlaybackCache) relayExcluded(e PlaybackCacheEntry) bool {
+	return s.excludeRelay != nil && (s.excludeRelay(e.UID, e.File.ID, e.File.CID) || e.DirectoryID != "" && s.excludeRelay(e.UID, "", e.DirectoryID))
+}
+
 func (s *PlaybackCache) mappedSource(key string) string {
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
@@ -20,6 +24,9 @@ func (s *PlaybackCache) forgetSource(key string) {
 // A configuration is a credential handle, never the owner of a cloud file.
 // Changing handles requires revalidation using the target's own credentials.
 func (s *PlaybackCache) verifyReusableCopy(ctx context.Context, e PlaybackCacheEntry, selected *PlaybackCacheSelection) error {
+	if s.relayExcluded(e) {
+		return fmt.Errorf("中转临时文件不可用于播放")
+	}
 	if e.UID != selected.uid {
 		return fmt.Errorf("文件不属于当前目标 UID")
 	}
@@ -40,6 +47,9 @@ func (s *PlaybackCache) verifyReusableCopy(ctx context.Context, e PlaybackCacheE
 
 // Atomically replace an upload intent with the verified UID/file record.
 func (s *PlaybackCache) storeReadyCopy(e PlaybackCacheEntry) (PlaybackCacheEntry, error) {
+	if s.relayExcluded(e) {
+		return e, fmt.Errorf("中转临时文件不能登记为播放副本")
+	}
 	key := DirectLinkKey("copy", e.UID, e.File.ID)
 	if e.UID == "" || e.File.ID == "" {
 		return e, fmt.Errorf("文件副本身份无效")

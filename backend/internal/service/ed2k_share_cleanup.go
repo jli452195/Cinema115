@@ -248,6 +248,26 @@ func (s *ED2KShareService) cleanupFlatED2KShareStaging(parent, ctx context.Conte
 				return finish("attention", "STRM 已生成，排除项缺少原离线目录")
 			}
 		}
+		// 部分发布时，被排除的中转仍可能向暂存目录写入，须等原交付终止。
+		if file.DeliveryPath == "relay" && !value.CleanupSafe {
+			if s.Relay == nil || file.RelayJobID == "" {
+				return finish("attention", "排除项中转身份未确认，保留暂存目录")
+			}
+			j, err := s.Relay.Get(ctx, file.RelayJobID)
+			if err != nil || j.Status == "queued" || j.Status == "running" {
+				next = earlierED2KShareCleanupCheck(next, time.Now().Add(3*time.Second))
+				continue
+			}
+			if verifiedRelayDelivery(j, "ed2k_share", item.ID, item.Size, account.ID, account.UID, staging.CID) && j.Name == item.Name {
+				file.File = relayShareFile(j)
+			} else if !relayCanRestart(j) {
+				return finish("attention", "排除项中转结果未确认，保留暂存目录")
+			}
+			value.CleanupSafe = true
+			if err := writeED2KSharePrivate(&item.Private, value); err != nil {
+				return err
+			}
+		}
 		if !value.CleanupSafe && time.Now().Before(value.Next) {
 			next = earlierED2KShareCleanupCheck(next, value.Next)
 			continue

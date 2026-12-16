@@ -14,7 +14,7 @@ func (s *EpisodeFillService) fillLog(id, level, format string, args ...any) {
 }
 
 func (s *EpisodeFillService) refreshFill(r *model.EpisodeFillRecord, paths []string) {
-	if library, ok := s.matcher.Library.(*EmbyService); ok && len(paths) > 0 {
+	if library, ok := s.matcher.Library.(interface{ queueMediaRefresh([]string, string) int }); ok && len(paths) > 0 {
 		if n := library.queueMediaRefresh(paths, r.LibraryScope); n > 0 {
 			s.fillLog(r.Job.ID, "INFO", "已将 %d 条映射路径加入 Emby 刷新队列", n)
 		}

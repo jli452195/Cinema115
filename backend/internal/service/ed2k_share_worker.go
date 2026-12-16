@@ -210,6 +210,13 @@ func (s *ED2KShareService) prepareED2KShare(parent, ctx context.Context, batch *
 				}
 				return dir.CID, nil
 			}
+			if file.DeliveryPath == "relay" || file.RelayJobID != "" {
+				cid, err := ensureTarget()
+				if err != nil {
+					return err
+				}
+				return s.advanceShareRelay(ctx, batch, account, claim, file, cid, name, beforeWrite, checkpoint)
+			}
 			return s.advanceFlatED2KShareFile(ctx, batch, account, parentCID, name, claim, file, &snapshot, ensureTarget, beforeWrite, checkpoint)
 		}
 	} else {
@@ -242,14 +249,14 @@ func (s *ED2KShareService) prepareED2KShare(parent, ctx context.Context, batch *
 			break
 		}
 		item := &batch.Items[i]
-		if item.Status != "queued" && item.Status != "waiting" {
+		if item.Status != "queued" && item.Status != "waiting" && item.Status != "downloading" {
 			continue
 		}
 		var fileState ed2kShareItemState
 		if err := readED2KSharePrivate(item.Private, &fileState); err != nil {
 			return err
 		}
-		if now.Before(fileState.Next) {
+		if now.Before(fileState.Next) && fileState.File.RelayJobID == "" {
 			continue
 		}
 		if err := s.prepareED2KShareItem(parent, batch, state, item, &fileState, advance); err != nil {
@@ -301,6 +308,10 @@ func (s *ED2KShareService) prepareED2KShareItem(parent context.Context, batch *m
 	switch {
 	case err == nil:
 		item.Status, item.Message = "ready", ""
+	case fileState.File.Stage == "relay_attention":
+		item.Status, item.Message = "attention", fileState.File.RelayMessage
+	case errors.Is(err, errED2KShareFilePending) && fileState.File.RelayJobID != "" && time.Now().Before(fileState.Deadline):
+		item.Status, item.Message, fileState.Next = "downloading", fileState.File.RelayMessage, time.Now().UTC().Add(3*time.Second)
 	case errors.Is(err, errED2KShareFilePending) && time.Now().Before(fileState.Deadline):
 		item.Status, item.Message, fileState.Next = "waiting", "正在等待 115 文件并核对内容", ed2kShareNext(err)
 	case errors.Is(err, errED2KShareFilePending):
@@ -315,10 +326,10 @@ func (s *ED2KShareService) scheduleED2KShare(ctx context.Context, batch *model.E
 	var next time.Time
 	failed, unfinished := false, false
 	for _, item := range batch.Items {
-		if item.Status == "failed" {
+		if item.Status == "failed" || item.Status == "attention" {
 			failed = true
 		}
-		if item.Status != "queued" && item.Status != "waiting" {
+		if item.Status != "queued" && item.Status != "waiting" && item.Status != "downloading" {
 			continue
 		}
 		var value ed2kShareItemState

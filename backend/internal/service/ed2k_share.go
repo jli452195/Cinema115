@@ -84,6 +84,7 @@ type ED2KShareState struct {
 }
 
 type ED2KShareService struct {
+	Relay            *ED2KRelayService
 	DownloadSettings *CloudDownloadSettings
 	store            ED2KShareStore
 	accounts         *P115Accounts
@@ -307,6 +308,16 @@ func (s *ED2KShareService) submit(ctx context.Context, input ED2KShareInput, exp
 	if err != nil {
 		return ED2KShareTask{}, fmt.Errorf("保存 ED2K 分享输出设置: %w", err)
 	}
+	// 新批次明确保存分流结果，旧记录缺省时继续走原来的直提恢复路径。
+	delivery := "direct"
+	if s.Relay.ShouldRelay() {
+		delivery = "relay"
+	}
+	for i := range items {
+		if err := writeED2KSharePrivate(&items[i].Private, ed2kShareItemState{File: ed2kShareFileState{DeliveryPath: delivery}}); err != nil {
+			return ED2KShareTask{}, err
+		}
+	}
 	var private json.RawMessage
 	if err := writeED2KSharePrivate(&private, ed2kShareBatchState{
 		CredentialScope: ed2kShareCredentialScope(account), Layout: ed2kShareFlatLayout, StagingParentCID: parentCID,
@@ -405,7 +416,7 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 		batch.Status = "preparing"
 		for i := range batch.Items {
 			item := &batch.Items[i]
-			if item.Status != "failed" {
+			if item.Status != "failed" && item.Status != "attention" {
 				continue
 			}
 			var state ed2kShareItemState
@@ -413,7 +424,22 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 				return ED2KShareTask{}, err
 			}
 			state.Next, state.Deadline = time.Time{}, time.Time{}
-			if state.File.Stage == ed2kShareFileFailed {
+			if state.File.DeliveryPath == "relay" && state.File.RelayJobID != "" {
+				if s.Relay == nil {
+					return ED2KShareTask{}, ErrED2KShareNotReady
+				}
+				job, err := s.Relay.Get(ctx, state.File.RelayJobID)
+				if err != nil {
+					return ED2KShareTask{}, err
+				}
+				if relayCanRestart(job) {
+					state.File = ed2kShareFileState{DeliveryPath: "relay", RelayAttempt: state.File.RelayAttempt + 1}
+				} else if job.Status == "attention" {
+					if _, err := s.Relay.Retry(ctx, job.ID); err != nil {
+						return ED2KShareTask{}, err
+					}
+				}
+			} else if state.File.Stage == ed2kShareFileFailed {
 				state.File.Stage = ed2kShareFileRetry
 			}
 			if err := writeED2KSharePrivate(&item.Private, state); err != nil {
@@ -447,7 +473,7 @@ func ed2kShareTaskView(batch model.ED2KShareBatch, detail bool) ED2KShareTask {
 		switch item.Status {
 		case "ready":
 			view.ReadyCount++
-		case "failed":
+		case "failed", "attention":
 			view.FailedCount++
 		case "excluded":
 			view.ExcludedCount++

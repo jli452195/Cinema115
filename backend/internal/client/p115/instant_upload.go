@@ -28,6 +28,14 @@ const MaxInstantRangeBytes int64 = 8 << 20
 
 var ErrInstantUnsupported = errors.New("115 要求普通上传，此文件未秒传；已停止，不上传整部视频")
 var ErrInstantUncertain = errors.New("秒传结果未确认，请先检查目标目录，避免重复提交")
+var ErrInstantNotSubmitted = errors.New("秒传尚未写入")
+
+// 保留底层错误类型和原有脱敏文案，同时标记本次失败确定未产生文件。
+type instantNotSubmitted struct{ error }
+
+func (e instantNotSubmitted) Unwrap() error        { return e.error }
+func (e instantNotSubmitted) Is(target error) bool { return target == ErrInstantNotSubmitted }
+
 var ErrPlaybackRangeUnavailable = errors.New("缺少本次校验片段，已知副本及源文件暂不可读；资料已保留，请恢复来源后重试")
 var instantHash = regexp.MustCompile(`^[0-9A-Fa-f]{40}$`)
 var instantPickCode = regexp.MustCompile(`^[a-zA-Z0-9]{6,64}$`)
@@ -74,7 +82,14 @@ func (c *ShareClient) instantUpload(ctx context.Context, info *DownloadInfo, cid
 	return c.instantUploadPrepared(ctx, info, cid, cookie, progress, requireEmpty, nil)
 }
 
-func (c *ShareClient) instantUploadPrepared(ctx context.Context, info *DownloadInfo, cid, cookie string, progress func(InstantProgress), requireEmpty bool, prepared *PlaybackUploadTicket) (*InstantUploadResult, error) {
+func (c *ShareClient) instantUploadPrepared(ctx context.Context, info *DownloadInfo, cid, cookie string, progress func(InstantProgress), requireEmpty bool, prepared *PlaybackUploadTicket) (_ *InstantUploadResult, resultErr error) {
+	// 只有真正进入写请求后才可能丢失回执。收到二次校验挑战时尚未完成写入。
+	submitted := false
+	defer func() {
+		if resultErr != nil && !submitted {
+			resultErr = instantNotSubmitted{resultErr}
+		}
+	}()
 	if err := ValidateInstantSource(info); err != nil {
 		return nil, err
 	}
@@ -152,8 +167,19 @@ func (c *ShareClient) instantUploadPrepared(ctx context.Context, info *DownloadI
 			defer stop()
 		}
 		report("init", 0)
-		raw, err = c.instantRequest(ctx, http.MethodPost, "https://uplb.115.com/4.0/initupload.php?k_ec="+url.QueryEscape(token), cookie, body)
+		raw, err = c.instantRequestChecked(ctx, http.MethodPost, "https://uplb.115.com/4.0/initupload.php?k_ec="+url.QueryEscape(token), cookie, body, func() error {
+			if info.CheckInstantAuthorization != nil {
+				if e := info.CheckInstantAuthorization(); e != nil {
+					return e
+				}
+			}
+			submitted = true
+			return nil
+		})
 		if err != nil {
+			if !submitted {
+				return nil, err
+			}
 			var deferred *CloudRequestDeferredError
 			if errors.As(err, &deferred) {
 				return nil, err
@@ -197,6 +223,12 @@ func (c *ShareClient) instantUploadPrepared(ctx context.Context, info *DownloadI
 		case "1":
 			return nil, instantFailure(stage, "115 要求普通上传，未执行整文件上传（"+instantResponseCodes(decoded)+"）", ErrInstantUnsupported)
 		case "7":
+			submitted = false
+			if info.CheckInstantAuthorization != nil {
+				if err := info.CheckInstantAuthorization(); err != nil {
+					return nil, err
+				}
+			}
 			if attempt != 0 || response.SignKey == "" || len(response.SignKey) > 256 {
 				return nil, instantFailure(stage, "115 返回 status=7，但重复要求二次校验或校验凭据无效", nil)
 			}
@@ -262,6 +294,10 @@ func instantPayload(input url.Values, timestamp int64) ([]byte, string, error) {
 }
 
 func (c *ShareClient) instantRequest(ctx context.Context, method, endpoint, cookie string, body []byte) ([]byte, error) {
+	return c.instantRequestChecked(ctx, method, endpoint, cookie, body, nil)
+}
+
+func (c *ShareClient) instantRequestChecked(ctx context.Context, method, endpoint, cookie string, body []byte, beforeSend func() error) ([]byte, error) {
 	ctx = withBudgetStage(ctx, "instant_upload")
 	if err := WaitRequestBudget(ctx, cookie); err != nil {
 		return nil, err
@@ -286,6 +322,11 @@ func (c *ShareClient) instantRequest(ctx context.Context, method, endpoint, cook
 		return nil, err
 	}
 	defer lease.release()
+	if beforeSend != nil {
+		if err := beforeSend(); err != nil {
+			return nil, err
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

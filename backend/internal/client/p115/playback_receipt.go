@@ -77,6 +77,11 @@ func completePlaybackReceipt(info *DownloadInfo, cid string, result *InstantUplo
 	return f, got.URL, nil
 }
 
+// RelayFileInfo 直接核对指定文件的真实父目录与身份，不使用播放缓存。
+func (c *ShareClient) RelayFileInfo(ctx context.Context, id, cookie string) (DrivePlaybackFile, error) {
+	return c.playbackFileInfo(ctx, id, cookie)
+}
+
 func (c *ShareClient) playbackFileInfo(ctx context.Context, id, cookie string) (DrivePlaybackFile, error) {
 	if !validDriveID(id, false) {
 		return DrivePlaybackFile{}, completionFailure("目标文件 ID 无效")

@@ -10,6 +10,7 @@ import (
 )
 
 type messageBatch struct {
+	CloudRelayIndexes   []int  `json:"cloudRelayIndexes,omitempty"`
 	ImportScope         string `json:"importScope,omitempty"`
 	cloudExecution      service.CloudDownloadBatchExecution
 	shareExecution      service.ShareLinkTransferExecution

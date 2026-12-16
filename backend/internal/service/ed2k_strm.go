@@ -63,6 +63,7 @@ type ed2kRequestGate interface {
 
 // ED2KSTRMService 独立管理资源与可恢复缓存；读接口不提交离线任务。
 type ED2KSTRMService struct {
+	Relay     *ED2KRelayService
 	Store     ED2KSTRMStore
 	Accounts  *P115Accounts
 	Client    ED2KSTRMClient
@@ -274,9 +275,32 @@ func (s *ED2KSTRMService) requestLocked(ctx context.Context, hash string, size i
 }
 
 func (s *ED2KSTRMService) requestResourceLocked(ctx context.Context, key string, v model.ED2KSTRMResource, a P115Account, check bool) (model.ED2KSTRMResource, error) {
+	if err := s.reconcileRelayIntent(ctx, &v); err != nil {
+		return v, err
+	}
 	// 仅显式操作允许接受同一账号的新凭据；已经执行的未知写入仍只核对原结果。
 	v.AccountRevision, v.CredentialScope = a.Revision, ed2kCredentialScope(a)
-	if v.Stage != "submit_pending" && v.Stage != "upload_pending" && v.Stage != "waiting" {
+	if v.Stage == "relay_submit" && check {
+		return v, nil
+	}
+	if v.RelayJobID != "" && !check {
+		if s.Relay == nil {
+			return v, generationInputError("中转服务尚未就绪")
+		}
+		j, err := s.Relay.Get(ctx, v.RelayJobID)
+		if err != nil {
+			return v, err
+		}
+		if relayCanRestart(j) || j.Status == "completed" && v.Stage != "relay_wait" {
+			v.RelayAttempt++
+			v.RelayJobID, v.Stage = "", "locate"
+		} else if j.Status == "attention" {
+			if _, err := s.Relay.Retry(ctx, j.ID); err != nil {
+				return v, err
+			}
+		}
+	}
+	if v.Stage != "relay_submit" && v.Stage != "relay_wait" && v.Stage != "submit_pending" && v.Stage != "upload_pending" && v.Stage != "waiting" {
 		if check {
 			v.Stage = "check"
 		} else {
@@ -300,7 +324,23 @@ func (s *ED2KSTRMService) requestResourceLocked(ctx context.Context, key string,
 	v.Status, v.Message, v.Attempts = "queued", "已安排检查缓存", 0
 	v.NextRunAt = time.Time{}
 	v.UpdatedAt = time.Now().UTC()
-	if err := s.Store.SaveED2KSTRMResource(ctx, v); err != nil {
+	var resume []model.ED2KSTRMTask
+	if !check && v.SHA1 == "" && (v.RelayAttempt > 0 || v.Stage == "relay_wait") {
+		for _, task := range s.tasks {
+			if task.Hash == v.Hash && task.Size == v.Size && task.Status == "failed" && task.Message == ed2kExportMissingMaterial {
+				task.Status, task.Message, task.UpdatedAt = "waiting", "等待首次文件资料核验", v.UpdatedAt
+				resume = append(resume, task)
+			}
+		}
+	}
+	if len(resume) > 0 {
+		if err := s.Store.SaveED2KSTRMResume(ctx, []model.ED2KSTRMResource{v}, resume); err != nil {
+			return v, err
+		}
+		for _, task := range resume {
+			s.tasks[task.ID] = task
+		}
+	} else if err := s.Store.SaveED2KSTRMResource(ctx, v); err != nil {
 		return v, err
 	}
 	s.resources[key] = v
@@ -472,6 +512,9 @@ func (s *ED2KSTRMService) advance(ctx context.Context, v *model.ED2KSTRMResource
 	if err != nil {
 		return ed2kStepFailure("校验主账号", err)
 	}
+	if v.Stage == "relay_submit" || v.Stage == "relay_wait" {
+		return s.advanceSTRMRelay(ctx, v, a)
+	}
 	if v.Stage == "waiting" || v.Stage == "submit_pending" {
 		return s.observe(ctx, v, a)
 	}
@@ -525,6 +568,13 @@ func (s *ED2KSTRMService) advance(ctx context.Context, v *model.ED2KSTRMResource
 			}
 			return nil
 		}
+	}
+	if s.Relay.ShouldRelay() {
+		v.Stage, v.Status, v.Message = "relay_submit", "downloading", "等待提交中转"
+		if err := s.save(ctx, *v); err != nil {
+			return err
+		}
+		return s.advanceSTRMRelay(ctx, v, a)
 	}
 	// 提交意图先落盘，重启或回执丢失后只查询原任务，不再次调用手动重提入口。
 	v.Stage, v.Status, v.Message = "submit_pending", "downloading", "正在提交 ED2K 云下载"

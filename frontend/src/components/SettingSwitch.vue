@@ -2,16 +2,29 @@
 import { useId } from 'vue'
 
 const value = defineModel<boolean>({ required: true })
-defineProps<{ label: string; description?: string; disabled?: boolean; trailing?: boolean }>()
+const props = defineProps<{ label: string; description?: string; describedBy?: string; disabled?: boolean; busy?: boolean; trailing?: boolean; hideLabel?: boolean; deferred?: boolean }>()
 const descriptionID = useId()
+
+// 需服务端确认的开关仅发出变更意图，避免失败后原生勾选状态与已保存值不符。
+function requestChange(event: MouseEvent) {
+  if (props.busy) {
+    event.preventDefault()
+    return
+  }
+  if (!props.deferred) return
+  event.preventDefault()
+  value.value = !value.value
+}
 </script>
 
 <template>
   <div>
     <label class="setting-switch" :class="{ 'is-trailing': trailing }">
-      <input v-model="value" :disabled="disabled" type="checkbox" role="switch" :aria-label="label" :aria-describedby="description ? descriptionID : undefined" class="peer sr-only" />
+      <input v-model="value" :disabled="disabled" type="checkbox" role="switch" :aria-label="label"
+        :aria-disabled="busy || undefined" :aria-busy="busy || undefined" :aria-describedby="description ? descriptionID : describedBy"
+        class="peer sr-only" @click="requestChange" />
       <span class="setting-switch-track" aria-hidden="true"></span>
-      <span class="min-w-0"><span class="setting-switch-label">{{ label }}</span><span v-if="description" :id="descriptionID" class="setting-switch-description">{{ description }}</span></span>
+      <span v-if="!hideLabel || description" class="min-w-0"><span v-if="!hideLabel" class="setting-switch-label">{{ label }}</span><span v-if="description" :id="descriptionID" class="setting-switch-description">{{ description }}</span></span>
     </label>
     <slot />
   </div>
@@ -28,7 +41,8 @@ const descriptionID = useId()
 .setting-switch input:focus-visible + .setting-switch-track { outline: 2px solid rgb(var(--focus)); outline-offset: 3px; }
 /* 原生禁用状态同时覆盖外层 fieldset，避免仅依赖组件属性。 */
 .setting-switch:has(input:disabled) { cursor: not-allowed; }
-.setting-switch input:disabled + .setting-switch-track { opacity: .5; }
+.setting-switch:has(input[aria-busy=true]) { cursor: progress; }
+.setting-switch input:is(:disabled, [aria-busy=true]) + .setting-switch-track { opacity: .5; }
 .setting-switch-label { font-size: 14px; font-weight: 500; line-height: 20px; color: rgb(var(--content-primary)); overflow-wrap: anywhere; }
 .setting-switch-description { display: block; margin-top: 4px; font-size: 12px; line-height: 24px; color: rgb(var(--content-secondary)); overflow-wrap: anywhere; }
 @media (max-width: 639px) { .setting-switch { min-height: 44px; } }

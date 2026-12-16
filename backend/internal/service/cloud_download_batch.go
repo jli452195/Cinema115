@@ -14,6 +14,8 @@ import (
 const CloudDownloadBatchSize = 100
 
 type CloudDownloadBatchEvent struct {
+	Relayed          bool   `json:"relayed,omitempty"`
+	RelayJobID       string `json:"relayJobId,omitempty"`
 	Type             string `json:"type"`
 	Index            int    `json:"index"`
 	Total            int    `json:"total"`
@@ -30,18 +32,43 @@ type CloudDownloadBatchExecution interface {
 }
 
 type cloudDownloadBatch struct {
-	service   *CloudDownloadService
-	targetCID string
-	account   P115Account
-	urls      []string
-	resources []p115.CloudResource
+	relay                          *ED2KRelayService
+	key, targetPath, initialPolicy string
+	service                        *CloudDownloadService
+	targetCID                      string
+	account                        P115Account
+	urls                           []string
+	resources                      []p115.CloudResource
 }
 
 func (s *CloudDownloadService) PrepareBatch(config CloudDownloadConfig, urls []string) (CloudDownloadBatchExecution, error) {
-	return s.prepareBatch(config, urls, "")
+	return s.PrepareBatchWithKey(config, urls, "")
 }
 
-func (s *CloudDownloadService) prepareBatch(config CloudDownloadConfig, urls []string, expectedScope string) (CloudDownloadBatchExecution, error) {
+func (s *CloudDownloadService) PrepareBatchWithKey(config CloudDownloadConfig, urls []string, key string) (CloudDownloadBatchExecution, error) {
+	batch, err := s.prepareBatch(config, urls, "")
+	if err != nil {
+		return nil, err
+	}
+	if s.Relay != nil {
+		if key == "" {
+			key, err = organizeToken()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(key) > 480 {
+			return nil, generationInputError("批次编号过长")
+		}
+		batch.key = key
+		if mode, relay := s.Relay.relayPolicy(); relay {
+			batch.relay, batch.initialPolicy = s.Relay, mode
+		}
+	}
+	return batch, nil
+}
+
+func (s *CloudDownloadService) prepareBatch(config CloudDownloadConfig, urls []string, expectedScope string) (*cloudDownloadBatch, error) {
 	if len(urls) == 0 {
 		return nil, generationInputError("请至少选择一条云下载链接")
 	}
@@ -52,7 +79,7 @@ func (s *CloudDownloadService) prepareBatch(config CloudDownloadConfig, urls []s
 	if expectedScope != "" && expectedScope != ed2kCredentialScope(account) {
 		return nil, ErrCloudTargetChanged
 	}
-	batch := &cloudDownloadBatch{service: s, targetCID: strings.TrimSpace(config.TargetCID), account: account, urls: make([]string, 0, len(urls)), resources: make([]p115.CloudResource, 0, len(urls))}
+	batch := &cloudDownloadBatch{targetPath: strings.TrimSpace(config.TargetPath), service: s, targetCID: strings.TrimSpace(config.TargetCID), account: account, urls: make([]string, 0, len(urls)), resources: make([]p115.CloudResource, 0, len(urls))}
 	seen := make(map[p115.CloudResource]bool, len(urls))
 	// 整批在写入前验证。拒绝重复输入以保留原链接与回执索引的对应关系。
 	for i, raw := range urls {
@@ -110,6 +137,61 @@ func (b *cloudDownloadBatch) SubmitChunk(ctx context.Context, start int) ([]Clou
 	ctx, cancel := context.WithTimeout(ctx, CloudDownloadTimeout)
 	defer cancel()
 	end := min(start+CloudDownloadBatchSize, len(b.urls))
+	if b.relay == nil && b.key == "" {
+		return b.submitDirectChunk(ctx, start, end)
+	}
+	// 保留直提分组，回执再按原始索引合并，不能用上游返回顺序推断对应关系。
+	out := make([]CloudDownloadBatchEvent, end-start)
+	direct := *b
+	direct.urls, direct.resources = nil, nil
+	var indexes []int
+	for i := start; i < end; i++ {
+		event := &out[i-start]
+		*event = CloudDownloadBatchEvent{Type: "result", Index: i, Total: len(b.urls)}
+		prev, err := b.service.Relay.existingCloud(ctx, fmt.Sprintf("%s:%d", b.key, i), b.urls[i], b.account, b.targetCID)
+		if err != nil {
+			event.Error, event.OutcomeUncertain = CloudDownloadErrorMessage(err), CloudDownloadUncertain(err)
+			continue
+		}
+		if prev != nil {
+			event.Accepted, event.Relayed, event.RelayJobID = true, true, prev.ID
+			continue
+		}
+		if b.relay == nil || !CanRelayED2K(b.urls[i]) {
+			if err := b.service.checkDirectRelay(ctx, b.account, b.targetCID, b.urls[i], b.resources[i]); err != nil {
+				event.Error = CloudDownloadErrorMessage(err)
+				continue
+			}
+			indexes = append(indexes, i)
+			direct.urls = append(direct.urls, b.urls[i])
+			direct.resources = append(direct.resources, b.resources[i])
+			continue
+		}
+		j, err := b.submitRelay(ctx, i)
+		if err != nil {
+			event.OutcomeUncertain = CloudDownloadUncertain(err)
+			event.Error = "中转入队失败，请核对账号、目录和请求编号"
+			continue
+		}
+		event.Accepted, event.Relayed, event.RelayJobID = true, true, j
+	}
+	if len(indexes) == 0 {
+		return out, false
+	}
+	results, stop := direct.submitDirectChunk(ctx, 0, len(indexes))
+	for k, result := range results {
+		result.Index, result.Total = indexes[k], len(b.urls)
+		out[result.Index-start] = result
+	}
+	return out, stop
+}
+
+func (b *cloudDownloadBatch) submitRelay(ctx context.Context, i int) (string, error) {
+	j, err := b.relay.Submit(ctx, ED2KRelayInput{InitialPolicy: b.initialPolicy, SourceModule: "cloud_download", RequestKey: fmt.Sprintf("%s:%d", b.key, i), RawURL: b.urls[i], PrimaryAccountID: b.account.ID, PrimaryRevision: b.account.Revision, PrimaryTargetCID: b.targetCID, PrimaryTargetPath: b.targetPath})
+	return j.ID, err
+}
+
+func (b *cloudDownloadBatch) submitDirectChunk(ctx context.Context, start, end int) ([]CloudDownloadBatchEvent, bool) {
 	resources := b.resources[start:end]
 	events := make([]CloudDownloadBatchEvent, len(resources))
 	for i := range events {
@@ -120,6 +202,11 @@ func (b *cloudDownloadBatch) SubmitChunk(ctx context.Context, start int) ([]Clou
 		return reportCloudChunkError(events, err)
 	}
 	defer release()
+	for i, resource := range resources {
+		if err := b.service.checkDirectRelay(ctx, b.account, b.targetCID, b.urls[start+i], resource); err != nil {
+			return reportCloudChunkError(events, err)
+		}
+	}
 	if len(resources) == 1 {
 		if err := b.service.addDirectURL(ctx, b.account.Cookie, b.urls[start], b.targetCID); err != nil {
 			return reportCloudChunkError(events, err)
@@ -212,4 +299,29 @@ func cloudChunkReceiptIndex(resources []p115.CloudResource, receipt p115.CloudUR
 		match = i
 	}
 	return match
+}
+
+// 仅将中转项的原始序号交给 Bot 写前保存，不保留链接或凭据。
+func (b *cloudDownloadBatch) RelayIndexes(start, end int) []int {
+	var indexes []int
+	if b.relay != nil {
+		for i := start; i < end; i++ {
+			if CanRelayED2K(b.urls[i]) {
+				indexes = append(indexes, i)
+			}
+		}
+	}
+	return indexes
+}
+
+// 重启只查询本地已入队的回执，绝不替丢失凭据快照的批次发起新写入。
+func (s *CloudDownloadService) CloudRelayReceipt(ctx context.Context, cfg CloudDownloadConfig, key string, index int) string {
+	if s.Relay == nil {
+		return ""
+	}
+	j, err := s.Relay.store.ED2KRelayByRequest(ctx, DirectLinkKey("ed2k-relay", fmt.Sprintf("%s:%d", key, index)))
+	if err != nil || j.SourceModule != "cloud_download" || j.PrimaryAccountID != cfg.AccountID || j.PrimaryTargetCID != cfg.TargetCID || j.PrimaryTargetPath != cfg.TargetPath {
+		return ""
+	}
+	return j.ID
 }

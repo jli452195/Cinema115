@@ -17,6 +17,8 @@ var ErrAccountChanged = errors.New("账号配置已发生变化，请刷新后�
 var ErrAccountInput = errors.New("账号配置无效")
 
 type P115Account struct {
+	// 清除凭据或更换身份时推进，防止重新登录同一 UID 后恢复旧中转授权。
+	RelayEpoch        uint64            `json:"relayEpoch,omitempty"`
 	Summary           model.P115Summary `json:"summary"`
 	LoginClient       string            `json:"loginClient,omitempty"`
 	OwnerUserID       string            `json:"ownerUserId"`
@@ -275,6 +277,9 @@ func (s *P115Accounts) updateWithSummary(id string, revision uint64, name string
 			}
 			if *cookie == "" || changed {
 				a.PlaybackParentCID = ""
+				if !a.Primary {
+					a.RelayEpoch = a.Revision
+				}
 			}
 			if changed && !a.Primary {
 				a.PlaybackParentCID = preparedCID

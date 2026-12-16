@@ -86,6 +86,9 @@ func (c *ShareClient) findPlaybackSHA1(ctx context.Context, hash, cookie string,
 		return nil, fmt.Errorf("SHA1 专用查询响应无效")
 	}
 	d := response.Data
+	if c.ExcludeRelayFile != nil && c.ExcludeRelayFile(CookieUserID(cookie), d.ID.String(), d.CID.String()) {
+		return nil, nil
+	}
 	size, err := d.Size.Int64()
 	if err != nil || size <= 0 || !validDriveID(d.ID.String(), false) || !validDriveID(d.CID.String(), true) || !instantPickCode.MatchString(d.PC) {
 		return nil, fmt.Errorf("SHA1 专用查询缺少有效文件标识")

@@ -18,14 +18,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    else if(p==='/api/admin/p115/accounts') data={accounts:[{id:'main',name:'主账号',primary:true,configured:true,revision:1},...pool]}
    else if(p==='/api/admin/member-playback/accounts') data={accounts:pool}
    else if(p==='/api/admin/member-playback/pool') {
-    if(req.method()==='POST'){writes.push(req.postDataJSON());if(failSave){status=422;data={error:'保存失败，设置未修改'}}else {settings=req.postDataJSON();data={settings}}}
+    if(req.method()==='POST'){writes.push(req.postDataJSON());if(failSave){status=422;data={error:'保存失败，设置未修改'}}else {Object.assign(settings,req.postDataJSON());data={settings}}}
     else {reads++;if(failRead){status=502;data={error:'模拟刷新失败'}}else data={settings,accounts:pool}}
    }
    else if(p==='/api/admin/member-playback/pool/pool'){modeWrites.push(req.postDataJSON());if(failMode){status=500;data={error:'模式保存失败'}}else {pool[0].pool.mode=req.postDataJSON().mode;data={accounts:pool}}}
    else if(p==='/api/admin/member-playback/pool/pool/check'){checkWrites.push(p);pool[0].pool.state=checkState;data={accounts:pool}}
    await route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)})
   })
-  await page.goto('http://127.0.0.1:5173/helper115#pool')
+  await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173')+'/helper115#pool')
   await page.getByText('播放名额已满').waitFor()
   const card=page.getByRole('article',{name:'小号 A',exact:true})
   async function action(name) {
@@ -39,7 +39,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await page.getByRole('button',{name:'调度设置',exact:true}).click()
   await page.getByLabel('每个账号最大播放名额',{exact:true}).fill('2')
   const before=reads
+  settings.ed2kRelayMode='pool_only'
   await page.waitForTimeout(10500)
+  assert.equal(await inputValue(page.getByRole('combobox',{name:'ED2K 离线中转策略'})),'pool_only')
   assert.ok(reads>before,'pool was not refreshed')
   assert.equal(await inputValue(page.getByLabel('每个账号最大播放名额',{exact:true})),'2','polling overwrote unsaved settings')
   assert.equal(await advanced.getAttribute('aria-expanded'),'false')
@@ -60,6 +62,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await page.getByRole('button',{name:'保存',exact:true}).click()
   await page.getByText('池设置已保存',{exact:true}).waitFor()
   assert.equal(writes.at(-1).maxSessions,2)
+  assert(writes.every(body=>!Object.hasOwn(body,'ed2kRelayMode')),'仅修改名额时不能写回策略')
+  assert.equal(settings.ed2kRelayMode,'pool_only')
   assert.equal(writes.at(-1).notificationBotId,'bot','调度设置保存须保留原通知分配')
   await card.getByText('超过当前上限，已有会话保留',{exact:true}).waitFor()
   await page.getByRole('button',{name:'调度设置',exact:true}).click()
@@ -144,6 +148,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   pool.splice(0,pool.length)
   await page.getByRole('button',{name:'刷新状态',exact:true}).click()
   await page.getByText('共享池还没有小号',{exact:true}).waitFor()
+  await page.getByText(/当前 ED2K 中转仅使用小号池/).waitFor()
+  await page.getByRole('button',{name:'调度设置',exact:true}).click()
+  await scheduling.waitFor()
+  await page.getByRole('button',{name:'关闭调度设置',exact:true}).click()
+  await scheduling.waitFor({state:'detached'})
   assert(await page.getByRole('button',{name:'添加共享小号',exact:true}).isEnabled())
   assert.equal(checkWrites.length,1,'passive refresh must not probe 115')
   assert.deepEqual(errors,[])

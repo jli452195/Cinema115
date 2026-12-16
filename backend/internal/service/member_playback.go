@@ -61,29 +61,35 @@ type MemberPlaybackService struct {
 	PoolNotifier         PoolNotifier // wired before workers start
 	ValidatePoolNotifier func(string) error
 	PoolRequests         p115.RequestBudget
-	Cache                *PlaybackCache // wired before serving
-	db                   *storage.Store
-	accounts             *P115Accounts
-	emby                 *EmbyService
-	drive                memberDriveClient
-	checker              memberCookieChecker
-	qr                   memberQRClient
-	gate                 chan struct{}
-	wake                 chan struct{}
-	healthWake           chan struct{}
-	mu                   sync.RWMutex
-	records              map[string]model.MemberPlayback
-	settings             model.MemberPlaybackSettings
-	sessions             map[string]memberQRSession // guarded by gate, bounded and expires
-	NewEmby              func(string, string) memberEmbyClient
-	ProxyStatus          func() EmbyProxyStatus // wired once before HTTP starts
-	ClearDirectLinks     func()                 // wired once before HTTP starts
-	driveHealthMu        sync.Mutex
-	driveHealth          map[string]driveHealthEntry
-	driveHealthGate      chan struct{}
-	driveHealthEpoch     uint64
-	driveProbeMu         sync.Mutex
-	driveProbes          map[[32]byte]*mediaDriveProbe
+	PoolSummaryClient    interface {
+		QuerySummary(context.Context, string, string) (model.P115Summary, bool, error)
+	}
+	RelayQuotaClient interface {
+		OfflineQuota(context.Context, string) (p115.CloudOfflineQuota, error)
+	}
+	Cache            *PlaybackCache // wired before serving
+	db               *storage.Store
+	accounts         *P115Accounts
+	emby             *EmbyService
+	drive            memberDriveClient
+	checker          memberCookieChecker
+	qr               memberQRClient
+	gate             chan struct{}
+	wake             chan struct{}
+	healthWake       chan struct{}
+	mu               sync.RWMutex
+	records          map[string]model.MemberPlayback
+	settings         model.MemberPlaybackSettings
+	sessions         map[string]memberQRSession // guarded by gate, bounded and expires
+	NewEmby          func(string, string) memberEmbyClient
+	ProxyStatus      func() EmbyProxyStatus // wired once before HTTP starts
+	ClearDirectLinks func()                 // wired once before HTTP starts
+	driveHealthMu    sync.Mutex
+	driveHealth      map[string]driveHealthEntry
+	driveHealthGate  chan struct{}
+	driveHealthEpoch uint64
+	driveProbeMu     sync.Mutex
+	driveProbes      map[[32]byte]*mediaDriveProbe
 }
 
 func NewMemberPlayback(ctx context.Context, db *storage.Store, accounts *P115Accounts, server *EmbyService, drive memberDriveClient, checker memberCookieChecker, qr memberQRClient) (*MemberPlaybackService, error) {

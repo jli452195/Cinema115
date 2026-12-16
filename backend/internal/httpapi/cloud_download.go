@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/service"
+	"strm115/backend/internal/storage"
 )
 
 type cloudDownloadSelection struct {
@@ -176,7 +177,8 @@ func RegisterCloudDownload(admin *gin.RouterGroup, accounts *service.P115Account
 	group.POST("/tasks", func(c *gin.Context) {
 		var input struct {
 			cloudDownloadSelection
-			URL string `json:"url"`
+			URL       string `json:"url"`
+			RequestID string `json:"requestId"`
 		}
 		if err := c.ShouldBindJSON(&input); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "云下载链接参数无效"})
@@ -186,7 +188,7 @@ func RegisterCloudDownload(admin *gin.RouterGroup, accounts *service.P115Account
 		if !ok {
 			return
 		}
-		err := downloads.Submit(c.Request.Context(), config, input.URL)
+		job, err := downloads.SubmitWithKey(c.Request.Context(), config, input.URL, input.RequestID)
 		if err != nil {
 			status := http.StatusBadGateway
 			var upstream *p115.HTTPError
@@ -195,7 +197,7 @@ func RegisterCloudDownload(admin *gin.RouterGroup, accounts *service.P115Account
 			case errors.As(err, &accountErr):
 				cloudDownloadTargetConflict(c, accountErr)
 				return
-			case errors.Is(err, service.ErrCloudTaskBusy):
+			case errors.Is(err, service.ErrCloudTaskBusy), errors.Is(err, storage.ErrED2KRelayConflict), errors.Is(err, service.ErrAccountChanged):
 				status = http.StatusConflict
 			case errors.Is(err, p115.ErrCloudInput), errors.Is(err, service.ErrGenerationInput), errors.Is(err, service.ErrAccountInput):
 				status = http.StatusBadRequest
@@ -209,13 +211,18 @@ func RegisterCloudDownload(admin *gin.RouterGroup, accounts *service.P115Account
 			c.JSON(status, gin.H{"accepted": false, "error": service.CloudDownloadErrorMessage(err), "outcomeUncertain": service.CloudDownloadUncertain(err)})
 			return
 		}
+		if job != nil {
+			c.JSON(http.StatusAccepted, gin.H{"accepted": true, "queued": true, "relayed": true, "relayJobId": job.ID, "job": job})
+			return
+		}
 		c.JSON(http.StatusAccepted, gin.H{"accepted": true})
 	})
 
 	group.POST("/tasks/batch", func(c *gin.Context) {
 		var input struct {
 			cloudDownloadSelection
-			URLs []string `json:"urls"`
+			URLs      []string `json:"urls"`
+			RequestID string   `json:"requestId"`
 		}
 		if err := c.ShouldBindJSON(&input); err != nil {
 			var oversized *http.MaxBytesError
@@ -230,7 +237,11 @@ func RegisterCloudDownload(admin *gin.RouterGroup, accounts *service.P115Account
 		if !ok {
 			return
 		}
-		batch, err := downloads.PrepareBatch(config, input.URLs)
+		key := ""
+		if input.RequestID != "" {
+			key = "web-batch:" + input.RequestID
+		}
+		batch, err := downloads.PrepareBatchWithKey(config, input.URLs, key)
 		if err != nil {
 			var accountErr *service.CloudDownloadAccountError
 			if errors.As(err, &accountErr) {

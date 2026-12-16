@@ -120,6 +120,10 @@ func animePayload(m map[string]json.RawMessage) (map[string]json.RawMessage, err
 }
 
 func animeTaskID(m map[string]json.RawMessage, keys ...string) (string, error) {
+	return taskDriveID(m, false, keys...)
+}
+
+func taskDriveID(m map[string]json.RawMessage, allowRoot bool, keys ...string) (string, error) {
 	value := ""
 	for _, key := range keys {
 		raw, exists := m[key]
@@ -134,7 +138,7 @@ func animeTaskID(m map[string]json.RawMessage, keys ...string) (string, error) {
 			}
 			id = n.String()
 		}
-		if !validDriveID(id, false) || value != "" && value != id {
+		if !validDriveID(id, allowRoot) || value != "" && value != id {
 			return "", ErrAnimeOfflineResponse
 		}
 		value = id

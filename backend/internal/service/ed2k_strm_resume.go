@@ -61,6 +61,9 @@ func (s *ED2KSTRMService) ResumeCredentials(ctx context.Context) (int, error) {
 		if key == s.active || !ed2kCredentialPaused(v) || v.AccountID != a.ID || v.UID != a.UID {
 			continue
 		}
+		if err := s.reconcileRelayIntent(ctx, &v); err != nil {
+			return 0, err
+		}
 		v.AccountRevision, v.CredentialScope = a.Revision, scope
 		v.Status, v.Message, v.Attempts = "queued", "已确认原主账号，等待继续缓存任务", 0
 		v.NextRunAt = time.Time{}

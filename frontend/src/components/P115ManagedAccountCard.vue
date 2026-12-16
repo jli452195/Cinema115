@@ -10,10 +10,11 @@ import P115QRDialog from './P115QRDialog.vue'
 import P115DirectoryDialog from './P115DirectoryDialog.vue'
 import P115ActionDialog from './P115ActionDialog.vue'
 import P115Icon from './P115Icon.vue'
+import SettingSwitch from './SettingSwitch.vue'
 import { poolHealthLabel } from '../types/dynamicPool'
 
 const props = defineProps<{ account: P115Account; token: string; startLogin?: boolean; maxSessions?: number; sharedConfigs?: number; poolBusy?: boolean; poolWorking?: boolean; poolError?: string; poolNotice?: string }>()
-const emit = defineEmits<{ changed: []; loginStarted: []; interaction: [editing: boolean]; poolMode: [mode: string, revision: number]; poolCheck: [] }>()
+const emit = defineEmits<{ changed: []; loginStarted: []; interaction: [editing: boolean]; poolMode: [mode: string, revision: number]; poolCheck: []; poolRelay: [enabled: boolean] }>()
 const accountName = computed(() => props.account.primary ? '主账号' : props.account.name)
 const needsDirectory = computed(() => !props.account.primary && !props.account.playbackParentCid)
 const primaryCheck = ref<{ state: 'checking' | 'ready' | 'invalid' | 'unavailable'; at?: Date }>()
@@ -30,6 +31,9 @@ const poolHealth = computed(() => {
 })
 const space = computed(() => props.account.configured && props.account.summary?.spaceKnown ? spaceText(props.account.summary.remainingBytes) : '')
 const disabled = computed(() => busy.value || props.poolBusy)
+const quota = computed(() => props.account.ed2kRelayQuota)
+const relayHintID = useId()
+const cooling = computed(() => (quota.value?.coolingUntil || 0) > Date.now())
 const overCapacity = computed(() => props.maxSessions !== undefined && (props.account.pool?.sessions || 0) > props.maxSessions)
 const poolDisable = ref<number>()
 const confirmation = ref<'' | 'clear' | 'delete'>('')
@@ -38,6 +42,12 @@ const rename = ref<string>()
 const menu = ref<HTMLElement>(), menuTrigger = ref<HTMLButtonElement>()
 const menuID = useId(), uidCopied = ref(false)
 const login = ref(false), selecting = ref(false), busy = ref(false)
+const relayControl = ref<HTMLElement>()
+const relayDisabled = computed(() => busy.value || (!props.account.ed2kRelayEligible && !props.account.ed2kRelayEnabled))
+// 关闭失效账号的授权后，原生开关即将禁用。仅在焦点仍在本行开关上时移交。
+watch(relayDisabled, locked => {
+  if (locked && relayControl.value?.contains(document.activeElement)) menuTrigger.value?.focus({ preventScroll: true })
+})
 const error = ref(''), notice = ref('')
 const directorySnapshot = ref<{ id: string; revision: number }>()
 const lifecycle = new AbortController()
@@ -207,6 +217,15 @@ onBeforeUnmount(() => {
         <template v-if="account.uid && account.pool"><b :class="{ 'drive-alert':overCapacity }">{{ account.pool.sessions }}</b> / {{ maxSessions }}</template>
         <span v-else>—</span>
       </div>
+      <div ref="relayControl" class="account-relay">
+        <span class="mobile-label drive-note">ED2K 中转</span>
+        <SettingSwitch class="relay-control" hide-label trailing deferred :label="`允许「${accountName}」参与 ED2K 离线中转`"
+          :model-value="!!account.ed2kRelayEnabled" :disabled="relayDisabled"
+          :busy="poolBusy" :described-by="account.ed2kRelayEligible ? undefined : relayHintID"
+          @update:model-value="emit('poolRelay', $event)" />
+        <span v-if="quota?.known" class="drive-note tabular-nums" :class="{ 'drive-caution': cooling }" title="检测账号时更新离线配额">{{ cooling ? '冷却中' : `余量 ${(quota.surplus ?? 0).toLocaleString('zh-CN')}` }}</span>
+        <span v-if="!account.ed2kRelayEligible" :id="relayHintID" class="drive-note relay-hint">{{ account.ed2kRelayHint || '暂不可用' }}</span>
+      </div>
       <div class="account-tools">
         <template v-if="mode === 'enabled'">
           <button v-if="needsLogin" :disabled="disabled" class="drive-link" @click="openLogin()">{{ account.configured ? '重新登录' : '扫码登录' }}</button>
@@ -274,7 +293,13 @@ onBeforeUnmount(() => {
 .account-menu button:hover:not(:disabled),.account-menu button:focus-visible { background:rgb(var(--surface-hover)); }
 .account-menu button:disabled { opacity:.45; }
 .account-menu hr { margin:5px; border-color:rgb(var(--line-default)); }
-@container drive (max-width:660px){
+.account-relay { display:flex; flex-wrap:wrap; align-items:center; gap:3px 9px; overflow-wrap:anywhere; }
+.relay-hint { flex:1 1 78px; }
+@container drive (max-width:760px){
+  .account-relay { grid-column:1/-1; }
+  .account-relay .relay-control { order:1; }
+  .account-relay .relay-hint { order:2; flex-basis:100%; }
+  .account-relay .mobile-label { margin-right:auto; }
   .desktop-space { display:none; }
   .mobile-space,.mobile-label { display:inline; }
   .account-tools { grid-area:1/2; align-self:start; }

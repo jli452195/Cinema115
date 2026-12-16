@@ -56,6 +56,28 @@ func TestAccountSummaryFieldsAndFailures(t *testing.T) {
 	}
 }
 
+func TestAccountSummaryPoolBudget(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := NewAccountClient()
+	c.InfoURL = srv.URL
+	budget := &RequestBudget{}
+	ctx := WithBackgroundBudget(WithRequestBudget(context.Background(), budget))
+	for _, id := range []string{"first", "second"} {
+		if _, valid, err := c.QuerySummary(ctx, id, "UID=123_A"); err == nil || valid {
+			t.Fatal("限流时不应返回可保存的资料")
+		}
+	}
+	if calls.Load() != 1 || budget.CoolingUntil() <= time.Now().UnixMilli() {
+		t.Fatal("查询资料没有遵守共享池冷却")
+	}
+}
+
 func TestAccountSummaryCoalescesAndSeparatesCredentials(t *testing.T) {
 	var calls atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})

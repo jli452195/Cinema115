@@ -1,6 +1,7 @@
 import type { P115Account } from './p115Accounts'
 
 export interface DynamicPoolSettings {
+  ed2kRelayMode?: 'prefer_pool' | 'pool_only' | 'primary_only' | ''
   maxSessions: number
   maxAttempts: number
   budgetSeconds: number

@@ -18,6 +18,32 @@ func TestED2KTaskObservedRealDirectoryResult(t *testing.T) {
 	}
 }
 
+func TestED2KTaskDirectoryWithNormalizedName(t *testing.T) {
+	hash := strings.Repeat("a", 32)
+	// 实际单任务接口省略 wp_path_id，file_id 为离线目标目录，名称已移除空格。
+	for _, size := range []string{"123456", `"123456"`} {
+		raw := `{"state":true,"errcode":0,"info_hash":"` + hash + `","display_status":"finished","display_percent":100,"percentDone":100,"status":1,"size":` + size + `,"file_id":"42","name":"FilmPart1.mkv"}`
+		task, err := parseED2KTask([]byte(raw), hash)
+		if err != nil || task.State != "completed" || task.TargetCID != "" || task.ResultID != "42" || task.Name != "FilmPart1.mkv" || task.Size != 123456 {
+			t.Fatal("目录回执未保留名称和大小证据", err)
+		}
+	}
+}
+
+func TestED2KTaskRootTarget(t *testing.T) {
+	hash := strings.Repeat("b", 32)
+	for _, root := range []string{"0", `"0"`} {
+		raw := `{"state":true,"info_hash":"` + hash + `","wp_path_id":` + root + `,"file_id":"123","display_status":"finished","percentDone":100}`
+		observed, err := parseED2KTask([]byte(raw), hash)
+		if err != nil || observed.TargetCID != "0" || observed.ResultID != "123" || observed.State != "completed" {
+			t.Fatal(observed, err)
+		}
+		if _, err = parseED2KTask([]byte(strings.Replace(raw, `"123"`, root, 1)), hash); err == nil {
+			t.Fatal("根目录不能作为文件编号")
+		}
+	}
+}
+
 func TestED2KTaskRejectsAmbiguousIdentityAndProgress(t *testing.T) {
 	hash := strings.Repeat("a", 32)
 	for _, raw := range []string{

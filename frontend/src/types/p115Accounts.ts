@@ -1,4 +1,8 @@
 export interface P115Account {
+  ed2kRelayEnabled?: boolean
+  ed2kRelayEligible?: boolean
+  ed2kRelayHint?: string
+  ed2kRelayQuota?: { known?: boolean; surplus?: number; total?: number; checkedAt?: number; coolingUntil?: number }
   pool?: { state: string; mode: string; sessions: number; retryAt?: number; checkedAt?: number }
   summary?: { vip: '' | 'vip' | 'normal'; spaceKnown: boolean; remainingBytes: number; totalBytes?: number; checkedAt: string; loginCheckedAt?: string; loginState?: 'ready' | 'invalid' | 'unavailable' }
   loginClient?: string

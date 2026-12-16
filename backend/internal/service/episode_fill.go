@@ -162,6 +162,7 @@ type fillSnapshot struct {
 }
 
 type EpisodeFillService struct {
+	Relay          *ED2KRelayService
 	share115       *fillShareService
 	ED2KSTRM       *ED2KSTRMService
 	CloudDownloads *CloudDownloadService

@@ -18,6 +18,7 @@ const (
 
 // 只保留汇总所需的信息，完整的任务结果由相应业务模块记录。
 type textBatchResult struct {
+	Relayed       int      `json:"relayed,omitempty"`
 	Succeeded     int      `json:"succeeded"`
 	Failed        int      `json:"failed"`
 	Uncertain     int      `json:"uncertain,omitempty"`
@@ -148,7 +149,7 @@ func (b *Telegram) saveTextBatchProgress(state *telegramState, operation string)
 	}
 	if batch.Mode == "cloud" || batch.Next == len(batch.Items) || batch.Next%telegramTextBatchSize == 0 {
 		b.Logs.Append("Telegram", fmt.Sprintf("批次-%d", batch.UpdateID), operation, "INFO",
-			fmt.Sprintf("已处理 %d/%d 条，成功 %d 条，失败 %d 条，结果未确认 %d 条", batch.Next, len(batch.Items), result.Succeeded, result.Failed, result.Uncertain))
+			fmt.Sprintf("已处理 %d/%d 条，成功 %d 条，失败 %d 条，结果未确认 %d 条", batch.Next, len(batch.Items), result.Succeeded+result.Relayed, result.Failed, result.Uncertain))
 	}
 	return nil
 }
@@ -199,9 +200,15 @@ func (batch *messageBatch) formatSummary(title string, remaining int) string {
 	successLabel := "成功"
 	if batch.Mode == "cloud" {
 		successLabel = "已提交"
+		if result.Relayed > 0 {
+			successLabel = "直提成功"
+		}
 	}
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s\n%s %d 条，失败 %d 条", title, successLabel, result.Succeeded, result.Failed)
+	if result.Relayed > 0 {
+		fmt.Fprintf(&text, "，ED2K 已入队小号中转 %d 条，可在管理页查看进度", result.Relayed)
+	}
 	if result.Uncertain > 0 {
 		fmt.Fprintf(&text, "，提交结果未确认 %d 条", result.Uncertain)
 	}

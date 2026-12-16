@@ -207,7 +207,7 @@ func ParseCloudResource(raw string) (CloudResource, error) {
 }
 
 func (c *CloudClient) AddURL(ctx context.Context, cookie, rawURL, targetCID string) (json.RawMessage, error) {
-	raw, err := c.sendCloudURL(ctx, cookie, rawURL, targetCID)
+	raw, err := c.sendCloudURL(ctx, cookie, rawURL, targetCID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +216,21 @@ func (c *CloudClient) AddURL(ctx context.Context, cookie, rawURL, targetCID stri
 
 // SubmitURL 用于普通云下载，只核验提交接口本次返回的结果。
 func (c *CloudClient) SubmitURL(ctx context.Context, cookie, rawURL, targetCID string) error {
-	raw, err := c.sendCloudURL(ctx, cookie, rawURL, targetCID)
+	return c.SubmitURLWithCheck(ctx, cookie, rawURL, targetCID, nil)
+}
+
+// 提交前复核在全部排队等待之后执行，回调返回错误时尚未发出请求。
+func (c *CloudClient) SubmitURLWithCheck(ctx context.Context, cookie, rawURL, targetCID string, beforeSend func() error) error {
+	raw, err := c.sendCloudURL(ctx, cookie, rawURL, targetCID, beforeSend)
 	if err != nil {
 		return cloudSubmissionResponseError(err)
 	}
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return ErrCloudSubmissionUncertain
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "ed2k:") {
+		return classifyED2KReceipt(raw, rawURL, targetCID)
 	}
 	if cloudExplicitlyRejected(envelope) {
 		return cloudSubmissionRejection(envelope)
@@ -252,7 +260,7 @@ func (c *CloudClient) SubmitURL(ctx context.Context, cookie, rawURL, targetCID s
 	return ErrCloudSubmissionUncertain
 }
 
-func (c *CloudClient) sendCloudURL(ctx context.Context, cookie, rawURL, targetCID string) (json.RawMessage, error) {
+func (c *CloudClient) sendCloudURL(ctx context.Context, cookie, rawURL, targetCID string, beforeSend func() error) (json.RawMessage, error) {
 	rawURL, err := ValidateCloudURL(rawURL)
 	if err != nil {
 		return nil, err
@@ -261,7 +269,7 @@ func (c *CloudClient) sendCloudURL(ctx context.Context, cookie, rawURL, targetCI
 	if err := setCloudTarget(form, targetCID); err != nil {
 		return nil, err
 	}
-	return c.sspRequest(ctx, cookie, "add_task_url", form)
+	return c.sspRequestChecked(ctx, cookie, "add_task_url", form, beforeSend)
 }
 
 // AddURLs 在同一个目标目录直接提交一组链接，只读取提交请求本身的回执。
@@ -511,6 +519,10 @@ func (c *CloudClient) GetTask(ctx context.Context, cookie, infoHash string) (Clo
 }
 
 func (c *CloudClient) webRequest(ctx context.Context, cookie string, method string, endpoint string, query url.Values, form url.Values) (json.RawMessage, error) {
+	return c.webRequestChecked(ctx, cookie, method, endpoint, query, form, nil)
+}
+
+func (c *CloudClient) webRequestChecked(ctx context.Context, cookie string, method string, endpoint string, query url.Values, form url.Values, beforeSend func() error) (json.RawMessage, error) {
 	if query != nil {
 		endpoint += "?" + query.Encode()
 	}
@@ -545,6 +557,14 @@ func (c *CloudClient) webRequest(ctx context.Context, cookie string, method stri
 		return nil, err
 	}
 	defer lease.release()
+	if err := WaitRequestBudget(ctx, cookie); err != nil {
+		return nil, &CloudRequestDeferredError{cause: err, RetryAt: time.Now().Add(cloudRequestInterval)}
+	}
+	if beforeSend != nil {
+		if err := beforeSend(); err != nil {
+			return nil, &CloudRequestDeferredError{cause: err}
+		}
+	}
 	started := time.Now()
 	writes := 0
 	if method != http.MethodGet {
@@ -553,7 +573,9 @@ func (c *CloudClient) webRequest(ctx context.Context, cookie string, method stri
 	defer func() {
 		reportRequestTiming(ctx, RequestTiming{Requests: 1, Writes: writes, Wait: waited, HTTP: time.Since(started)})
 	}()
-	resp, err := client.Do(req)
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -564,6 +586,7 @@ func (c *CloudClient) webRequest(ctx context.Context, cookie string, method stri
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retry := retryAfter(resp.Header.Get("Retry-After"))
 		lease.observe(resp.StatusCode, retry)
+		ObserveRequestBudget(ctx, resp.StatusCode, retry)
 		return nil, &HTTPError{Status: resp.StatusCode, Method: method, Endpoint: req.URL.Host + req.URL.Path, RetryAfter: retry}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
@@ -586,6 +609,10 @@ type cloudResponseError struct{ error }
 func (e *cloudResponseError) Unwrap() error { return e.error }
 
 func (c *CloudClient) sspRequest(ctx context.Context, cookie, action string, form url.Values) (json.RawMessage, error) {
+	return c.sspRequestChecked(ctx, cookie, action, form, nil)
+}
+
+func (c *CloudClient) sspRequestChecked(ctx context.Context, cookie, action string, form url.Values, beforeSend func() error) (json.RawMessage, error) {
 	payload := make(map[string]string, len(form)+2)
 	for key, values := range form {
 		if len(values) > 0 {
@@ -601,7 +628,7 @@ func (c *CloudClient) sspRequest(ctx context.Context, cookie, action string, for
 		return nil, fmt.Errorf("编码 115 云下载参数: %w", err)
 	}
 	body := url.Values{"data": {RSAEncrypt(encoded)}}
-	return c.webRequest(ctx, cookie, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/lixianssp/", nil, body)
+	return c.webRequestChecked(ctx, cookie, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/lixianssp/", nil, body, beforeSend)
 }
 
 func parseCloudTaskPage(raw json.RawMessage) (CloudTaskPage, error) {

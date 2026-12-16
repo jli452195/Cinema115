@@ -1,0 +1,77 @@
+package model
+
+// 只持久化身份及凭据指纹，绝不保存凭据、取链地址或上游原始响应。
+type ED2KRelayAttempt struct {
+	VerifyChecks            int      `json:"verifyChecks,omitempty"`
+	AttemptSeq              int      `json:"attemptSeq"`
+	ExecutorKind            string   `json:"executorKind"`
+	ExecutorAccountID       string   `json:"executorAccountId"`
+	ExecutorUID             string   `json:"executorUid"`
+	ExecutorRevision        uint64   `json:"executorRevision"`
+	ExecutorCredentialScope string   `json:"executorCredentialScope"`
+	TempDirName             string   `json:"tempDirName,omitempty"`
+	TempDirCID              string   `json:"tempDirCid,omitempty"`
+	TempFileID              string   `json:"tempFileId,omitempty"`
+	TempPickCode            string   `json:"tempPickCode,omitempty"`
+	TriedUIDs               []string `json:"triedUids,omitempty"`
+	ExpectedSHA1            string   `json:"expectedSha1,omitempty"`
+	MatchedBySHA1           bool     `json:"matchedBySha1,omitempty"`
+	FreshDirectory          bool     `json:"freshDirectory,omitempty"`
+	TargetWasEmpty          bool     `json:"targetWasEmpty,omitempty"`
+	TaskStrippedSpaces      bool     `json:"taskStrippedSpaces,omitempty"`
+	ResultID                string   `json:"resultId,omitempty"`
+	ReceiptID               string   `json:"receiptId,omitempty"`
+	ReceiptPickCode         string   `json:"receiptPickCode,omitempty"`
+	TaskRemoved             bool     `json:"taskRemoved,omitempty"`
+	DeletePending           bool     `json:"deletePending,omitempty"`
+}
+
+type ED2KRelayJob struct {
+	InitialPolicy          string             `json:"-"`
+	ExpectedSHA1           string             `json:"-"`
+	CreatedAt              int64              `json:"createdAt"`
+	UpdatedAt              int64              `json:"updatedAt"`
+	ID                     string             `json:"id"`
+	SourceModule           string             `json:"sourceModule"`
+	RequestKey             string             `json:"-"`
+	ResourceKey            string             `json:"resourceKey"`
+	ED2KHash               string             `json:"ed2kHash"`
+	Size                   int64              `json:"size"`
+	Name                   string             `json:"name"`
+	RawURL                 string             `json:"-"`
+	PrimaryAccountID       string             `json:"-"`
+	PrimaryUID             string             `json:"-"`
+	PrimaryCredentialScope string             `json:"-"`
+	PrimaryTargetCID       string             `json:"primaryTargetCid"`
+	PrimaryTargetPath      string             `json:"primaryTargetPath"`
+	Status                 string             `json:"status"`
+	Stage                  string             `json:"stage"`
+	Message                string             `json:"message"`
+	Attempts               int                `json:"attempts"`
+	NextRunAt              int64              `json:"nextRunAt"`
+	Revision               int64              `json:"revision"`
+	Attempt                ED2KRelayAttempt   `json:"-"`
+	DeliveredFileID        string             `json:"deliveredFileId"`
+	DeliveredPickCode      string             `json:"-"`
+	DeliveredSHA1          string             `json:"deliveredSha1"`
+	DeliveredName          string             `json:"deliveredName"`
+	DeliveredParentCID     string             `json:"deliveredParentCid"`
+	CleanupState           string             `json:"cleanupState"`
+	CleanupMessage         string             `json:"cleanupMessage"`
+	CleanupNextAt          int64              `json:"cleanupNextAt"`
+	Cleanup                []ED2KRelayAttempt `json:"-"`
+}
+
+// 已知未发出或明确拒绝的尝试不占用资源锁。写入结果未知时只能核对原任务。
+func (j ED2KRelayJob) PendingWrite() bool {
+	switch j.Status {
+	case "queued", "running":
+		return true
+	case "attention":
+		switch j.Stage {
+		case "relay_submit", "relay_wait", "primary_submit", "primary_wait", "instant_upload", "primary_verify":
+			return true
+		}
+	}
+	return false
+}
