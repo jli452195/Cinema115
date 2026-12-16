@@ -113,6 +113,10 @@ func resourceCommand(text string) string {
 	}
 	name, _, _ := strings.Cut(fields[0], "@")
 	switch strings.ToLower(name) {
+	case "/share":
+		return "share_strm"
+	case "/transfer":
+		return "share_transfer"
 	case "/cloud", "/磁力转存", "/重新转存":
 		return "cloud"
 	case "/ed2k_strm", "/ed2kstrm":

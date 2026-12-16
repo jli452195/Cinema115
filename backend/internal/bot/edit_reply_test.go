@@ -44,7 +44,7 @@ func TestResultEditsStartMessage(t *testing.T) {
 			}))
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 				var input struct {
 					Offset    int64  `json:"offset"`
 					MessageID int64  `json:"message_id"`
@@ -111,7 +111,7 @@ func TestPersistedEditsResumeAndMissingMessageFallback(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			sends, edits := 0, 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/editMessageText"):
 					edits++
@@ -172,7 +172,7 @@ func TestFailedEditKeepsSavedResult(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503); cancel() }))
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503); cancel() }))
 	defer server.Close()
 	bot.BaseURL = server.URL
 	if err := bot.Run(ctx); err != nil {

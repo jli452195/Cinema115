@@ -83,7 +83,7 @@ func TestMergedBatchCheckpointAndRepliesSurviveRestart(t *testing.T) {
 	var methods []string
 	var refs []int64
 	var texts []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		if method == "getUpdates" {
 			fmt.Fprint(w, `{"ok":true,"result":[]}`)
@@ -151,7 +151,7 @@ func TestMergedBatchSendsOnePromptAndEditsOneSummary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var methods []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		var input struct {
 			Offset    int64  `json:"offset"`

@@ -141,7 +141,7 @@ func TestPollingReadsTextAndCaptionHiddenLinks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	replies := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/editMessageText") {
 			replies++
 			w.Write([]byte(`{"ok":true,"result":{"message_id":900}}`))
@@ -188,7 +188,7 @@ func TestBatchContinuesAfterFailureAndProcessesLaterMessages(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var replies []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Offset int64  `json:"offset"`
 			Text   string `json:"text"`
@@ -262,7 +262,7 @@ func TestBatchRestartStopsUnstartedItemsAfterCredentialsAreLost(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			replies := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "sendMessage") || strings.HasSuffix(r.URL.Path, "editMessageText") {
 					replies++
 					w.Write([]byte(`{"ok":true,"result":{"message_id":900}}`))

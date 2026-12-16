@@ -41,24 +41,24 @@ type pendingResourceSelection struct {
 }
 
 type resourceChoice struct {
-	Kind            string                      `json:"kind"`
-	STRMTarget      *model.ED2KSTRMTarget       `json:"strmTarget,omitempty"`
-	ED2KShareTarget *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
-	CloudTarget     *TelegramTransferTarget     `json:"cloudTarget,omitempty"`
-	ShareTarget     *TelegramTransferTarget     `json:"shareTarget,omitempty"`
-	ShareSettings   *service.AutomationSettings `json:"shareSettings,omitempty"`
-}
-
-type ed2kSTRMReadiness interface {
-	CheckImportReady(context.Context) error
+	ImportScope         string                      `json:"importScope,omitempty"`
+	ShareSettingsDigest string                      `json:"shareSettingsDigest,omitempty"`
+	Kind                string                      `json:"kind"`
+	STRMTarget          *model.ED2KSTRMTarget       `json:"strmTarget,omitempty"`
+	ED2KShareTarget     *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
+	CloudTarget         *TelegramTransferTarget     `json:"cloudTarget,omitempty"`
+	ShareTarget         *TelegramTransferTarget     `json:"shareTarget,omitempty"`
+	ShareSettings       *service.AutomationSettings `json:"shareSettings,omitempty"`
 }
 
 func (b *Telegram) resourceChoices(kind string) []resourceChoice {
 	choices := make([]resourceChoice, 0, len(b.ED2KSTRMTargets)+len(b.CloudDownloadTargets)+len(b.ShareTransferTargets)+2)
-	if kind == "share" {
-		if b.ShareEnabled {
-			settings, _ := b.Settings.TelegramShareSettings(b.BotID)
-			choices = append(choices, resourceChoice{Kind: "share_strm", ShareSettings: &settings})
+	if kind == "share" || kind == "share_strm" || kind == "share_transfer" {
+		if b.ShareEnabled && kind != "share_transfer" {
+			choices = append(choices, resourceChoice{Kind: "share_strm"})
+		}
+		if kind == "share_strm" {
+			return choices
 		}
 		for _, assigned := range b.ShareTransferTargets {
 			target := assigned
@@ -96,32 +96,11 @@ func (b *Telegram) resourceChoices(kind string) []resourceChoice {
 	return choices
 }
 
-func (b *Telegram) ed2kSTRMSetupHint(ctx context.Context) string {
-	if b.ED2KSTRM == nil {
-		return "ED2K STRM 模块尚未就绪，请检查配置"
-	}
-	if checker, ok := b.ED2KSTRM.(ed2kSTRMReadiness); ok {
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if err := checker.CheckImportReady(checkCtx); err != nil {
-			return "请检查 ED2K STRM 服务地址和主账号配置"
-		}
-	}
-	return ""
-}
-
-func (b *Telegram) resourceChoiceHint(choice resourceChoice, strmHint string) string {
+func (b *Telegram) resourceChoiceHint(choice resourceChoice, scope string) string {
 	switch {
 	case choice.Kind == "share_strm" && choice.ShareSettings != nil:
-		if !b.ShareEnabled || b.Settings == nil {
-			return "分享 STRM 的 Bot 分配已变化，请重新发送"
-		}
-		current, err := b.Settings.TelegramShareSettings(b.BotID)
-		if err != nil {
-			return "请检查分享 STRM 的主账号、输出目录、服务地址和 Bot 配置"
-		}
-		if current != *choice.ShareSettings {
-			return "分享 STRM 设置已变化，请重新发送"
+		if _, hint := b.resolveShareSettings(choice.ShareSettings, choice.ShareSettingsDigest); hint != "" {
+			return hint
 		}
 		if b.Generator == nil {
 			return "分享 STRM 服务尚未就绪"
@@ -144,7 +123,13 @@ func (b *Telegram) resourceChoiceHint(choice resourceChoice, strmHint string) st
 		if !ok || !sameED2KSTRMTarget(current, *choice.STRMTarget) || strings.TrimSpace(current.OutputDir) == "" {
 			return "输出目录或 Bot 分配已变化，请重新配置后发送"
 		}
-		return strmHint
+		if scope == "" {
+			return "请检查 ED2K STRM 服务地址和主账号配置"
+		}
+		if choice.ImportScope == "" || choice.ImportScope != scope {
+			return "ED2K STRM 主账号或服务配置已变化或无法核验"
+		}
+		return ""
 	case choice.Kind == ed2kShareMode && choice.ED2KShareTarget != nil:
 		_, hint := b.resolveED2KShareTarget(choice.ED2KShareTarget)
 		return hint
@@ -189,7 +174,7 @@ func (choice resourceChoice) label() string {
 
 func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramState, update telegramUpdate, message *telegramMessage, items []messageShare, kind string, textDocument bool, now time.Time) {
 	// 仅分享 STRM 的群聊保持原接收方式，多用途与普通转存须在私聊明确选择。
-	if message.Chat.Type != "private" && !(kind == "share" && b.ShareEnabled && len(b.ShareTransferTargets) == 0) {
+	if message.Chat.Type != "private" && !((kind == "share" || kind == "share_strm") && b.groupShare()) {
 		b.queueTextReply(state, update, message, "请在 Bot 私聊中直接发送链接，选择用途与目录；群聊不自动选择处理方式。")
 		return
 	}
@@ -216,10 +201,15 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 		b.queueTextReply(state, update, message, "Bot 任务队列已满，请稍后重新发送。")
 		return
 	}
-	choices := b.resourceChoices(kind)
+	options := b.resolveOptions(ctx, message, b.resourceChoices(kind))
+	if update.documentKeys != nil && !sameDocumentTargets(update.documentKeys, kind, options) {
+		b.replyTextDocumentFailure(state, update, "配置或目标已变化，请重新发送 TXT")
+		return
+	}
+	choices := make([]resourceChoice, len(options))
 	if len(choices) == 0 {
 		text := "此 Bot 尚未分配 ED2K 处理用途，请在 Telegram Bot 页面分配。"
-		if kind == "share" {
+		if kind == "share" || kind == "share_strm" || kind == "share_transfer" {
 			text = "此 Bot 尚未分配 115 分享转存或分享 STRM，请在 Telegram Bot 页面分配。"
 		} else if kind == "cloud" {
 			text = "此 Bot 尚未分配磁力/ED2K 转存目标，磁力只能用于云下载，请在 Telegram Bot 页面分配。"
@@ -235,24 +225,16 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 		b.queueTextReply(state, update, message, "此 Bot 分配的处理目录超过 99 个，请减少分配后重新发送。")
 		return
 	}
-	strmHint := ""
-	if (kind == "" || kind == "ed2k_strm") && len(b.ED2KSTRMTargets) > 0 {
-		strmHint = b.ed2kSTRMSetupHint(ctx)
-	}
 	ready := 0
 	hints := make([]string, len(choices))
 	var unavailable strings.Builder
 	unavailableCount := 0
-	for i, choice := range choices {
+	for i, option := range options {
+		choice := option.choice
+		choices[i] = choice
 		hints[i] = ed2kShareLinkLimitHint(choice.Kind, len(items))
 		if hints[i] == "" {
-			if choice.Kind == ed2kShareMode {
-				target, hint := b.resolveED2KShareTarget(nil)
-				choice.ED2KShareTarget = &target
-				choices[i], hints[i] = choice, hint
-			} else {
-				hints[i] = b.resourceChoiceHint(choice, strmHint)
-			}
+			hints[i] = option.hint
 		}
 		if hints[i] == "" {
 			ready++
@@ -303,11 +285,11 @@ func (b *Telegram) enqueueResourceMessage(ctx context.Context, state *telegramSt
 func (b *Telegram) enqueueResourceBatch(state *telegramState, updateID int64, message *telegramMessage, items []messageShare, choice resourceChoice, textDocument bool, now time.Time) {
 	switch {
 	case choice.Kind == "share_strm" && choice.ShareSettings != nil:
-		b.enqueueShareSTRMBatch(state, updateID, message, items, *choice.ShareSettings, textDocument, now)
+		b.enqueueShareSTRMBatch(state, updateID, message, items, choice, textDocument, now)
 	case choice.Kind == "share_transfer" && choice.ShareTarget != nil:
 		b.enqueueShareTransferBatch(state, updateID, message, items, *choice.ShareTarget, textDocument, now)
 	case choice.Kind == "ed2k_strm" && choice.STRMTarget != nil:
-		b.enqueueED2KSTRMBatch(state, updateID, message, items, *choice.STRMTarget, textDocument, now)
+		b.enqueueED2KSTRMBatch(state, updateID, message, items, *choice.STRMTarget, choice.ImportScope, textDocument, now)
 	case choice.Kind == ed2kShareMode && choice.ED2KShareTarget != nil:
 		b.enqueueED2KShareBatch(state, updateID, message, items, *choice.ED2KShareTarget, textDocument, now)
 	case choice.Kind == "cloud" && choice.CloudTarget != nil:
@@ -321,17 +303,21 @@ func resourceCallbackData(updateID int64, choice string) string {
 }
 
 func (b *Telegram) enqueueResourceCallback(ctx context.Context, state *telegramState, callback *telegramCallbackQuery, now time.Time) {
-	if callback == nil || callback.ID == "" {
+	if callback == nil || callback.ID == "" || callback.From.IsBot || callback.Message == nil || !b.AllowedChats[callback.Message.Chat.ID] {
 		return
 	}
 	answer := func(text string) {
-		state.CallbackAnswers = append(state.CallbackAnswers, &pendingCallbackAnswer{ID: callback.ID, Text: text})
+		state.CallbackAnswers = append(state.CallbackAnswers, &pendingCallbackAnswer{ID: callback.ID, ChatID: callback.Message.Chat.ID, Text: text})
 	}
-	if callback.Message == nil || callback.Message.Chat.Type != "private" || !b.AllowedChats[callback.Message.Chat.ID] {
+	if callback.Message.Chat.Type != "private" {
 		answer("当前聊天没有权限，请重新私聊发送链接")
 		return
 	}
 	parts := strings.Split(callback.Data, ":")
+	if len(parts) == 2 && (parts[0] == "nav" || parts[0] == "mode") || len(parts) == 3 && parts[0] == "mode" && parts[1] == "clear" {
+		b.panelCallback(ctx, state, callback, now)
+		return
+	}
 	if len(parts) != 3 || parts[0] != "resource" {
 		answer("无法识别此选择")
 		return
@@ -386,11 +372,11 @@ func (b *Telegram) enqueueResourceCallback(ctx context.Context, state *telegramS
 		answer(hint)
 		return
 	}
-	strmHint := ""
+	scope := ""
 	if choice.Kind == "ed2k_strm" {
-		strmHint = b.ed2kSTRMSetupHint(ctx)
+		scope = b.importScope(ctx)
 	}
-	if hint := b.resourceChoiceHint(choice, strmHint); hint != "" {
+	if hint := b.resourceChoiceHint(choice, scope); hint != "" {
 		finish(hint + "，本条消息未提交任务，请重新发送链接")
 		return
 	}

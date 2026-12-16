@@ -14,7 +14,8 @@ import (
 
 // ED2KSTRMImporter 只持久保存导入请求，云端缓存及 STRM 输出由后台任务处理。
 type ED2KSTRMImporter interface {
-	ImportToTarget(context.Context, model.ED2KSTRMTarget, []string, string) (model.ED2KSTRMImportResult, error)
+	BotImportScope(context.Context) (string, error)
+	ImportToBoundTarget(context.Context, model.ED2KSTRMTarget, []string, string, string) (model.ED2KSTRMImportResult, error)
 }
 
 // ED2KSTRMModule 将 Bot 的目标分配与持久导入入口集中在同一模块。
@@ -45,9 +46,23 @@ func sameED2KSTRMTarget(a, b model.ED2KSTRMTarget) bool {
 	return a.ID == b.ID && a.Name == b.Name && a.OutputDir == b.OutputDir && a.AssignedBotID == b.AssignedBotID
 }
 
-func (b *Telegram) enqueueED2KSTRMBatch(state *telegramState, updateID int64, message *telegramMessage, items []messageShare, target model.ED2KSTRMTarget, textDocument bool, now time.Time) {
+func (b *Telegram) importScope(ctx context.Context) string {
+	if b.ED2KSTRM == nil {
+		return ""
+	}
+	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	scope, err := b.ED2KSTRM.BotImportScope(check)
+	if err != nil {
+		return ""
+	}
+	return scope
+}
+
+func (b *Telegram) enqueueED2KSTRMBatch(state *telegramState, updateID int64, message *telegramMessage, items []messageShare, target model.ED2KSTRMTarget, scope string, textDocument bool, now time.Time) {
 	state.Queue = append(state.Queue, &messageBatch{
-		UpdateID: updateID, ChatID: message.Chat.ID, MessageID: message.ID, ThreadID: message.ThreadID,
+		ImportScope: scope,
+		UpdateID:    updateID, ChatID: message.Chat.ID, MessageID: message.ID, ThreadID: message.ThreadID,
 		Mode: "ed2k_strm", ReadyAt: now, TextDocument: textDocument, Items: items, ED2KSTRMTarget: target, ED2KRequestID: b.ed2kSTRMRequestID(updateID, target.ID),
 	})
 	b.Logs.Append("Telegram", fmt.Sprintf("消息-%d", message.ID), "ED2K STRM", "INFO", fmt.Sprintf("收到 ED2K STRM 导入请求，识别 %d 个链接并加入输出目录队列", len(items)))
@@ -69,13 +84,18 @@ func (b *Telegram) processED2KSTRM(ctx context.Context, state *telegramState) er
 	for _, item := range batch.Items {
 		links = append(links, item.URL)
 	}
-	text := "ED2K STRM 模块当前不可用，请到管理页检查配置后重新发送。"
+	var text string
 	current, assigned := b.currentED2KSTRMTarget(batch.ED2KSTRMTarget.ID)
 	if !assigned || !sameED2KSTRMTarget(current, batch.ED2KSTRMTarget) || batch.ED2KRequestID == "" || batch.ED2KRequestID != b.ed2kSTRMRequestID(batch.UpdateID, current.ID) {
 		text = "ED2K STRM 输出目录或 Bot 分配已变化，本批次未提交，请重新发送链接。"
-	} else if b.ED2KSTRM != nil {
-		// 固定目标与消息请求编号；取消或结果落盘前重启时复用原输出任务。
-		result, err := b.ED2KSTRM.ImportToTarget(ctx, batch.ED2KSTRMTarget, links, batch.ED2KRequestID)
+	} else if batch.ImportScope == "" || batch.ImportScope != b.importScope(ctx) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		text = "ED2K STRM 主账号或服务配置已变化或无法核验，本批次未提交，请重新发送链接。"
+	} else {
+		// 导入服务在写入前再复核同一摘要，避免检查后切换主账号。
+		result, err := b.ED2KSTRM.ImportToBoundTarget(ctx, batch.ED2KSTRMTarget, links, batch.ED2KRequestID, batch.ImportScope)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

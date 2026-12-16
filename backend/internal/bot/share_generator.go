@@ -22,7 +22,8 @@ type telegramGenerationPreparer interface {
 }
 
 // 正文仅在配置相同的情况下共享等待窗口，TXT 清单始终独立入队。
-func (b *Telegram) enqueueShareSTRMBatch(state *telegramState, updateID int64, message *telegramMessage, items []messageShare, settings service.AutomationSettings, textDocument bool, now time.Time) {
+func (b *Telegram) enqueueShareSTRMBatch(state *telegramState, updateID int64, message *telegramMessage, items []messageShare, choice resourceChoice, textDocument bool, now time.Time) {
+	settings := *choice.ShareSettings
 	mode := "direct"
 	wait := time.Duration(0)
 	if settings.ReshareEnabled {
@@ -35,7 +36,7 @@ func (b *Telegram) enqueueShareSTRMBatch(state *telegramState, updateID int64, m
 	if wait > 0 {
 		for _, queued := range state.Queue {
 			if !queued.TextDocument && queued.ChatID == message.Chat.ID && queued.ThreadID == message.ThreadID && queued.Mode == mode &&
-				queued.ShareSettings != nil && *queued.ShareSettings == settings && now.Before(queued.ReadyAt) {
+				queued.ShareSettings != nil && *queued.ShareSettings == settings && queued.ShareSettingsDigest == choice.ShareSettingsDigest && now.Before(queued.ReadyAt) {
 				target = queued
 				break
 			}
@@ -43,7 +44,7 @@ func (b *Telegram) enqueueShareSTRMBatch(state *telegramState, updateID int64, m
 	}
 	if target == nil {
 		target = &messageBatch{UpdateID: updateID, ChatID: message.Chat.ID, MessageID: message.ID, ThreadID: message.ThreadID,
-			Mode: mode, ReadyAt: now.Add(wait), ShareSettings: &settings, TextDocument: textDocument}
+			Mode: mode, ReadyAt: now.Add(wait), ShareSettings: &settings, ShareSettingsDigest: choice.ShareSettingsDigest, TextDocument: textDocument}
 		state.Queue = append(state.Queue, target)
 	}
 	for _, item := range items {
@@ -75,16 +76,17 @@ func (b *Telegram) shareGenerationContext(batch *messageBatch) (func(context.Con
 	if batch.ShareSettings == nil {
 		return nil, errors.New("分享 STRM 批次缺少生成设置，请重新发送链接")
 	}
-	if hint := b.resourceChoiceHint(resourceChoice{Kind: "share_strm", ShareSettings: batch.ShareSettings}, ""); hint != "" {
+	current, hint := b.resolveShareSettings(batch.ShareSettings, batch.ShareSettingsDigest)
+	if hint != "" {
 		return nil, errors.New(hint)
 	}
 	preparer, ok := b.Generator.(telegramGenerationPreparer)
 	if !ok {
 		return nil, errors.New("分享 STRM 批次凭据服务尚未初始化")
 	}
-	decorate, err := preparer.PrepareTelegramGeneration(*batch.ShareSettings)
+	decorate, err := preparer.PrepareTelegramGeneration(current)
 	if err != nil {
-		return nil, fmt.Errorf("准备分享 STRM 批次: %w", err)
+		return nil, errors.New("分享 STRM 批次准备失败，请检查主账号和生成配置后重新发送")
 	}
 	if decorate == nil {
 		return nil, errors.New("分享 STRM 未能固定批次凭据")

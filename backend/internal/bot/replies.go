@@ -5,17 +5,31 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/service"
 )
 
 func shortReply(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) <= limit {
+	if limit <= 0 {
+		return ""
+	}
+	text = strings.ToValidUTF8(text, "�")
+	if len(text) <= 4096 && utf8.RuneCountInString(text) <= limit {
 		return text
 	}
-	return string(runes[:limit]) + "…"
+	const suffix = "…"
+	end := 0
+	for i, r := range text {
+		next := i + utf8.RuneLen(r)
+		if next > 4096-len(suffix) || limit <= 1 {
+			break
+		}
+		end = next
+		limit--
+	}
+	return text[:end] + suffix
 }
 
 // 展示有效提取码，保证正文中复制的原链接与实际处理的输入一致。

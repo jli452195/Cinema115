@@ -403,17 +403,16 @@ func TestPoolNotificationsAreDisabledByUnassigning(t *testing.T) {
 	}
 }
 
-func TestCloudOnlyBotStartsMessagePollingWithoutShareProcessing(t *testing.T) {
-	if !pollsMessages(BotProfile{ID: "cloud-bot"}, "", true, false, false) {
-		t.Fatal("cloud-only Bot must start getUpdates")
-	}
-	if pollsMessages(BotProfile{ID: "notifications-only"}, "", false, false, false) {
-		t.Fatal("notification-only Bot must not start a getUpdates consumer")
-	}
-	if !pollsMessages(BotProfile{ID: "share-bot"}, "share-bot", false, false, false) {
-		t.Fatal("share Bot must start getUpdates")
-	}
-	if !pollsMessages(BotProfile{ID: "transfer-bot"}, "", false, true, false) {
-		t.Fatal("share-transfer Bot must start getUpdates")
+func TestPollingRequiresEnabledBotAndValidChatsRegardlessOfModules(t *testing.T) {
+	for _, tc := range []struct {
+		enabled      bool
+		token, chats string
+		want         bool
+	}{
+		{true, "123:test", "42", true}, {false, "123:test", "42", false}, {true, "", "42", false}, {true, "123:test", "", false}, {true, "123:test", "0", false},
+	} {
+		if pollsMessages(BotProfile{Enabled: tc.enabled, Token: tc.token, AllowedChatIDs: tc.chats}) != tc.want {
+			t.Fatal("轮询条件错误", tc)
+		}
 	}
 }

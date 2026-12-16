@@ -36,12 +36,16 @@ func (f *ed2kSTRMModuleFake) AssignTarget(_ context.Context, id, botID string) e
 	}
 	return errors.New("目标不存在")
 }
-func (f *ed2kSTRMModuleFake) ImportToTarget(context.Context, model.ED2KSTRMTarget, []string, string) (model.ED2KSTRMImportResult, error) {
+func (f *ed2kSTRMModuleFake) BotImportScope(context.Context) (string, error) {
+	return "test-scope", nil
+}
+
+func (f *ed2kSTRMModuleFake) ImportToBoundTarget(context.Context, model.ED2KSTRMTarget, []string, string, string) (model.ED2KSTRMImportResult, error) {
 	f.imports++
 	return model.ED2KSTRMImportResult{}, nil
 }
 
-func TestED2KSTRMModuleAssignmentEnablesOnlyAssignedBotPolling(t *testing.T) {
+func TestED2KSTRMModuleAssignmentOnlyGrantsImportToAssignedBot(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	h, err := NewHub(dir, "test-ed2k-modules", nil, nil)
@@ -54,6 +58,7 @@ func TestED2KSTRMModuleAssignmentEnablesOnlyAssignedBotPolling(t *testing.T) {
 	}
 	profile, _ := h.Profiles().Get(id)
 	profile.Token, profile.AllowedChatIDs = "123:test", "42"
+	profile.Enabled = true
 	if err := h.Profiles().Update(profile, profile.Revision); err != nil {
 		t.Fatal(err)
 	}
@@ -65,8 +70,8 @@ func TestED2KSTRMModuleAssignmentEnablesOnlyAssignedBotPolling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.config.Enabled || worker.ED2KSTRM != nil || len(worker.ED2KSTRMTargets) != 0 || pollsMessages(profile, "", false, false, len(h.ed2kSTRMTargets(id)) > 0) {
-		t.Fatal("全局模块使未分配 Bot 开启了轮询或导入")
+	if !m.config.Enabled || worker.ED2KSTRM != nil || len(worker.ED2KSTRMTargets) != 0 || worker.receivesResources() {
+		t.Fatal("未分配 Bot 应仅开启轻量轮询")
 	}
 	for len(h.wake) > 0 {
 		<-h.wake
@@ -88,7 +93,7 @@ func TestED2KSTRMModuleAssignmentEnablesOnlyAssignedBotPolling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.config.Enabled || worker.ED2KSTRM == nil || len(worker.ED2KSTRMTargets) != 1 || worker.ED2KSTRMTargets[0].ID != "target-a" || worker.BotID != id || !pollsMessages(profile, "", false, false, true) {
+	if !m.config.Enabled || worker.ED2KSTRM == nil || len(worker.ED2KSTRMTargets) != 1 || worker.ED2KSTRMTargets[0].ID != "target-a" || worker.BotID != id {
 		t.Fatal("独立 ED2K STRM 目标没有激活对应 Bot")
 	}
 	restarted, err := NewHub(dir, "test-ed2k-modules", nil, nil)
@@ -126,7 +131,7 @@ func TestED2KSTRMModuleAssignmentEnablesOnlyAssignedBotPolling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.config.Enabled || worker.ED2KSTRM != nil || fake.assignments != 2 {
+	if !m.config.Enabled || worker.ED2KSTRM != nil || fake.assignments != 2 {
 		t.Fatal("解除唯一 ED2K STRM 分配后仍提供导入功能")
 	}
 }

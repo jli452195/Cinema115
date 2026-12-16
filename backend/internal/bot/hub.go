@@ -20,6 +20,7 @@ type Hub struct {
 	mu            sync.RWMutex
 	moduleMu      sync.Mutex
 	profiles      *BotProfiles
+	shareKey      []byte
 	avatarFlights singleflight.Group
 	// AvatarClient 仅在装配时注入测试端点，默认使用 Telegram Bot 专用代理。
 	AvatarClient          func() (string, *http.Client)
@@ -46,7 +47,7 @@ func NewHub(dataDir, secret string, generator ShareGenerator, settings *service.
 	if err != nil {
 		return nil, err
 	}
-	return &Hub{profiles: profiles, dataDir: dataDir, generator: generator, settings: settings, runtimes: make(map[string]*Manager), wake: make(chan struct{}, 1)}, nil
+	return &Hub{profiles: profiles, shareKey: deriveShareKey(secret), dataDir: dataDir, generator: generator, settings: settings, runtimes: make(map[string]*Manager), wake: make(chan struct{}, 1)}, nil
 }
 
 func (h *Hub) Profiles() *BotProfiles { return h.profiles }
@@ -63,7 +64,7 @@ func (h *Hub) newManager(profile BotProfile, receiveShare bool) *Manager {
 	shareTargets := h.shareTransferTargets(profile.ID)
 	ed2kTargets := h.ed2kSTRMTargets(profile.ID)
 	ed2kShareEnabled := h.ED2KShare != nil && h.profiles.ed2kShareBotID() == profile.ID
-	cfg := BotConfig{Token: profile.Token, AllowedChatIDs: profile.AllowedChatIDs, NotificationChatID: profile.NotificationChatID, Enabled: receiveShare || pollsMessages(profile, "", len(cloudTargets) > 0, len(shareTargets) > 0, len(ed2kTargets) > 0 || ed2kShareEnabled), Identity: profile.Identity}
+	cfg := BotConfig{Token: profile.Token, AllowedChatIDs: profile.AllowedChatIDs, NotificationChatID: profile.NotificationChatID, Enabled: pollsMessages(profile), Identity: profile.Identity}
 	m := &Manager{config: cfg, source: "web", wake: make(chan struct{}, 1)}
 	if ed2kShareEnabled {
 		allowed, _ := parseAllowedChats(profile.AllowedChatIDs)
@@ -84,13 +85,30 @@ func (h *Hub) newManager(profile BotProfile, receiveShare bool) *Manager {
 		worker, err := NewTelegram(value.Token, value.AllowedChatIDs, h.dataDir, h.generator, h.settings)
 		if worker != nil {
 			worker.BotID = profile.ID
+			worker.shareKey = h.shareKey
+			worker.BotName, worker.BotUsername, worker.NotificationChatID = profile.Name, profile.Identity.Username, profile.NotificationChatID
+			h.bindQueries(worker, profile)
 			worker.ShareEnabled = receiveShare
-			worker.CloudDownloads = h.CloudDownloads
-			worker.ShareTransfers = h.ShareTransfers
+			if h.CloudDownloads != nil && len(cloudTargets) > 0 {
+				worker.CloudDownloads = h.CloudDownloads
+			}
+			if h.ShareTransfers != nil && len(shareTargets) > 0 {
+				worker.ShareTransfers = h.ShareTransfers
+			}
 			if h.ED2KSTRM != nil && len(ed2kTargets) > 0 {
 				worker.ED2KSTRM = h.ED2KSTRM
 			}
 			if ed2kShareEnabled {
+				worker.ED2KShareQuery = func(ctx context.Context) (string, error) {
+					if !h.profiles.ed2kShareActive(profile) {
+						return "", ErrModuleChanged
+					}
+					state, err := h.ED2KShare.State(ctx, 8, 0)
+					if err != nil {
+						return "", err
+					}
+					return taskSummary(state), nil
+				}
 				worker.ED2KShare = h.ED2KShare
 				worker.ED2KShareTarget = func() (service.ED2KShareBotTarget, error) {
 					if !h.profiles.ed2kShareActive(profile) {
@@ -376,8 +394,9 @@ func (h *Hub) runSnapshot(ctx context.Context) error {
 	}
 }
 
-func pollsMessages(profile BotProfile, receiverID string, cloudDownloadEnabled, shareTransferEnabled, ed2kEnabled bool) bool {
-	return (receiverID != "" && profile.ID == receiverID) || cloudDownloadEnabled || shareTransferEnabled || ed2kEnabled
+func pollsMessages(profile BotProfile) bool {
+	_, err := parseAllowedChats(profile.AllowedChatIDs)
+	return profile.Enabled && profile.Token != "" && !profile.Identity.Webhook && err == nil
 }
 
 func (h *Hub) Run(ctx context.Context) error {

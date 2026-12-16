@@ -6,8 +6,38 @@ import (
 	"path/filepath"
 	"testing"
 
+	"strm115/backend/internal/model"
 	"strm115/backend/internal/storage"
 )
+
+func TestTelegramED2KShareRejectsChangedGenerationSettings(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := storage.Open(ctx, filepath.Join(root, "share.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	accounts, cfg := cloudWorkflowAccounts(t)
+	settings := &AutomationStore{root: root, value: AutomationSettings{AccountID: cfg.AccountID, Generation: GenerateInput{BaseURL: "https://example.test", OutputDir: "strm"}}}
+	svc := NewED2KShareService(store, accounts, nil, nil, nil, &ShareTasks{Settings: settings}, nil)
+	target, err := svc.BotTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ED2KShareInput{RequestID: "request-telegram", Links: []string{"ed2k://|file|episode.mkv|2097152|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|/"}, BotTarget: &target, Telegram: &model.ED2KShareTelegram{BotID: "123", ChatID: 42, MessageID: 7}}
+	settings.value.Generation.MinSizeMB = 1
+	if _, err = svc.Submit(ctx, input); err == nil {
+		t.Fatal("沿用了已变化的分享设置")
+	}
+	target, err = svc.BotTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Submit(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestED2KShareSubmissionAndPartialSelection(t *testing.T) {
 	ctx := context.Background()

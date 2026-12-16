@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"strm115/backend/internal/model"
@@ -79,5 +80,28 @@ func TestED2KSTRMImportReadinessIsLocalAndDoesNotCreateWork(t *testing.T) {
 				t.Fatalf("本地预检触发业务写入或上游访问：resources=%v err=%v", resources, readErr)
 			}
 		})
+	}
+}
+
+func TestTelegramED2KImportScopeRejectsConfigDrift(t *testing.T) {
+	ctx := context.Background()
+	f := newED2KSTRMFixture(t)
+	scope, err := f.service.BotImportScope(ctx)
+	if err != nil || scope == "" || strings.Contains(scope, "UID=") {
+		t.Fatal("无有效快照", err)
+	}
+	if _, err := f.service.SaveSettings(ctx, model.ED2KSTRMSettings{BaseURL: "https://changed.example"}); err != nil {
+		t.Fatal(err)
+	}
+	links := []string{ed2kSTRMTestLink("Film.mkv", ed2kSTRMTestHash, ed2kSTRMTestSize)}
+	if _, err := f.service.ImportToBoundTarget(ctx, f.target, links, "first", scope); err == nil || len(f.service.Tasks()) != 0 {
+		t.Fatal("配置变化后仍导入")
+	}
+	current, err := f.service.BotImportScope(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.ImportToBoundTarget(ctx, f.target, links, "second", current); err != nil || len(f.service.Tasks()) != 1 {
+		t.Fatal("新快照无法导入", err)
 	}
 }

@@ -218,7 +218,7 @@ func (batch *messageBatch) formatSummary(title string, remaining int) string {
 		}
 	}
 	if result.SharesOmitted {
-		text.WriteString("\n另有分享结果，详见管理页任务记录。")
+		text.WriteString("\n另有分享结果，请到管理页核对原任务链接与提取码。")
 	}
 	appendBatchFailureExamples(&text, result.Failed+result.Uncertain+result.Warnings, result.Examples)
 	return text.String()

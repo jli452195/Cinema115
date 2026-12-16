@@ -13,6 +13,8 @@ func (b *Telegram) queueTextReply(state *telegramState, update telegramUpdate, m
 
 // 所有资源对整条消息只作一次用途和目录决策，选择后才进入业务队列。
 func (b *Telegram) enqueueUpdates(ctx context.Context, state *telegramState, updates []telegramUpdate, now time.Time) {
+	b.pruneModes(state, now)
+	b.prunePanels(state, now)
 	for _, update := range updates {
 		if update.ID < state.Offset {
 			continue
@@ -26,11 +28,28 @@ func (b *Telegram) enqueueUpdates(ctx context.Context, state *telegramState, upd
 		if m == nil || m.From.IsBot || !b.AllowedChats[m.Chat.ID] {
 			continue
 		}
-		if m.Document.isText() {
-			b.enqueueTextDocument(state, update, now)
+		resources := parseTelegramResources(m)
+		cmd, addressed := b.addressedCommand(m)
+		if !addressed {
 			continue
 		}
-		b.enqueueResourceInput(ctx, state, update, parseTelegramResources(m), false, now)
+		if !m.Document.isText() && len(resources.Shares)+len(resources.CloudLinks) == 0 {
+			if cmd != "" {
+				b.command(ctx, state, update, cmd, now)
+			}
+			continue
+		}
+		if m.Chat.Type == "private" {
+			state.retirePanel(m.Chat.ID)
+		}
+		if !b.receivesResources() && state.mode(m) == nil {
+			continue
+		}
+		if m.Document.isText() {
+			b.enqueueTextDocument(ctx, state, update, now)
+			continue
+		}
+		b.enqueueResourceInput(ctx, state, update, resources, false, now)
 	}
 	// 先让本轮过期回调清除原键盘，再清理其余已过期的选择记录。
 	state.ResourceSelections = pruneResourceSelections(state.ResourceSelections, now)
@@ -39,8 +58,16 @@ func (b *Telegram) enqueueUpdates(ctx context.Context, state *telegramState, upd
 func (b *Telegram) enqueueResourceInput(ctx context.Context, state *telegramState, update telegramUpdate, resources telegramResources, textDocument bool, now time.Time) {
 	m := update.Message
 	kind := resourceCommand(telegramMessageText(m))
-	if len(resources.Shares) > 0 && (len(resources.CloudLinks) > 0 || kind != "") {
+	if kind == "" && b.enqueueLocked(ctx, state, update, resources, textDocument, now) {
+		return
+	}
+	shareCommand := kind == "share_strm" || kind == "share_transfer"
+	if len(resources.Shares) > 0 && (len(resources.CloudLinks) > 0 || kind != "" && !shareCommand) || shareCommand && len(resources.CloudLinks) > 0 {
 		b.queueTextReply(state, update, m, "115 分享链接与磁力、ED2K 请分开发送，本条消息尚未提交任务。")
+		return
+	}
+	if shareCommand {
+		b.enqueueResourceMessage(ctx, state, update, m, resources.Shares, kind, textDocument, now)
 		return
 	}
 	if kind == "ed2k_strm" && resources.HasMagnet {

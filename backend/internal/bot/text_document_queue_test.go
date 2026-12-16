@@ -80,3 +80,73 @@ func TestTelegramTXTParsesPasswordsAndRejectsPartialInput(t *testing.T) {
 		}
 	}
 }
+
+func TestTelegramTXTTargetSnapshotAcrossRetry(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, command string
+	}{
+		{"单目标更换", ""}, {"多用途删剩一项", ""}, {"显式云下载更换", "/cloud"},
+		{"导入主账号变化", "/ed2kstrm"}, {"缺少旧快照", ""}, {"仅目录重排", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newResourceSelectionTestBot(t)
+			importer := &resourceReadyImporter{scope: "scope-A"}
+			b.ED2KSTRM = importer
+			b.ShareEnabled = false
+			if tc.name == "单目标更换" {
+				b.ED2KSTRMTargets = nil
+			}
+			if tc.name == "仅目录重排" {
+				b.CloudDownloadTargets = append(b.CloudDownloadTargets, resourceCloudTarget(b, "cloud-b"))
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+				} else if strings.HasSuffix(r.URL.Path, "/getFile") {
+					fmt.Fprint(w, `{"ok":true,"result":{"file_path":"documents/list.txt"}}`)
+				} else {
+					fmt.Fprint(w, botED2KLink)
+				}
+			}))
+			defer srv.Close()
+			b.BaseURL, b.HTTP = srv.URL, srv.Client()
+			u := cloudUpdate(1, 42, "private", "")
+			u.Message.Caption = tc.command
+			u.Message.Document = &telegramTextDocument{FileID: "id", FileName: "list.txt"}
+			now := time.Now()
+			var s telegramState
+			b.enqueueUpdates(ctx, &s, []telegramUpdate{u}, now)
+			if len(s.TextDocuments) != 1 || len(s.TextDocuments[0].TargetKeys) == 0 || !b.processReadyTextDocument(ctx, &s, now) || s.TextDocuments[0].Attempts != 1 {
+				t.Fatal("未保存接收快照或未安排重试")
+			}
+			if err := b.save(s); err != nil {
+				t.Fatal(err)
+			}
+			s = readED2KSTRMBotState(t, b.StatePath)
+			switch tc.name {
+			case "多用途删剩一项":
+				b.ED2KSTRMTargets = nil
+			case "导入主账号变化":
+				importer.scope = "scope-B"
+			case "缺少旧快照":
+				s.TextDocuments[0].TargetKeys = nil
+			case "仅目录重排":
+				b.CloudDownloadTargets[0], b.CloudDownloadTargets[1] = b.CloudDownloadTargets[1], b.CloudDownloadTargets[0]
+			default:
+				b.CloudDownloadTargets[0] = resourceCloudTarget(b, "replacement")
+			}
+			if !b.processReadyTextDocument(ctx, &s, s.TextDocuments[0].ReadyAt) || len(s.TextDocuments) != 0 || len(s.Queue) != 0 {
+				t.Fatal("旧附件错投到新目标")
+			}
+			if tc.name == "仅目录重排" {
+				if len(s.ResourceSelections) != 1 || len(s.ResourceSelections[0].Choices) != 3 {
+					t.Fatal("目录重排误判为目标变化")
+				}
+			} else if len(s.ResourceSelections) != 0 || len(s.Replies) != 1 || !strings.Contains(s.Replies[0].Text, "重新发送") {
+				t.Fatal("归属变化后未要求重发")
+			}
+		})
+	}
+}

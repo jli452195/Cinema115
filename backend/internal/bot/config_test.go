@@ -107,6 +107,9 @@ func TestBotManagerReplacesWorkerAndStops(t *testing.T) {
 			return nil, err
 		}
 		worker.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if isMenuRequest(r) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":true}`))}, nil
+			}
 			if !strings.HasSuffix(r.URL.Path, "/getUpdates") {
 				return http.DefaultTransport.RoundTrip(r)
 			}

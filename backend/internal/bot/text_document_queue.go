@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -12,13 +13,15 @@ const maxPendingTextDocuments = 8
 const maxTextDocumentReadAttempts = 3
 
 type pendingTextDocument struct {
-	Message  telegramMessage `json:"message"`
-	UpdateID int64           `json:"updateID"`
-	ReadyAt  time.Time       `json:"readyAt"`
-	Attempts int             `json:"attempts,omitempty"`
+	TargetKeys []string        `json:"targetKeys"`
+	ModeKey    string          `json:"modeKey,omitempty"`
+	Message    telegramMessage `json:"message"`
+	UpdateID   int64           `json:"updateID"`
+	ReadyAt    time.Time       `json:"readyAt"`
+	Attempts   int             `json:"attempts,omitempty"`
 }
 
-func (b *Telegram) enqueueTextDocument(state *telegramState, update telegramUpdate, now time.Time) {
+func (b *Telegram) enqueueTextDocument(ctx context.Context, state *telegramState, update telegramUpdate, now time.Time) {
 	message := update.Message
 	if err := message.Document.validate(); err != nil {
 		b.replyTextDocumentFailure(state, update, err.Error())
@@ -42,21 +45,58 @@ func (b *Telegram) enqueueTextDocument(state *telegramState, update telegramUpda
 		b.replyTextDocumentFailure(state, update, "Bot 待处理的 TXT 附件已满，请稍后重新发送")
 		return
 	}
-	state.TextDocuments = append(state.TextDocuments, &pendingTextDocument{Message: *message, UpdateID: update.ID, ReadyAt: now})
+	doc := &pendingTextDocument{Message: *message, UpdateID: update.ID, ReadyAt: now, ModeKey: state.documentMode(message)}
+	if doc.ModeKey != "" {
+		if _, ok := b.findMode(ctx, message, state.mode(message).Key); !ok {
+			state.clearMode(message.Chat.ID)
+			b.replyTextDocumentFailure(state, update, "配置或目标已变化，已退出锁定模式，请重新发送 TXT")
+			return
+		}
+	} else {
+		options := b.modeOptions(ctx, message, resourceCommand(telegramMessageText(message)))
+		doc.TargetKeys = make([]string, len(options))
+		for i, option := range options {
+			doc.TargetKeys[i] = option.key
+		}
+	}
+	state.TextDocuments = append(state.TextDocuments, doc)
+}
+
+// 接收时尚不知道文件内的链接类型，只核对本次路由涉及的候选，允许目录重排。
+func sameDocumentTargets(keys []string, kind string, options []modeOption) bool {
+	var expected, current []string
+	for _, key := range keys {
+		k, _, _ := strings.Cut(key, ".")
+		share := k == "share_strm" || k == "share_transfer"
+		if k == kind || kind == "share" && share || kind == "" && !share {
+			expected = append(expected, key)
+		}
+	}
+	for _, option := range options {
+		current = append(current, option.key)
+	}
+	slices.Sort(expected)
+	slices.Sort(current)
+	return slices.Equal(expected, current)
 }
 
 // 附件下载与接收游标分开处理，先持久保存待下载项和游标，网络失败可以重试同一项。
 func (b *Telegram) processReadyTextDocument(ctx context.Context, state *telegramState, now time.Time) bool {
 	for i, pending := range state.TextDocuments {
 		message := &pending.Message
-		if !b.AllowedChats[message.Chat.ID] {
+		if !b.AllowedChats[message.Chat.ID] || message.From.IsBot || !b.receivesResources() && pending.ModeKey == "" && pending.TargetKeys == nil {
 			state.TextDocuments = slices.Delete(state.TextDocuments, i, i+1)
 			return true
 		}
 		if now.Before(pending.ReadyAt) {
 			continue
 		}
-		update := telegramUpdate{ID: pending.UpdateID, Message: message}
+		update := telegramUpdate{ID: pending.UpdateID, Message: message, documentKeys: pending.TargetKeys}
+		if pending.ModeKey == "" && (pending.TargetKeys == nil || !b.receivesResources()) {
+			state.TextDocuments = slices.Delete(state.TextDocuments, i, i+1)
+			b.replyTextDocumentFailure(state, update, "配置或目标已变化或无法核验，请重新发送 TXT")
+			return true
+		}
 		readCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		text, err := b.readTextDocument(readCtx, message.Document)
 		cancel()
@@ -71,7 +111,14 @@ func (b *Telegram) processReadyTextDocument(ctx context.Context, state *telegram
 			b.replyTextDocumentFailure(state, update, err.Error())
 			return true
 		}
-		b.enqueueTextDocumentLinks(ctx, state, update, text, time.Now())
+		// 下载可跨多轮更新，禁止把旧附件投到后来切换的目录。
+		received := time.Now()
+		b.pruneModes(state, received)
+		if pending.ModeKey != state.documentMode(message) {
+			b.replyTextDocumentFailure(state, update, "接收模式已变化，请重新发送 TXT")
+			return true
+		}
+		b.enqueueTextDocumentLinks(ctx, state, update, text, received)
 		return true
 	}
 	return false

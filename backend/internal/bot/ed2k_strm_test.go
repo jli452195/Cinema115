@@ -21,7 +21,14 @@ const botED2KLink = "ed2k://|file|movie.mkv|123|0123456789abcdef0123456789abcdef
 
 type ed2kSTRMImporterFunc func(context.Context, model.ED2KSTRMTarget, []string, string) (model.ED2KSTRMImportResult, error)
 
-func (f ed2kSTRMImporterFunc) ImportToTarget(ctx context.Context, target model.ED2KSTRMTarget, links []string, requestID string) (model.ED2KSTRMImportResult, error) {
+func (f ed2kSTRMImporterFunc) BotImportScope(context.Context) (string, error) {
+	return "test-scope", nil
+}
+
+func (f ed2kSTRMImporterFunc) ImportToBoundTarget(ctx context.Context, target model.ED2KSTRMTarget, links []string, requestID, scope string) (model.ED2KSTRMImportResult, error) {
+	if scope != "test-scope" {
+		return model.ED2KSTRMImportResult{}, ErrModuleChanged
+	}
 	return f(ctx, target, links, requestID)
 }
 
@@ -62,7 +69,7 @@ func TestED2KSTRMCommandHonorsAllowedChatsBotFilterAndPrivateChat(t *testing.T) 
 	caption.Message.CaptionEntities = []telegramEntity{{Type: "text_link", Offset: 10, Length: 4, URL: botED2KLink}}
 	state := telegramState{}
 	b.enqueueUpdates(context.Background(), &state, []telegramUpdate{cloudUpdate(1, 999, "private", "/ed2k_strm "+botED2KLink), botMessage, cloudUpdate(3, 42, "supergroup", "/ed2kstrm "+botED2KLink), caption}, time.Now())
-	if len(state.Queue) != 1 || state.Queue[0].UpdateID != 4 || state.Queue[0].Items[0].URL != botED2KLink || len(state.Replies) != 1 || !strings.Contains(state.Replies[0].Text, "私聊") {
+	if len(state.Queue) != 1 || state.Queue[0].UpdateID != 4 || state.Queue[0].Items[0].URL != botED2KLink || len(state.Replies) != 0 {
 		t.Fatalf("聊天授权、Bot 过滤或图文入口有误：%+v", state)
 	}
 }
@@ -125,7 +132,7 @@ func TestED2KSTRMQueuedImportAndReplySurviveRestart(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/sendMessage") {
 			t.Errorf("恢复队列时发生额外请求：%s", r.URL.Path)
 		}
@@ -144,7 +151,7 @@ func TestED2KSTRMQueuedImportAndReplySurviveRestart(t *testing.T) {
 	ctx, cancelRestart := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelRestart()
 	replies := 0
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server = httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
 			replies++
 			w.Write([]byte(`{"ok":true,"result":{"message_id":100}}`))
@@ -269,5 +276,68 @@ func TestED2KSTRMImportErrorDoesNotExposeUpstreamDetails(t *testing.T) {
 		if strings.Contains(entry.Message, detail) {
 			t.Fatal("上游原始错误进入日志")
 		}
+	}
+}
+
+func TestED2KSTRMAllRoutesBindImportScope(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	for _, route := range []string{"单目标", "显式", "锁定", "已选入队", "待选", "旧待选", "旧队列"} {
+		t.Run(route, func(t *testing.T) {
+			b, _ := newResourceSelectionTestBot(t)
+			importer := &resourceReadyImporter{scope: "scope-A"}
+			b.ED2KSTRM = importer
+			var s telegramState
+			switch route {
+			case "待选", "旧待选", "已选入队":
+				s = enqueueResourceSelection(t, b, now)
+				c := &s.ResourceSelections[0].Choices[0]
+				if c.ImportScope != importer.scope {
+					t.Fatal("待选缺少原始归属")
+				}
+				if route == "旧待选" {
+					c.ImportScope = ""
+				}
+				if route == "已选入队" {
+					b.enqueueResourceCallback(ctx, &s, resourceTestCallback(10, 7, 500, "0"), now)
+				}
+			case "显式":
+				panelSend(b, &s, now, "/ed2kstrm "+botED2KLink)
+			case "锁定":
+				panelSend(b, &s, now, "/ed2kstrm")
+				panelSend(b, &s, now, botED2KLink)
+			default:
+				b.CloudDownloadTargets = nil
+				panelSend(b, &s, now, botED2KLink)
+			}
+			if route == "旧队列" {
+				s.Queue[0].ImportScope = ""
+			}
+			if err := b.save(s); err != nil {
+				t.Fatal(err)
+			}
+			s = readED2KSTRMBotState(t, b.StatePath)
+			importer.scope = "scope-B"
+			if route == "旧待选" || route == "旧队列" {
+				// 即便实时账号未变也不能为旧记录推断归属。
+				importer.scope = "scope-A"
+			}
+			if route == "待选" || route == "旧待选" {
+				b.enqueueResourceCallback(ctx, &s, resourceTestCallback(10, 7, 500, "0"), now)
+				if len(s.Queue) != 0 || len(s.ResourceSelections) != 0 || len(s.CallbackAnswers) != 1 || !strings.Contains(s.CallbackAnswers[0].Text, "重新发送") {
+					t.Fatal("待选归属未核验")
+				}
+				return
+			}
+			if len(s.Queue) != 1 || route != "旧队列" && s.Queue[0].ImportScope != "scope-A" || !b.startReadyBatch(&s, now) {
+				t.Fatal("导入队列未绑定原始归属")
+			}
+			if err := b.processBatchLink(ctx, &s); err != nil {
+				t.Fatal(err)
+			}
+			if importer.imports != 0 || s.Pending == nil || !strings.Contains(s.Pending.Text, "重新发送") {
+				t.Fatal("无有效归属的队列提交了导入")
+			}
+		})
 	}
 }

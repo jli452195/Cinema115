@@ -153,7 +153,7 @@ func TestCollectionPollingCollectsAndPreservesReplies(t *testing.T) {
 	defer cancel()
 	var methods []string
 	var references []int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Offset    int64  `json:"offset"`
 			Text      string `json:"text"`
@@ -221,7 +221,7 @@ func TestCollectionSurvivesRestartWithoutRewindingOffset(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/getUpdates") {
 			var in struct {
 				Offset int64 `json:"offset"`
@@ -272,7 +272,7 @@ func TestCollectionCancellationKeepsWaitingDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/getUpdates") {
 			t.Error("等待结束前发送了开始提示")
 		}

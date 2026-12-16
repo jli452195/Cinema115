@@ -20,6 +20,14 @@ import (
 )
 
 type Telegram struct {
+	shareKey                   []byte
+	BotName                    string
+	BotUsername                string
+	NotificationChatID         string
+	FollowQuery                botQuery
+	AnimeQuery                 botQuery
+	PoolQuery                  botQuery
+	ED2KShareQuery             botQuery
 	BotID                      string
 	Token                      string
 	AllowedChats               map[int64]bool
@@ -91,6 +99,7 @@ type telegramMessage struct {
 	} `json:"chat"`
 }
 type telegramUpdate struct {
+	documentKeys  []string
 	ID            int64                  `json:"update_id"`
 	Message       *telegramMessage       `json:"message"`
 	CallbackQuery *telegramCallbackQuery `json:"callback_query"`
@@ -99,7 +108,8 @@ type telegramUpdate struct {
 type telegramCallbackQuery struct {
 	ID   string `json:"id"`
 	From struct {
-		ID int64 `json:"id"`
+		ID    int64 `json:"id"`
+		IsBot bool  `json:"is_bot"`
 	} `json:"from"`
 	Message *telegramCallbackMessage `json:"message"`
 	Data    string                   `json:"data"`
@@ -114,26 +124,51 @@ type telegramCallbackMessage struct {
 }
 
 type pendingCallbackAnswer struct {
-	ID   string `json:"id"`
-	Text string `json:"text,omitempty"`
+	ChatID int64  `json:"chatID,omitempty"`
+	ID     string `json:"id"`
+	Text   string `json:"text,omitempty"`
 }
 
 type pendingReply struct {
-	UpdateID         int64  `json:"updateID"`
-	ChatID           int64  `json:"chatID"`
-	Text             string `json:"text"`
-	ParseMode        string `json:"parseMode,omitempty"`
-	MessageID        int64  `json:"messageID,omitempty"`
-	ThreadID         int64  `json:"threadID,omitempty"`
-	PreviewURL       string `json:"previewURL,omitempty"`
-	EditMessageID    int64  `json:"editMessageID,omitempty"`
-	OptionalEdit     bool   `json:"optionalEdit,omitempty"`
-	ReplyMarkup      any    `json:"replyMarkup,omitempty"`
-	CaptureMessageID bool   `json:"captureMessageID,omitempty"`
+	CapturePanelMessage bool   `json:"capturePanelMessage,omitempty"`
+	EditPanel           bool   `json:"editPanel,omitempty"`
+	ModeGeneration      uint64 `json:"modeGeneration,omitempty"`
+	Query               string `json:"query,omitempty"`
+	UpdateID            int64  `json:"updateID"`
+	ChatID              int64  `json:"chatID"`
+	Text                string `json:"text"`
+	ParseMode           string `json:"parseMode,omitempty"`
+	MessageID           int64  `json:"messageID,omitempty"`
+	ThreadID            int64  `json:"threadID,omitempty"`
+	PreviewURL          string `json:"previewURL,omitempty"`
+	EditMessageID       int64  `json:"editMessageID,omitempty"`
+	OptionalEdit        bool   `json:"optionalEdit,omitempty"`
+	ReplyMarkup         any    `json:"replyMarkup,omitempty"`
+	CaptureMessageID    bool   `json:"captureMessageID,omitempty"`
+}
+
+// 富文本由各自的格式化器控制长度，直接截断会破坏标签。
+func (p *pendingReply) limitPlainText() bool {
+	if p == nil || p.ParseMode != "" {
+		return false
+	}
+	text := shortReply(p.Text, 4096)
+	if text == p.Text {
+		return false
+	}
+	// 截断位置若在提取码中间，不保留半截密码或无效链接。
+	if i := strings.LastIndex(text, "password="); i >= 0 && len(text)-i < len("password=****…") {
+		start := strings.LastIndexAny(text[:i], " \t\r\n") + 1
+		text = text[:start] + "…"
+	}
+	p.Text = text
+	return true
 }
 
 // 引用当前聊天收到的原消息，转发来源的消息编号不能用于当前聊天的回复。
-func (p *pendingReply) request() map[string]any {
+func (p pendingReply) request() map[string]any {
+	p.removeMaskedLink()
+	p.limitPlainText()
 	input := map[string]any{"chat_id": p.ChatID, "text": p.Text, "link_preview_options": map[string]any{"is_disabled": true}}
 	if p.ParseMode != "" {
 		input["parse_mode"] = p.ParseMode
@@ -179,6 +214,12 @@ func telegramPhotoBadRequest(description string) error {
 }
 
 type telegramState struct {
+	ActivePanels       []*activePanel              `json:"activePanels,omitempty"`
+	PanelCleanups      []panelCleanup              `json:"panelCleanups,omitempty"`
+	ShareReplyDigest   string                      `json:"shareReplyDigest,omitempty"`
+	ModeGeneration     uint64                      `json:"modeGeneration,omitempty"`
+	CommandMenuHash    string                      `json:"commandMenuHash,omitempty"`
+	ChatModes          []*chatModeLock             `json:"chatModes,omitempty"`
 	TextDocuments      []*pendingTextDocument      `json:"textDocuments,omitempty"`
 	ResourceSelections []*pendingResourceSelection `json:"resourceSelections,omitempty"`
 	CallbackAnswers    []*pendingCallbackAnswer    `json:"callbackAnswers,omitempty"`
@@ -267,6 +308,8 @@ func (b *Telegram) call(ctx context.Context, method string, input, output any) e
 }
 
 func (b *Telegram) save(state telegramState) error {
+	b.sanitizeShareSnapshots(&state)
+	b.maskShareResults(&state)
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -322,11 +365,39 @@ func (b *Telegram) Run(ctx context.Context) error {
 			return fmt.Errorf("Telegram 按钮回复队列无效")
 		}
 	}
+	now := time.Now()
+	b.pruneModes(&state, now)
+	changed := b.sanitizeShareSnapshots(&state)
+	changed = b.prunePanels(&state, now) || changed
+	// 先核验完整回复，再处理旧版遗留的长文本，避免截断使原文摘要失效。
+	changed = b.restoreShareResults(&state) || changed
+	changed = b.restorePanels(ctx, &state, now) || changed
+	changed = state.Pending.limitPlainText() || changed
+	for _, reply := range state.Replies {
+		changed = reply.limitPlainText() || changed
+	}
+	if changed {
+		if err := b.save(state); err != nil {
+			return fmt.Errorf("更新 Telegram 处理进度: %w", err)
+		}
+	}
+	b.syncCommands(ctx, &state)
+	cleanups, stopCleaner := b.panelCleaner(ctx)
+	defer stopCleaner()
 	replyFailed := false
 	for ctx.Err() == nil {
+		if b.prunePanels(&state, time.Now()) || len(state.PanelCleanups) > 0 {
+			b.dispatchPanelCleanups(&state, cleanups)
+			if err := b.save(state); err != nil {
+				return fmt.Errorf("保存 Telegram 面板回收进度: %w", err)
+			}
+		}
 		if len(state.CallbackAnswers) > 0 {
 			answer := state.CallbackAnswers[0]
-			err := b.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": answer.ID, "text": answer.Text}, nil)
+			var err error
+			if b.AllowedChats[answer.ChatID] {
+				err = b.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": answer.ID, "text": answer.Text}, nil)
+			}
 			if ctx.Err() != nil {
 				break
 			}
@@ -347,8 +418,15 @@ func (b *Telegram) Run(ctx context.Context) error {
 		}
 		if state.Pending != nil {
 			pending := state.Pending
+			if !state.preparePanelReply(pending) {
+				state.Pending = nil
+				if err := b.save(state); err != nil {
+					return fmt.Errorf("保存 Telegram 面板替换进度: %w", err)
+				}
+				continue
+			}
 			// 白名单变化后，不再向已移除的聊天补发旧回复。
-			if !b.AllowedChats[pending.ChatID] {
+			if !b.AllowedChats[pending.ChatID] || pending.Query != "" && b.query(pending.Query) == nil {
 				state.Offset = max(state.Offset, pending.UpdateID+1)
 				state.Pending = nil
 				state.Batch = nil
@@ -361,7 +439,7 @@ func (b *Telegram) Run(ctx context.Context) error {
 			var sent telegramMessage
 			var output any
 			starting := state.Batch != nil && state.Batch.Next == 0
-			captureMessage := starting || pending.CaptureMessageID
+			captureMessage := starting || pending.CaptureMessageID || pending.CapturePanelMessage
 			if pending.EditMessageID > 0 {
 				method = "editMessageText"
 			} else if captureMessage {
@@ -369,6 +447,10 @@ func (b *Telegram) Run(ctx context.Context) error {
 			}
 			if err := b.call(ctx, method, pending.request(), output); err != nil {
 				if pending.OptionalEdit && pending.EditMessageID > 0 {
+					// 编辑结果不确定时，后续仅撤键盘，以免误删原本需要保留的正文。
+					if p := state.activePanel(pending.ChatID); pending.EditPanel && p != nil && p.MessageID == pending.EditMessageID {
+						p.KeepText = true
+					}
 					// 选择已和业务队列一起落盘，清理按钮失败不能阻塞已接收任务或重复执行选择。
 					b.Logs.Append("Telegram", "", "Bot", "DEBUG", "选择提示未能更新，已保存的选择结果仍然有效")
 					state.Pending = nil
@@ -421,6 +503,16 @@ func (b *Telegram) Run(ctx context.Context) error {
 					if selection != nil && selection.UpdateID == pending.UpdateID {
 						selection.PromptMessageID = sent.ID
 						break
+					}
+				}
+			}
+			if pending.CapturePanelMessage {
+				if p := state.activePanel(pending.ChatID); p != nil && p.UpdateID == pending.UpdateID {
+					if sent.ID > 0 {
+						p.MessageID = sent.ID
+						p.Expires = time.Now().Add(panelLifetime)
+					} else {
+						state.retirePanel(pending.ChatID)
 					}
 				}
 			}

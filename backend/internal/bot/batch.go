@@ -10,29 +10,31 @@ import (
 )
 
 type messageBatch struct {
-	cloudExecution    service.CloudDownloadBatchExecution
-	shareExecution    service.ShareLinkTransferExecution
-	generationContext func(context.Context) context.Context
-	ShareSettings     *service.AutomationSettings `json:"shareSettings,omitempty"`
-	SourceMessageIDs  []int64                     `json:"sourceMessageIDs,omitempty"`
-	ReadyAt           time.Time                   `json:"readyAt,omitempty"`
-	Mode              string                      `json:"mode,omitempty"`
-	TextDocument      bool                        `json:"textDocument,omitempty"`
-	TextResult        *textBatchResult            `json:"textResult,omitempty"`
-	ED2KSTRMTarget    model.ED2KSTRMTarget        `json:"ed2kSTRMTarget,omitempty"`
-	ED2KShareTarget   *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
-	ED2KRequestID     string                      `json:"ed2kRequestID,omitempty"`
-	CloudTargetID     string                      `json:"cloudTargetID,omitempty"`
-	CloudTargetName   string                      `json:"cloudTargetName,omitempty"`
-	CloudTarget       service.CloudDownloadConfig `json:"cloudTarget,omitempty"`
-	ShareTarget       service.ShareTransferTarget `json:"shareTarget,omitempty"`
-	UpdateID          int64                       `json:"updateID"`
-	ChatID            int64                       `json:"chatID"`
-	Items             []messageShare              `json:"items"`
-	Next              int                         `json:"next"`
-	MessageID         int64                       `json:"messageID,omitempty"`
-	ThreadID          int64                       `json:"threadID,omitempty"`
-	StatusMessageID   int64                       `json:"statusMessageID,omitempty"`
+	ImportScope         string `json:"importScope,omitempty"`
+	cloudExecution      service.CloudDownloadBatchExecution
+	shareExecution      service.ShareLinkTransferExecution
+	generationContext   func(context.Context) context.Context
+	ShareSettings       *service.AutomationSettings `json:"shareSettings,omitempty"`
+	ShareSettingsDigest string                      `json:"shareSettingsDigest,omitempty"`
+	SourceMessageIDs    []int64                     `json:"sourceMessageIDs,omitempty"`
+	ReadyAt             time.Time                   `json:"readyAt,omitempty"`
+	Mode                string                      `json:"mode,omitempty"`
+	TextDocument        bool                        `json:"textDocument,omitempty"`
+	TextResult          *textBatchResult            `json:"textResult,omitempty"`
+	ED2KSTRMTarget      model.ED2KSTRMTarget        `json:"ed2kSTRMTarget,omitempty"`
+	ED2KShareTarget     *service.ED2KShareBotTarget `json:"ed2kShareTarget,omitempty"`
+	ED2KRequestID       string                      `json:"ed2kRequestID,omitempty"`
+	CloudTargetID       string                      `json:"cloudTargetID,omitempty"`
+	CloudTargetName     string                      `json:"cloudTargetName,omitempty"`
+	CloudTarget         service.CloudDownloadConfig `json:"cloudTarget,omitempty"`
+	ShareTarget         service.ShareTransferTarget `json:"shareTarget,omitempty"`
+	UpdateID            int64                       `json:"updateID"`
+	ChatID              int64                       `json:"chatID"`
+	Items               []messageShare              `json:"items"`
+	Next                int                         `json:"next"`
+	MessageID           int64                       `json:"messageID,omitempty"`
+	ThreadID            int64                       `json:"threadID,omitempty"`
+	StatusMessageID     int64                       `json:"statusMessageID,omitempty"`
 }
 
 // 按业务保存提交进度。需要凭据快照的转存批次在重启后停止剩余链接。

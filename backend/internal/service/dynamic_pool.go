@@ -154,6 +154,11 @@ type PoolAccountStatus struct {
 func (p *DynamicPool) AccountStatus(a P115Account) PoolAccountStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.accountStatusLocked(P115AccountView{ID: a.ID, UID: a.UID, Revision: a.Revision, Configured: a.Cookie != "", PlaybackParentCID: a.PlaybackParentCID}, p.now().UnixMilli())
+}
+
+// 只需要公开配置字段和同一时点的租约，不向状态查询传递凭据。
+func (p *DynamicPool) accountStatusLocked(a P115AccountView, now int64) PoolAccountStatus {
 	v := PoolAccountStatus{State: "unknown", Mode: p.doc.Modes[a.ID]}
 	if v.Mode == "" {
 		v.Mode = "enabled"
@@ -161,25 +166,25 @@ func (p *DynamicPool) AccountStatus(a P115Account) PoolAccountStatus {
 	if h, ok := p.doc.Health[a.ID]; ok && h.Revision == a.Revision {
 		v.State, v.RetryAt = h.State, h.Until
 		v.CheckedAt = h.CheckedAt
-		if h.Until > 0 && h.Until <= p.now().UnixMilli() {
+		if h.Until > 0 && h.Until <= now {
 			v.State = "pending"
 			v.RetryAt = 0
 		}
 	}
 	for _, h := range p.doc.Health {
-		if h.UID == a.UID && h.State == "throttled" && h.Until > p.now().UnixMilli() {
+		if h.UID == a.UID && h.State == "throttled" && h.Until > now {
 			v.State = "throttled"
 			v.RetryAt = max(v.RetryAt, h.Until)
 		}
 	}
-	if a.Cookie == "" || a.PlaybackParentCID == "" {
+	if !a.Configured || a.PlaybackParentCID == "" {
 		v.State = "unconfigured"
 	}
-	if p.doc.GlobalUntil > p.now().UnixMilli() {
+	if p.doc.GlobalUntil > now {
 		v.State = "throttled"
 		v.RetryAt = max(v.RetryAt, p.doc.GlobalUntil)
 	}
-	occupancy := poolUIDOccupancy(p.doc, a.UID, p.now().UnixMilli())
+	occupancy := poolUIDOccupancy(p.doc, a.UID, now)
 	v.Sessions, v.Active, v.Preparing, v.Residual = occupancy.total, occupancy.active, occupancy.preparing, occupancy.residual
 	return v
 }

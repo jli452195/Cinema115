@@ -24,7 +24,7 @@ func TestShareTransferPollingSelectsPurposeAndDirectoryAndCompletesBatch(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	steps := make(chan string, 20)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		var input map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Errorf("decode Telegram request: %v", err)

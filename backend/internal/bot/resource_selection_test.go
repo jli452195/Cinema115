@@ -22,20 +22,26 @@ import (
 const resourceMagnetLink = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 
 type resourceReadyImporter struct {
+	scope   string
 	check   func(context.Context) error
 	checks  int
 	imports int
 }
 
-func (f *resourceReadyImporter) CheckImportReady(ctx context.Context) error {
+func (f *resourceReadyImporter) BotImportScope(ctx context.Context) (string, error) {
 	f.checks++
 	if f.check != nil {
-		return f.check(ctx)
+		if err := f.check(ctx); err != nil {
+			return "", err
+		}
 	}
-	return nil
+	if f.scope == "" {
+		return "test-scope", nil
+	}
+	return f.scope, nil
 }
 
-func (f *resourceReadyImporter) ImportToTarget(context.Context, model.ED2KSTRMTarget, []string, string) (model.ED2KSTRMImportResult, error) {
+func (f *resourceReadyImporter) ImportToBoundTarget(context.Context, model.ED2KSTRMTarget, []string, string, string) (model.ED2KSTRMImportResult, error) {
 	f.imports++
 	return model.ED2KSTRMImportResult{Tasks: []model.ED2KSTRMTask{{}}}, nil
 }
@@ -184,13 +190,15 @@ func TestTextDocumentShareSTRMDoesNotJoinMessageWindow(t *testing.T) {
 	now := time.Now()
 	settings := b.Settings.Value()
 	settings.ReshareEnabled, settings.TGBatchWaitSeconds = true, 5
+	choice := resourceChoice{Kind: "share_strm"}
+	choice.ShareSettings, choice.ShareSettingsDigest = b.shareSnapshot(settings)
 	state := telegramState{}
 	b.enqueueShareSTRMBatch(&state, 1, cloudUpdate(1, 42, "private", "").Message,
-		resourceTestItems("https://115.com/s/first"), settings, false, now)
+		resourceTestItems("https://115.com/s/first"), choice, false, now)
 	b.enqueueShareSTRMBatch(&state, 2, cloudUpdate(2, 42, "private", "").Message,
-		resourceTestItems("https://115.com/s/attachment"), settings, true, now.Add(time.Second))
+		resourceTestItems("https://115.com/s/attachment"), choice, true, now.Add(time.Second))
 	b.enqueueShareSTRMBatch(&state, 3, cloudUpdate(3, 42, "private", "").Message,
-		resourceTestItems("https://115.com/s/second"), settings, false, now.Add(2*time.Second))
+		resourceTestItems("https://115.com/s/second"), choice, false, now.Add(2*time.Second))
 	if len(state.Queue) != 2 || state.Queue[0].TextDocument || !state.Queue[1].TextDocument {
 		t.Fatalf("分享 STRM 正文与 TXT 批次混合：%+v", state.Queue)
 	}
@@ -409,7 +417,11 @@ func TestResourceED2KBareCallbackRequiresOriginalSenderChatAndPrompt(t *testing.
 				callback.Data = resourceCallbackData(10, "2")
 			}
 			b.enqueueUpdates(context.Background(), &state, []telegramUpdate{{ID: 11, CallbackQuery: callback}}, now)
-			if len(state.Queue) != 0 || len(state.ResourceSelections) != 1 || len(state.CallbackAnswers) != 1 {
+			wantAnswers := 1
+			if mode == "unauthorized_chat" || mode == "missing_message" {
+				wantAnswers = 0
+			}
+			if len(state.Queue) != 0 || len(state.ResourceSelections) != 1 || len(state.CallbackAnswers) != wantAnswers {
 				t.Fatalf("伪造、未授权或错误索引的回调通过：%+v", state)
 			}
 		})
@@ -809,7 +821,7 @@ func TestResourceEmptyCommandsExplainDirectLinks(t *testing.T) {
 			b, cloud := newResourceSelectionTestBot(t)
 			state := telegramState{}
 			b.enqueueUpdates(context.Background(), &state, []telegramUpdate{cloudUpdate(10, 42, "private", command)}, time.Now())
-			if len(state.Queue) != 0 || len(state.ResourceSelections) != 0 || len(state.Replies) != 1 || cloud.calls != 0 || !strings.Contains(state.Replies[0].Text, "直接发送") {
+			if len(state.Queue) != 0 || len(state.ResourceSelections) != 0 || len(state.ChatModes) != 1 || len(state.Replies) != 1 || cloud.calls != 0 || !strings.Contains(state.Replies[0].Text, "直接发送") {
 				t.Fatalf("空命令没有提示直接发链接：%+v", state)
 			}
 		})
@@ -934,7 +946,7 @@ func runResourceSelectionHTTP(t *testing.T, editStatus int) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withCommandMenus(func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Offset      int64           `json:"offset"`
 			MessageID   int64           `json:"message_id"`

@@ -67,8 +67,13 @@ func NewManager(dataDir, secret string, generator ShareGenerator, settings *serv
 		return nil, fmt.Errorf("读取 Telegram 配置: %w", err)
 	}
 	m := &Manager{store: store, wake: make(chan struct{}, 1), source: "none"}
+	shareKey := deriveShareKey(secret)
 	m.newWorker = func(cfg BotConfig) (*Telegram, error) {
-		return NewTelegram(cfg.Token, cfg.AllowedChatIDs, dataDir, generator, settings)
+		worker, err := NewTelegram(cfg.Token, cfg.AllowedChatIDs, dataDir, generator, settings)
+		if worker != nil {
+			worker.shareKey = shareKey
+		}
+		return worker, err
 	}
 	if saved := store.Value(); saved != "" {
 		if err := json.Unmarshal([]byte(saved), &m.config); err != nil {

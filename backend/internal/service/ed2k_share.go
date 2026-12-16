@@ -48,10 +48,11 @@ type ED2KShareInput struct {
 }
 
 type ED2KShareBotTarget struct {
-	AccountID   string
-	OutputDir   string
-	StagingCID  string
-	StagingPath string
+	SettingsDigest string
+	AccountID      string
+	OutputDir      string
+	StagingCID     string
+	StagingPath    string
 }
 
 type ED2KShareTask struct {
@@ -145,6 +146,9 @@ func (s *ED2KShareService) settings(outputDir string) (P115Account, AutomationSe
 }
 
 func (s *ED2KShareService) State(ctx context.Context, limit, offset int) (ED2KShareState, error) {
+	if s == nil || s.store == nil || s.accounts == nil || s.shares == nil || s.shares.Settings == nil {
+		return ED2KShareState{}, ed2kShareSetupError("请先完成 ED2K 分享设置")
+	}
 	_, settings, readiness := s.settings("")
 	state := ED2KShareState{Ready: readiness == nil, DefaultOutputDir: settings.Generation.OutputDir, MaxLinks: MaxED2KShareLinks, Tasks: make([]ED2KShareTask, 0, limit)}
 	if readiness != nil {
@@ -171,11 +175,16 @@ func (s *ED2KShareService) BotTarget() (ED2KShareBotTarget, error) {
 	if s == nil || s.accounts == nil || s.shares == nil || s.shares.Settings == nil {
 		return ED2KShareBotTarget{}, ed2kShareSetupError("请先完成 ED2K 分享设置")
 	}
-	account, settings, err := s.settings("")
+	_, _, prepared, err := s.prepareTarget("")
 	if err != nil {
 		return ED2KShareBotTarget{}, err
 	}
-	return s.ed2kShareBotTarget(account.ID, settings.Generation.OutputDir), nil
+	return shareBotSnapshot(prepared), nil
+}
+
+func shareBotSnapshot(prepared model.EpisodeFillTarget) ED2KShareBotTarget {
+	return ED2KShareBotTarget{AccountID: prepared.AccountID, OutputDir: prepared.OutputDir, StagingCID: prepared.StagingCID, StagingPath: prepared.StagingPath,
+		SettingsDigest: DirectLinkKey(prepared.SettingsDigest, prepared.CredentialScope)}
 }
 
 func (s *ED2KShareService) ed2kShareBotTarget(accountID, outputDir string) ED2KShareBotTarget {
@@ -278,7 +287,7 @@ func (s *ED2KShareService) submit(ctx context.Context, input ED2KShareInput, exp
 	if err != nil {
 		return ED2KShareTask{}, err
 	}
-	target := ED2KShareBotTarget{AccountID: prepared.AccountID, OutputDir: prepared.OutputDir, StagingCID: prepared.StagingCID, StagingPath: prepared.StagingPath}
+	target := shareBotSnapshot(prepared)
 	if input.BotTarget != nil && *input.BotTarget != target {
 		return ED2KShareTask{}, ed2kShareSetupError("ED2K 分享设置已变化，请重新确认提交")
 	}
