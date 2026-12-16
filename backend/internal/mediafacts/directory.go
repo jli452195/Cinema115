@@ -96,10 +96,18 @@ func ResolveIdentity(name string, ctx DirectoryContext) Identity {
 // ResolveFilenameIdentity 仅按字段补缺；文件的明确声明始终优先，身份冲突保留可见。
 func ResolveFilenameIdentity(facts FilenameFacts, ctx DirectoryContext) Identity {
 	out, inherited := facts.Identity, ctx.Identity
+	// 只有文件整名印证目录的去年份标题时才采用裸年份，重复的数字片名仍保留原义。
+	if inherited.AlternativeYear != "" && out.Name != "" && out.AlternativeYear == "" &&
+		NameKey(out.Name) == NameKey(inherited.AlternativeName) && (out.Year == "" || out.Year == inherited.AlternativeYear) {
+		inherited.Name, inherited.Year, inherited.YearSource = inherited.AlternativeName, inherited.AlternativeYear, inherited.NameSource
+		// 同名只能印证裸年份的归属，不能把它升级为显式年份声明。
+		inherited.YearExplicit = false
+	}
 	if out.Name == "" && utf8.RuneCountInString(NameKey(inherited.Name)) > 1 {
 		out.Name, out.NameSource = inherited.Name, inherited.NameSource
 		out.ChineseTitle, out.EnglishTitle = inherited.ChineseTitle, inherited.EnglishTitle
 		out.AlternativeName, out.AlternativeYear = inherited.AlternativeName, inherited.AlternativeYear
+		out.AlternativeChineseTitle, out.AlternativeEnglishTitle = inherited.AlternativeChineseTitle, inherited.AlternativeEnglishTitle
 	} else if out.Name != "" && inherited.Name != "" && NameKey(out.Name) != NameKey(inherited.Name) {
 		out.ParentName = inherited.Name
 	}

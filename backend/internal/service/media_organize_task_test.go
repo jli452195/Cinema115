@@ -10,7 +10,81 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"strm115/backend/internal/mediafacts"
 )
+
+func TestMediaOrganizerRetryRebuildsUnmatchedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		old    mediafacts.Identity
+		want   int
+	}{
+		{"夏日福星.Twinkle.Twinkle.Lucky.Stars.1985.BluRay.REMUX.1080p.AVC.DTS-HD.MA.7.1.strm",
+			mediafacts.Identity{Name: "夏日福星 Twinkle Twinkle Lucky Stars 1985", AlternativeName: "夏日福星 Twinkle Twinkle Lucky Stars", AlternativeYear: "1985", Season: 1}, 18707},
+		{"天涯织女.2010【1080P】/天涯织女S01E36.strm",
+			mediafacts.Identity{Name: "天涯织", Kind: "tv", Season: 1, SeasonExplicit: true}, 106507},
+		{"[天涯赤子心].The.Champ.2010.Complete.WEB-DL.4K.HEVC.AAC-CMCTV/[天涯赤子心].The.Champ.2010.Ep38.WEB-DL.4K.HEVC.AAC-CMCTV.strm",
+			mediafacts.Identity{Name: "天涯赤子心] The Champ 2010", Kind: "tv", Season: 1}, 201718},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			run := mediaRegressionRun(tc.source)
+			run.Entries[0].Status = "needs_match"
+			run.Entries[0].Failure = &MediaOrganizeFailure{State: "stored"}
+			run.Entries[0].File.filenameFacts = &mediafacts.FilenameFacts{Identity: tc.old}
+			run.Groups[0].Identity = tc.old
+			if err := mediaPrepareRetry(&run, MediaOrganizeCorrection{FileID: tc.source}); err != nil {
+				t.Fatal(err)
+			}
+			group := &run.Groups[len(run.Groups)-1]
+			if group.Identity == tc.old || tc.want == 106507 && (!group.Identity.YearFromParent || group.Identity.Year != "2010") {
+				t.Fatalf("重试沿用旧身份或缺少同名目录年份: %+v", group.Identity)
+			}
+			organizer := MediaOrganizer{metadata: newMediaRegressionMetadata()}
+			if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.TMDBID != tc.want {
+				t.Fatalf("重试未命中预期作品: %+v %v", group, err)
+			}
+		})
+	}
+}
+
+func TestMediaOrganizerRetryKeepsCorrectionAndPendingWrite(t *testing.T) {
+	const source = "天涯织女.2010【1080P】/天涯织女S01E36.strm"
+	for _, state := range []string{"人工选片", "待核实移动", "待核实隔离", "跨云移动"} {
+		t.Run(state, func(t *testing.T) {
+			run := mediaRegressionRun(source)
+			run.Entries[0].Status = "error"
+			run.Groups[0].Identity.Name = "旧任务片名"
+			old := run.Groups[0].Identity
+			input := MediaOrganizeCorrection{FileID: source}
+			switch state {
+			case "人工选片":
+				season, episode := 3, 7
+				input.Kind, input.TMDBID, input.Season, input.Episode = "tv", 42, &season, &episode
+			case "待核实移动":
+				run.Entries[0].P115Move = &Media115MoveIntent{}
+			case "待核实隔离":
+				run.Entries[0].Failure = &MediaOrganizeFailure{State: "moving"}
+			case "跨云移动":
+				run.Entries[0].CD2Current = &MediaCD2Location{Path: "/target/file.strm"}
+			}
+			if err := mediaPrepareRetry(&run, input); err != nil {
+				t.Fatal(err)
+			}
+			if err := mediaPrepareRetry(&run, MediaOrganizeCorrection{FileID: source}); err != nil {
+				t.Fatal(err)
+			}
+			group := run.Groups[len(run.Groups)-1]
+			if state == "人工选片" {
+				if group.TMDBID != 42 || group.Kind != "tv" || group.Identity.Season != 3 || run.Entries[0].File.Episode != 7 {
+					t.Fatalf("再次重试丢失人工修正: %+v", group)
+				}
+			} else if group.Identity != old {
+				t.Fatalf("待核实写入被重新解析: %+v", group)
+			}
+		})
+	}
+}
 
 func TestMediaOrganizerTaskRetryOnlyFailedCompanions(t *testing.T) {
 	s, _, _, rule := newMediaOrganizeTest(t)

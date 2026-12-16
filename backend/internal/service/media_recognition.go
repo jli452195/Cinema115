@@ -57,8 +57,9 @@ const (
 )
 
 type mediaRecognitionQuery struct {
-	name     string
-	identity mediafacts.Identity
+	name        string
+	identity    mediafacts.Identity
+	alternative bool
 }
 
 type mediaRecognitionObservation struct {
@@ -127,17 +128,22 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 		kind = "multi"
 	}
 	queries := make([]mediaRecognitionQuery, 0, mediaRecognitionQueryLimit+2)
-	for _, title := range []string{identity.ChineseTitle, identity.EnglishTitle, identity.Name} {
-		if title != "" {
-			queries = append(queries, mediaRecognitionQuery{name: title, identity: identity})
+	addTitles := func(candidate mediafacts.Identity, alternative bool) {
+		for _, title := range []string{candidate.ChineseTitle, candidate.EnglishTitle, candidate.Name} {
+			if title != "" {
+				queries = append(queries, mediaRecognitionQuery{name: title, identity: candidate, alternative: alternative})
+			}
 		}
 	}
+	addTitles(identity, false)
 	if identity.AlternativeName != "" {
 		alternative := identity
 		alternative.Name, alternative.Year = identity.AlternativeName, identity.AlternativeYear
+		alternative.ChineseTitle, alternative.EnglishTitle = identity.AlternativeChineseTitle, identity.AlternativeEnglishTitle
 		alternative.YearFromParent, alternative.YearExplicit = false, false
 		alternative.AlternativeName, alternative.AlternativeYear = "", ""
-		queries = append(queries, mediaRecognitionQuery{name: alternative.Name, identity: alternative})
+		alternative.AlternativeChineseTitle, alternative.AlternativeEnglishTitle = "", ""
+		addTitles(alternative, true)
 	}
 	if identity.ParentName != "" && mediafacts.NameKey(identity.ParentName) != mediafacts.NameKey(identity.Name) {
 		queries = append(queries, mediaRecognitionQuery{name: identity.ParentName, identity: identity})
@@ -166,7 +172,7 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 			break
 		}
 		// 完整数字片名的搜索已被截断时，不将尾部数字改作年份。
-		if fullTitleTruncated && query.name == identity.AlternativeName {
+		if fullTitleTruncated && query.alternative {
 			continue
 		}
 		queried[queryKey] = true

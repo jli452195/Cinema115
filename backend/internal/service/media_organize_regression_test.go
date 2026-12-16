@@ -79,7 +79,15 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 	animation.Genres = []tmdb.Genre{{ID: 16}}
 	liveAction := tv(69812, "人渣的本愿真人版", "クズの本懐", "2017-01-18", 1)
 	liveAction.Genres = []tmdb.Genre{{ID: 18}}
+	weaver := tv(106507, "天涯织女", "天涯织女", "2010-08-14", 1)
+	weaver.EpisodeCount, weaver.Seasons[0].EpisodeCount = 36, 36
+	champ := tv(201718, "天涯赤子心", "天涯赤子心", "2010-11-12", 1)
+	champ.EpisodeCount, champ.Seasons[0].EpisodeCount = 38, 38
 	return &mediaRegressionMetadata{works: []mediaRegressionWork{
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 18707, Kind: "movie", Title: "夏日福星", OriginalTitle: "夏日福星", Date: "1985-08-15"}}, aliases: []string{"Twinkle, Twinkle, Lucky Stars"}},
+		{detail: weaver, aliases: []string{"A Weaver on the Horizon"}},
+		{detail: champ, aliases: []string{"Horizon True Heart", "爸爸再爱我一次"}},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 30547, Kind: "movie", Title: "舐犊情深", OriginalTitle: "The Champ", Date: "1979-04-04"}}},
 		{detail: tv(291674, "U探泰拉", "U探泰拉", "2025-05-16", 1)},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 1855165, Kind: "movie", Title: "快跑！孩子", OriginalTitle: "快跑！孩子", Date: "2026-12-06"}}},
 		{detail: tv(254630, "12 12 12", "12 12 12", "2026-11-12", 1)},
@@ -417,10 +425,10 @@ func TestMediaOrganizeRetryReparsesLegacyTitles(t *testing.T) {
 		if tc.work == "tv:254630" {
 			old.Name = "手动整理"
 		}
-		old.Season, run.Entries[0].File.Season = 3, 3
+		old.Season, old.SeasonExplicit, run.Entries[0].File.Season = 3, true, 3
 		pending := run.Entries[0]
 		pending.P115Move = &Media115MoveIntent{}
-		if got := mediaRetryEpisodeIdentity(&run, pending, *old); got != *old {
+		if got := mediaRetryIdentity(&run, &pending, *old); got != *old {
 			t.Fatal("待确认写入不应更换作品身份")
 		}
 		if err := mediaPrepareRetry(&run, MediaOrganizeCorrection{FileID: tc.source}); err != nil {

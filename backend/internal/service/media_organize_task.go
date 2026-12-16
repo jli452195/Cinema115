@@ -142,25 +142,8 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 			}
 		}
 		group := run.Groups[old]
-		// 未匹配的旧失败重试时，按当前词表重建片名；已选作品和未确认写入保持原计划。
-		if group.TMDBID == 0 && group.Identity.Kind != "movie" && group.Identity.Conflict == "" && video.P115Move == nil &&
-			(video.Failure == nil || video.Failure.State != "moving") && mediaIdentityDescriptionTag.MatchString(video.File.Name) {
-			identities, contexts := mediaScanIdentities(run, run.Entries)
-			inferred := video.File
-			identity := identities[inferred.ID]
-			if mediaOrganizeHasNumbering(inferred) {
-				identity = mediaResolveEpisodeIdentity(identity, &inferred, contexts)
-			}
-			if identity.Name != group.Identity.Name && identity.Conflict == "" {
-				group.Identity.Name, group.Identity.NameSource = identity.Name, identity.NameSource
-				group.Identity.Kind, group.Identity.KindSource = identity.Kind, identity.KindSource
-				if !video.File.EpisodeExplicit && input.Episode == nil {
-					video.File.Episode, video.File.EndEpisode = inferred.Episode, inferred.EndEpisode
-				}
-			}
-		}
 		if group.TMDBID == 0 && input.TMDBID == 0 {
-			group.Identity = mediaRetryEpisodeIdentity(run, *video, group.Identity)
+			group.Identity = mediaRetryIdentity(run, video, group.Identity)
 		}
 		group.ID = "task:" + input.FileID
 		if input.Season != nil {
@@ -199,21 +182,30 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 	return nil
 }
 
-// 旧失败可能丢失数字片名、双语标题或外层 ID。仅重算当前一集，保留人工季集和待核实的写入计划。
-func mediaRetryEpisodeIdentity(run *MediaOrganizeRun, video MediaOrganizeEntry, old mediafacts.Identity) mediafacts.Identity {
-	if !video.File.EpisodeExplicit || old.Kind == "movie" || old.Conflict != "" || video.P115Move != nil || video.CD2Current != nil ||
+// 未匹配任务按原始路径重建文件和目录声明，保留人工季集和待核实的写入计划。
+func mediaRetryIdentity(run *MediaOrganizeRun, video *MediaOrganizeEntry, old mediafacts.Identity) mediafacts.Identity {
+	if old.Conflict != "" || video.P115Move != nil || video.CD2Current != nil && (video.Failure == nil || video.Failure.State != "stored") ||
 		video.Failure != nil && video.Failure.State == "moving" {
 		return old
 	}
-	identities, _ := mediaScanIdentities(run, []MediaOrganizeEntry{video})
+	facts := mediaOrganizeFilenameFacts(video.File.Name)
+	video.File.filenameFacts = &facts
+	entries := []MediaOrganizeEntry{*video}
+	// 带描述标签的裸编号仍需同目录连续集号佐证。
+	if mediaIdentityDescriptionTag.MatchString(video.File.Name) {
+		entries = run.Entries
+	}
+	identities, contexts := mediaScanIdentities(run, entries)
 	fresh := identities[video.File.ID]
-	if fresh.Conflict != "" || fresh.Kind != "tv" || fresh.NameSource != "filename" || old.TMDBID != 0 && old.TMDBID != fresh.TMDBID {
+	if fresh.Conflict != "" || fresh.Name == "" && fresh.TMDBID == 0 || old.TMDBID != 0 && old.TMDBID != fresh.TMDBID {
 		return old
 	}
-	newBilingual := fresh.ChineseTitle != "" && old.ChineseTitle == ""
-	newNumeric := fresh.Name != old.Name && mediafacts.IsNumericTitle(fresh.Name)
-	if !newBilingual && !newNumeric && fresh.TMDBID == old.TMDBID {
-		return old
+	if mediaOrganizeHasNumbering(video.File) {
+		inferred := video.File
+		fresh = mediaResolveEpisodeIdentity(fresh, &inferred, contexts)
+		if !video.File.EpisodeExplicit {
+			video.File.Episode, video.File.EndEpisode = inferred.Episode, inferred.EndEpisode
+		}
 	}
 	if old.SeasonExplicit {
 		fresh.Season, fresh.SeasonExplicit, fresh.SeasonSource = old.Season, true, old.SeasonSource

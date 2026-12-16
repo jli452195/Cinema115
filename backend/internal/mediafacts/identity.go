@@ -27,22 +27,25 @@ type Identity struct {
 	YearExplicit   bool `json:"yearExplicit,omitempty"`
 	SeasonExplicit bool `json:"seasonExplicit,omitempty"`
 	// 裸年份保留完整片名和“片名＋年份”两种解释，不能直接当作明确声明冲突。
-	AlternativeName   string `json:"alternativeName,omitempty"`
-	AlternativeYear   string `json:"alternativeYear,omitempty"`
-	ContentType       string `json:"contentType,omitempty"`
-	NameSource        string `json:"-"`
-	YearSource        string `json:"-"`
-	KindSource        string `json:"-"`
-	TMDBIDSource      string `json:"-"`
-	SeasonSource      string `json:"-"`
-	ContentTypeSource string `json:"-"`
-	Conflict          string `json:"conflict,omitempty"`
+	AlternativeName         string `json:"alternativeName,omitempty"`
+	AlternativeYear         string `json:"alternativeYear,omitempty"`
+	AlternativeChineseTitle string `json:"alternativeChineseTitle,omitempty"`
+	AlternativeEnglishTitle string `json:"alternativeEnglishTitle,omitempty"`
+	ContentType             string `json:"contentType,omitempty"`
+	NameSource              string `json:"-"`
+	YearSource              string `json:"-"`
+	KindSource              string `json:"-"`
+	TMDBIDSource            string `json:"-"`
+	SeasonSource            string `json:"-"`
+	ContentTypeSource       string `json:"-"`
+	Conflict                string `json:"conflict,omitempty"`
 }
 
 var identityID = regexp.MustCompile(`(?i)[\[{]tmdb(?:id)?[=-](\d+)[\]}]`)
 var identityYear = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])((?:19|20)\d{2})`)
 var identityYearRange = regexp.MustCompile(`(?:19|20)\d{2}\s*[-~～至到]\s*(?:19|20)\d{2}`)
-var identitySeason = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S|SEASON[ ._-]*)(\d{1,4})(?:E|$|[^0-9])|第\s*([0-9一二三四五六七八九十]+)\s*季`)
+var identitySeason = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])((?:S|SEASON[ ._-]*)(\d{1,4}))(?:E|$|[^0-9])|第\s*([0-9一二三四五六七八九十]+)\s*季`)
+var identityExplicitEpisode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])((?:EPISODE|EP)[ ._-]*\d+)(?:v\d+)?(?:$|[^a-z0-9])|第\s*\d+\s*[集话話]`)
 var identityEpisode = regexp.MustCompile(`(?i)(?:^|[ ._\-])S\d{1,4}[ ._-]*E\d+|(?:^|[ ._\-])(?:EPISODE|EP|E)[ ._-]*\d+|[ ._]+-[ ._]*\d+|第\s*\d+\s*[集话話]|[\[【]\d{1,4}(?:v\d+)?[\]】]`)
 var identitySpec = regexp.MustCompile(`(?i)(?:^|[ ._\[【(（-])(?:\d{3,4}[pi]|\d{3,4}\s*[x×]\s*\d{3,4}|[48]K|WEB[ ._-]?DL|WEBRIP|BLU[ ._-]?RAY|BD(?:RIP)?|REMUX|HDTV|HEVC|AVC|X26[45]|H[ .]?26[45]|AAC|FLAC|DUAL AUDIO|10BIT|CHS|CHT|SC_TC|GB|BIG5|MP4|MKV)(?:$|[^a-z0-9])`)
 var identityGroup = regexp.MustCompile(`(?i)字幕[组組]|(?:SUBS?|RAWS?)$|^(?:SubsPlease|VCB(?:-S)?|Cleo|ANK|LoliHouse|Nix)(?:$|[-_ ])`)
@@ -60,7 +63,8 @@ var identityVersion = regexp.MustCompile(`(?i)(?:^|[ ._-])(?:V|REV)[0-9]{1,3}(?:
 func ParseIdentity(name string, parents ...string) Identity {
 	out := Identity{Season: 1}
 	parts := append([]string{strings.TrimSuffix(name, path.Ext(name))}, parents...)
-	tvContext := identitySeason.MatchString(name)
+	explicitEpisode := identityExplicitEpisode.MatchString(parts[0])
+	tvContext := identitySeason.MatchString(parts[0]) || explicitEpisode
 	for _, parent := range parents[:min(len(parents), 2)] {
 		tvContext = tvContext || identitySeason.MatchString(parent) || identityEpisodeCount.MatchString(parent)
 	}
@@ -99,10 +103,10 @@ func ParseIdentity(name string, parents ...string) Identity {
 				out.KindSource = source
 				out.SeasonExplicit = true
 				out.SeasonSource = source
-				if m[1] != "" {
-					out.Season, _ = strconv.Atoi(m[1])
+				if m[2] != "" {
+					out.Season, _ = strconv.Atoi(m[2])
 				} else {
-					out.Season = chineseSeason(m[2])
+					out.Season = chineseSeason(m[3])
 				}
 			}
 		}
@@ -113,18 +117,22 @@ func ParseIdentity(name string, parents ...string) Identity {
 		value = identityStripGroup(value)
 		year, strongYear := identityYearDeclaration(value)
 		ambiguousYear := year != nil && i == 0 && !tvContext && !strongYear
-		if year != nil && !ambiguousYear && out.Year == "" {
-			out.Year = value[year[0]:year[1]]
-			out.YearFromParent = i > 0
-			out.YearSource = source
-			out.YearExplicit = strongYear
-		}
 		end := len(value)
 		if year != nil && !ambiguousYear {
 			end = year[0]
 		}
-		for _, pattern := range []*regexp.Regexp{identityYearRange, identityEpisode, identitySeason, identitySpec, identitySpecial, identityMovieTag, identityEpisodeCount} {
+		// 英文季集标记前的边界可能是片名末尾的汉字，截断时只取标记自身的起点。
+		for _, pattern := range []*regexp.Regexp{identitySeason, identityExplicitEpisode} {
+			if loc := pattern.FindStringSubmatchIndex(value); loc != nil {
+				end = min(end, max(loc[0], loc[2]))
+			}
+		}
+		for _, pattern := range []*regexp.Regexp{identityYearRange, identityEpisode, identitySpec, identitySpecial, identityMovieTag, identityEpisodeCount} {
 			if loc := pattern.FindStringIndex(value); loc != nil && loc[0] < end {
+				// 破折号后的四位裸年份仍有片名和发行年两种解释。
+				if pattern == identityEpisode && ambiguousYear && loc[1] == year[1] && loc[0] < year[0] {
+					continue
+				}
 				end = loc[0]
 			}
 		}
@@ -133,10 +141,9 @@ func ParseIdentity(name string, parents ...string) Identity {
 				end = loc[0]
 			}
 		}
-		// Reuse the release parser's ambiguity checks. Bare numbers in film
-		// names are retained unless the file has credible episode context.
 		// 明确编号已提供截断位置，不能再用相同数字截掉编号前的正式片名。
-		if !identityMovie.MatchString(value) && !identityEpisode.MatchString(value) {
+		if !identityMovie.MatchString(value) && !identityEpisode.MatchString(value) && !(i == 0 && explicitEpisode) &&
+			!ParseStandardCoordinates(value).Valid {
 			parsed, err := releaseparse.Title(value)
 			if err == nil && parsed.Kind == "episode" && identityBareEpisode.MatchString(parsed.RawEpisode) && (tvContext || year == nil && strings.HasPrefix(parsed.RawEpisode, "0")) {
 				if start := strings.LastIndex(value[:end], parsed.RawEpisode); start > 0 {
@@ -144,30 +151,40 @@ func ParseIdentity(name string, parents ...string) Identity {
 				}
 			}
 		}
-		title := strings.Trim(strings.NewReplacer("_", " ", ".", " ").Replace(value[:end]), " []【】()（）- ")
-		if ambiguousYear && year[0] < end {
-			prefix := strings.Trim(strings.NewReplacer("_", " ", ".", " ").Replace(value[:year[0]]), " []【】()（）- ")
-			title = strings.TrimSpace(prefix + " " + strings.NewReplacer("_", " ", ".", " ").Replace(value[year[0]:end]))
+		var title, alternative, chinese, english string
+		if !ambiguousYear {
+			title, chinese, english = identityTitles(value[:end])
+		} else if year[0] < end {
+			// 保留完整数字片名优先级，只有备选解释使用年份前的原始双语边界。
+			alternative, chinese, english = identityTitles(value[:year[0]])
+			title = strings.TrimSpace(alternative + " " + identityTitleSeparators.Replace(value[year[0]:end]))
+		} else {
+			title = strings.Trim(identityTitleSeparators.Replace(value[:end]), " []【】()（）-")
 		}
 		key := NameKey(title)
-		// 数字片名须有独立年份证据；已整理的多段数字标题也可以由后面的标准季集坐标印证。
+		if year != nil && !ambiguousYear && out.Year == "" {
+			// 直接传入父目录时保留季包、电影标签和副标题的弱提示，普通异名目录不补裸年份。
+			if !fileName || strongYear || key == NameKey(out.Name) || strings.HasPrefix(title, out.Name+" ") ||
+				identitySeason.MatchString(value) || identityEpisodeCount.MatchString(value) || identityMovie.MatchString(value) {
+				out.Year = value[year[0]:year[1]]
+				out.YearFromParent = i > 0
+				out.YearSource = source
+				out.YearExplicit = strongYear
+			}
+		}
+		// 独立四位年份可作电影片名，其余数字标题仍须发行年或标准坐标印证。
 		digits := onlyDigits(key)
 		numericTitle := i == 0 && digits && key != out.Year && IsNumericTitle(title) &&
-			(year != nil && (strongYear || len(key) == 4) || strings.Contains(title, " ") && ParseStandardCoordinates(value).Valid)
+			(year != nil && (strongYear || len(key) == 4) || !tvContext && len(title) == 4 && identityYear.MatchString(title) ||
+				strings.Contains(title, " ") && ParseStandardCoordinates(value).Valid)
 		if out.Name == "" && key != "" && (!digits || numericTitle) && key != "season" && key != "specials" && key != "sp" {
-			if !ambiguousYear {
-				out.ChineseTitle, out.EnglishTitle = identityBilingualTitles(value[:end])
-				if out.ChineseTitle != "" {
-					title = out.ChineseTitle + " " + out.EnglishTitle
-				}
-			}
 			out.Name = title
 			out.NameSource = source
-			if ambiguousYear && year[0] < end {
-				alternative := strings.Trim(strings.NewReplacer("_", " ", ".", " ").Replace(value[:year[0]]), " []【】()（）- ")
-				if NameKey(alternative) != "" && NameKey(alternative) != key {
-					out.AlternativeName, out.AlternativeYear = alternative, value[year[0]:year[1]]
-				}
+			if !ambiguousYear {
+				out.ChineseTitle, out.EnglishTitle = chinese, english
+			} else if altKey := NameKey(alternative); altKey != "" && altKey != key {
+				out.AlternativeName, out.AlternativeYear = alternative, value[year[0]:year[1]]
+				out.AlternativeChineseTitle, out.AlternativeEnglishTitle = chinese, english
 			}
 		}
 		if i == 0 {
@@ -178,6 +195,9 @@ func ParseIdentity(name string, parents ...string) Identity {
 				out.ParentName = title
 			}
 		}
+	}
+	if explicitEpisode && out.Kind == "" {
+		out.Kind, out.KindSource = "tv", "filename"
 	}
 	return out
 }

@@ -187,6 +187,63 @@ func TestMediaRecognitionAlternativeYearDoesNotInheritParentDeclaration(t *testi
 	}
 }
 
+func TestMediaRecognitionParentBareYearRequiresDeclaredSeason(t *testing.T) {
+	for _, tc := range []struct {
+		source          string
+		season          int
+		explicit, match bool
+	}{
+		{"天涯织女.2010【1080P】/天涯织女.S02E01.strm", 2, false, false},
+		{"天涯织女.2010【1080P】/天涯织女S01E36.strm", 1, false, true},
+		{"天涯织女 (2010)/天涯织女.S02E01.strm", 2, true, true},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			identity := mediaRegressionRun(tc.source).Groups[0].Identity
+			if identity.Year != "2010" || !identity.YearFromParent || identity.YearExplicit != tc.explicit ||
+				!identity.SeasonExplicit || identity.Season != tc.season {
+				t.Fatalf("目录年份或文件季号声明不符: %+v", identity)
+			}
+			match, decision, err := recognizeMediaWithDecision(context.Background(), newMediaRegressionMetadata(), identity)
+			if err != nil || (match != nil) != tc.match || match == nil && decision.ResultCode != "SEASON_MISMATCH" ||
+				match != nil && (match.Detail.ID != 106507 || match.Season != tc.season) {
+				t.Fatalf("弱目录年份不能替代显式季核验，强年份仍沿用原规则: %+v %+v %v", match, decision, err)
+			}
+		})
+	}
+}
+
+func TestMediaRecognitionBilingualYearEvidence(t *testing.T) {
+	const film = "夏日福星.Twinkle.Twinkle.Lucky.Stars.1985.BluRay.REMUX.1080p.AVC.DTS-HD.MA.7.1.strm"
+	const episode = "[天涯赤子心].The.Champ.2010.Ep38.WEB-DL.4K.HEVC.AAC-CMCTV.strm"
+	for _, tc := range []struct {
+		name, source, kind, title, date string
+	}{
+		{"电影同名错年", film, "movie", "夏日福星", "1986-08-15"},
+		{"仅英文名和年份相符", film, "movie", "Twinkle, Twinkle, Lucky Stars", "1985-08-15"},
+		{"同英文名旧电影", episode, "movie", "The Champ", "1979-04-04"},
+		{"同年电影不能替代剧集", episode, "movie", "天涯赤子心", "2010-11-12"},
+		{"同年剧集只有英文名", episode, "tv", "The Champ", "2010-11-12"},
+		{"剧集同名错年", episode, "tv", "天涯赤子心", "2011-11-12"},
+		{"同名目录裸年份约束", "天涯织女.2010【1080P】/天涯织女S01E36.strm", "tv", "天涯织女", "2009-08-14"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMediaDecisionMetadata(tmdb.Item{ID: 1, Kind: tc.kind, Title: tc.title, Date: tc.date})
+			identity := mediaRegressionRun(tc.source).Groups[0].Identity
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+			if err != nil || match != nil || len(f.queries) == 0 {
+				t.Fatalf("不能放宽中文片名、年份或类型: %+v %+v %v", identity, decision, err)
+			}
+		})
+	}
+	identity := mediafacts.ParseIdentity(film)
+	f := newMediaDecisionMetadata(tmdb.Item{ID: 18707, Kind: "movie", Title: "夏日福星", Date: "1985-08-15"})
+	match, _, err := recognizeMediaWithDecision(context.Background(), f, identity)
+	if err != nil || match == nil || match.Detail.ID != 18707 || len(f.queries) != 2 ||
+		f.queries[0].Query != identity.Name || f.queries[1].Query != "夏日福星" {
+		t.Fatalf("先查完整数字标题，备选优先查中文整名: %+v %+v %v", match, f.queries, err)
+	}
+}
+
 func TestMediaRecognitionSeasonYearWithoutSeasonReader(t *testing.T) {
 	f := &mediaRecognitionFake{items: []tmdb.Item{{ID: 42, Kind: "tv", Title: "Work", Date: "2013-01-01"}}}
 	match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.ParseIdentity("Work.2021.S00E169.mkv"))

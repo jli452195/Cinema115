@@ -144,20 +144,21 @@ func (s *mediaRecognitionSearch) rejectSeason(code, message string) {
 }
 
 func (s *mediaRecognitionSearch) season(ctx context.Context, identity mediafacts.Identity, detail *tmdb.Detail, names []string, year string) (int, bool, error) {
-	if year == "" && detail.Kind == "tv" && identity.SeasonExplicit {
+	number, ok := mediaRecognitionSeason(identity, detail, names, year)
+	// 同名目录的裸年份仅约束日期，即使与首播年相同也不能证明指定季存在。
+	if ok && detail.Kind == "tv" && identity.SeasonExplicit && (year == "" || identity.YearFromParent && !identity.YearExplicit) {
 		for _, season := range detail.Seasons {
 			if season.Number == identity.Season {
 				return identity.Season, true, nil
 			}
 		}
 		if len(detail.Seasons) == 0 {
-			s.rejectSeason("SEASON_METADATA_INSUFFICIENT", "来源没有年份，候选缺少季资料，无法核对明确季号，请指定作品")
+			s.rejectSeason("SEASON_METADATA_INSUFFICIENT", "候选缺少季资料，无法核对明确季号，请指定作品")
 		} else {
 			s.rejectSeason("SEASON_MISMATCH", "候选不包含来源声明的季号，请核对作品")
 		}
 		return identity.Season, false, nil
 	}
-	number, ok := mediaRecognitionSeason(identity, detail, names, year)
 	if ok || detail.Kind != "tv" || !identity.SeasonExplicit {
 		return number, ok, nil
 	}

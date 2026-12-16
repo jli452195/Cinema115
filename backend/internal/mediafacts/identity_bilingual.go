@@ -8,6 +8,15 @@ import (
 
 var identityTitleSeparators = strings.NewReplacer("_", " ", ".", " ")
 
+// 先按原始分隔符判断双语边界，避免单侧去掉中文标题的左括号。
+func identityTitles(raw string) (string, string, string) {
+	chinese, english := identityBilingualTitles(raw)
+	if chinese != "" {
+		return chinese + " " + english, chinese, english
+	}
+	return strings.Trim(identityTitleSeparators.Replace(raw), " []【】()（）-"), "", ""
+}
+
 // 明确的中英文双标题最多产生两个完整名称，纯空格混排或标题内嵌英文不拆分。
 func identityBilingualTitles(raw string) (string, string) {
 	raw = strings.Trim(raw, " ._\t\r\n-")
@@ -17,6 +26,7 @@ func identityBilingualTitles(raw string) (string, string) {
 		return "", ""
 	}
 	chinese, english := "", ""
+	bracketed := false
 	for _, pair := range [][2]string{{"[", "]"}, {"【", "】"}, {"(", ")"}, {"（", "）"}} {
 		if !strings.HasPrefix(raw, pair[0]) {
 			continue
@@ -27,6 +37,7 @@ func identityBilingualTitles(raw string) (string, string) {
 		}
 		chinese = strings.TrimSpace(raw[len(pair[0]):end])
 		english = strings.Trim(raw[end+len(pair[1]):], " ._\t\r\n-")
+		bracketed = true
 		break
 	}
 	if chinese == "" {
@@ -39,7 +50,7 @@ func identityBilingualTitles(raw string) (string, string) {
 	}
 	chinese = strings.TrimSpace(identityTitleSeparators.Replace(chinese))
 	english = strings.Join(strings.Fields(identityTitleSeparators.Replace(english)), " ")
-	if !identityChineseTitle(chinese) || !identityEnglishTitle(english) {
+	if !identityChineseTitle(chinese) || !identityEnglishTitle(english, bracketed) {
 		return "", ""
 	}
 	return chinese, english
@@ -79,7 +90,7 @@ func identityChineseTitle(title string) bool {
 	return count >= 2
 }
 
-func identityEnglishTitle(title string) bool {
+func identityEnglishTitle(title string, bracketed bool) bool {
 	letters, words := 0, 0
 	inWord := false
 	for _, r := range title {
@@ -98,6 +109,6 @@ func identityEnglishTitle(title string) bool {
 			return false
 		}
 	}
-	// 单个短英文词可能属于正式混合片名，至少两个词才提供拆分证据。
-	return words >= 2 && letters >= 5 && len(title) <= 200
+	// 仅中文名有独立括号时允许单个纯英文词，普通混排仍需两个词。
+	return (words >= 2 || bracketed && letters == len(title)) && letters >= 5 && len(title) <= 200
 }

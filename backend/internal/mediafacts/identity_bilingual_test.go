@@ -2,8 +2,113 @@ package mediafacts
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+
+	"strm115/backend/internal/releaseparse"
 )
+
+func TestIdentityBilingualBareYear(t *testing.T) {
+	if got := ParseIdentity("[中文名].EnglishName.1985.mkv"); got.AlternativeChineseTitle != "中文名" || got.AlternativeEnglishTitle != "EnglishName" || got.AlternativeYear != "1985" {
+		t.Fatalf("独立括号中的完整中文名应和英文名分离: %+v", got)
+	}
+	for _, file := range []string{
+		"夏日福星.Twinkle.Twinkle.Lucky.Stars.1985.BluRay.REMUX.1080p.AVC.DTS-HD.MA.7.1.strm",
+		"[夏日福星].Twinkle.Twinkle.Lucky.Stars.1985.1080p.strm",
+	} {
+		got := ParseFilename(file).Identity
+		if got.Name != "夏日福星 Twinkle Twinkle Lucky Stars 1985" || got.Year != "" || got.Kind != "" ||
+			got.ChineseTitle != "" || got.EnglishTitle != "" || got.AlternativeYear != "1985" ||
+			got.AlternativeChineseTitle != "夏日福星" || got.AlternativeEnglishTitle != "Twinkle Twinkle Lucky Stars" ||
+			got.AlternativeName != "夏日福星 Twinkle Twinkle Lucky Stars" {
+			t.Fatalf("双语裸年份应保留完整主片名和独立备选: %+v", got)
+		}
+		body, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored Identity
+		if err := json.Unmarshal(body, &restored); err != nil || restored != identityWithoutSources(got) {
+			t.Fatalf("备选解释未完整保留: %+v %v", restored, err)
+		}
+	}
+}
+
+func TestIdentityExplicitEpisodeAndBareYear(t *testing.T) {
+	const dir = "[天涯赤子心].The.Champ.2010.Complete.WEB-DL.4K.HEVC.AAC-CMCTV"
+	for _, marker := range []string{"Ep38", "EPISODE_38", "第38集", "第 38 话", "第38話"} {
+		file := "[天涯赤子心].The.Champ.2010." + marker + ".WEB-DL.4K.HEVC.AAC-CMCTV.strm"
+		ctx, err := ParseDirectoryContext("/strm/手动整理", dir+"/"+file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ResolveIdentity(file, ctx)
+		if got.Name != "天涯赤子心 The Champ" || got.Year != "2010" || got.ChineseTitle != "天涯赤子心" ||
+			got.EnglishTitle != "The Champ" || got.Kind != "tv" || got.YearFromParent || got.AlternativeName != "" || got.ParentName != "" {
+			t.Fatalf("%s 未获得完整双语剧名和文件年份: %+v", marker, got)
+		}
+		if marker == "Ep38" {
+			parsed, err := releaseparse.Title(strings.TrimSuffix(file, ".strm"))
+			if err != nil || parsed.Kind != "episode" || parsed.Episode == nil || *parsed.Episode != 38 {
+				t.Fatalf("明确集号未被识别: %+v %v", parsed, err)
+			}
+		}
+	}
+}
+
+func TestIdentityAdjacentSeasonAndDirectoryYear(t *testing.T) {
+	repeated := ParseFilename("第22条婚规S01E22.strm")
+	if repeated.Identity.Name != "第22条婚规" || !repeated.Identity.SeasonExplicit || repeated.Identity.Season != 1 ||
+		!repeated.Coordinate.Valid || repeated.Coordinate.Numbering.Episode != 22 {
+		t.Fatalf("片名中的数字不能被同值集号截断: %+v", repeated)
+	}
+	const file = "天涯织女S01E36.strm"
+	facts := ParseFilename(file)
+	if !facts.Coordinate.Valid || facts.Coordinate.Start != len("天涯织女") || facts.Coordinate.Numbering != (Numbering{Season: 1, Episode: 36}) {
+		t.Fatalf("标准坐标起点或集号错误: %+v", facts)
+	}
+	for _, suffix := range []string{"S01E36", "SEASON 1", "第一季", "EP36"} {
+		if got := ParseIdentity("天涯织女" + suffix + ".strm"); got.Name != "天涯织女" || got.Kind != "tv" || got.Season != 1 {
+			t.Fatalf("紧贴标记 %s 截掉片名: %+v", suffix, got)
+		}
+	}
+	for _, parent := range []string{"天涯织女", "天涯织", "其他作品", "天涯织女续集"} {
+		direct := ParseIdentity(file, parent+".2010【1080P】")
+		if (direct.Year == "2010") != (parent == "天涯织女") {
+			t.Fatalf("直接传入目录时也需核对整名: %+v", direct)
+		}
+		ctx, err := ParseDirectoryContext("/strm/手动整理", parent+".2010【1080P】/"+file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ResolveFilenameIdentity(facts, ctx)
+		if parent == "天涯织女" {
+			if got.Name != parent || got.Year != "2010" || !got.YearFromParent || got.YearExplicit || got.YearSource != "parent:1" || got.ParentName != "" {
+				t.Fatalf("同名目录未正确补足年份: %+v", got)
+			}
+		} else if got.Year != "" || got.YearFromParent {
+			t.Fatalf("异名目录不能补入裸年份: %+v", got)
+		}
+	}
+}
+
+func TestIdentityMovieNumbersAreNotEpisodeContext(t *testing.T) {
+	for _, title := range []string{"银翼杀手 2049", "1917", "2001", "2046"} {
+		got := ParseIdentity(title + ".1080p.mkv")
+		if got.Name != title || got.Year != "" || got.Kind != "" || got.SeasonExplicit {
+			t.Fatalf("数字片名被改写: %+v", got)
+		}
+	}
+	for _, suffix := range []string{" - 2010", "-[2010]", "[2010]"} {
+		got := ParseIdentity("电影名称" + suffix + ".mkv")
+		if got.Kind != "" || got.SeasonExplicit || got.Year != "" && !got.YearExplicit {
+			t.Fatalf("序号或括号年份不能构成剧集语境: %+v", got)
+		}
+		if suffix == " - 2010" && (got.Name != "电影名称 2010" || got.AlternativeYear != "2010") {
+			t.Fatalf("裸年份不能被集号规则截掉: %+v", got)
+		}
+	}
+}
 
 func TestParseIdentityBilingualCompleteTitles(t *testing.T) {
 	for _, tc := range []struct {

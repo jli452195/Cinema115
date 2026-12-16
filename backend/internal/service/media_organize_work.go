@@ -162,6 +162,8 @@ func mediaGroupIdentityKey(identity mediafacts.Identity) mediafacts.Identity {
 		identity.ParentName = ""
 	}
 	identity.AlternativeName = mediafacts.NameKey(identity.AlternativeName)
+	identity.AlternativeChineseTitle = mediafacts.NameKey(identity.AlternativeChineseTitle)
+	identity.AlternativeEnglishTitle = mediafacts.NameKey(identity.AlternativeEnglishTitle)
 	identity.NameSource, identity.YearSource, identity.KindSource = "", "", ""
 	identity.TMDBIDSource, identity.SeasonSource, identity.ContentTypeSource = "", "", ""
 	return identity

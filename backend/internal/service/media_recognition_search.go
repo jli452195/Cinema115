@@ -32,7 +32,7 @@ func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity me
 			continue
 		}
 		names := []string{detail.Title, detail.OriginalTitle}
-		if !mediaExactName(identity.Name, names) && !mediaExactName(identity.ChineseTitle, names) && !mediaExactName(identity.EnglishTitle, names) {
+		if !mediaExactName(mediaRecognitionTitle(identity), names) {
 			continue
 		}
 		if kind == "movie" && identity.Year != "" && mediaRecognitionYear(detail.Date) != identity.Year {
@@ -81,18 +81,12 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 			key := item.Kind + ":" + strconv.Itoa(item.ID)
 			names = append(names, s.aliases[key]...)
 		}
-		basis := ""
-		for _, name := range []string{identity.ChineseTitle, identity.EnglishTitle, identity.Name} {
-			if name == "" {
-				continue
-			}
-			basis, _ = mediaRecognitionNameBasis(observation.query.name, name, item.Kind, names, mode)
-			if basis != "" {
-				// 完整双语标题是同一来源身份的不同名称，不按零散词放宽。
-				identity.Name = name
-				break
-			}
+		// 英文译名只补充召回，不能绕过中文整名校验或被当成季副标题。
+		if identity.ChineseTitle != "" && !mediaExactName(identity.ChineseTitle, names) {
+			continue
 		}
+		identity.Name = mediaRecognitionTitle(identity)
+		basis, _ := mediaRecognitionNameBasis(observation.query.name, identity.Name, item.Kind, names, mode)
 		if basis == "" {
 			continue
 		}
@@ -141,6 +135,13 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		return &mediaRecognition{Detail: detail, Season: season}, nil
 	}
 	return nil, nil
+}
+
+func mediaRecognitionTitle(identity mediafacts.Identity) string {
+	if identity.ChineseTitle != "" {
+		return identity.ChineseTitle
+	}
+	return identity.Name
 }
 
 func mediaRecognitionNameBasis(query, name, kind string, names []string, mode string) (string, float64) {
