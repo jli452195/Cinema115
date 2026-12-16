@@ -56,6 +56,7 @@ type MemberPlaybackService struct {
 	deleting             map[string]bool // guarded by mu; includes completed identity tombstones
 	memberUses           map[string]int  // guarded by mu; active credential users
 	CleanupDeletedUser   func(model.MemberDeletionTarget) error
+	relay                *ED2KRelayService
 	Pool                 *DynamicPool
 	UserPlayback         *UserPlayback
 	PoolNotifier         PoolNotifier // wired before workers start

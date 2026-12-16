@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/p115"
+	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
 	"strm115/backend/internal/storage"
 )
@@ -204,5 +205,72 @@ func TestMemberPlaybackPoolCheckErrors(t *testing.T) {
 		if w.Code != tc.code || w.Body.String() != `{"error":"`+tc.want+`"}` {
 			t.Fatalf("共享池错误映射或脱敏异常，期望 %d，实际 %d", tc.code, w.Code)
 		}
+	}
+}
+
+func TestMemberPlaybackPoolRetryCleanup(t *testing.T) {
+	ctx := context.Background()
+	r, accounts, main := setupAccountsAPI(t, nil, nil)
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "cleanup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fake := &poolProtocolDrive{}
+	m, err := service.NewMemberPlayback(ctx, db, accounts, nil, fake, fake, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.NewED2KRelayService(ctx, db, m, &service.PlaybackCache{}, p115.NewShareClient(), p115.NewCloudClient(), &service.CloudDownloadCoordinator{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := "admin"
+	admin := r.Group("/api/admin", func(c *gin.Context) { c.Set("portal_role", role) }, PortalAdminOnly())
+	RegisterMemberPlayback(r.Group("/api/me"), admin, m)
+	a, _ := accounts.Get("default")
+	j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: "job", RequestKey: "job", ResourceKey: "r", PrimaryUID: "222", PrimaryAccountID: main, PrimaryTargetCID: "55", PrimaryCredentialScope: "scope", Size: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Stage, j.Status, j.CleanupState = "relay_wait", "attention", "attention"
+	j.Cleanup = []model.ED2KRelayAttempt{{ExecutorKind: "pool", ExecutorAccountID: a.ID, ExecutorUID: a.UID, ExecutorRevision: a.Revision, ExecutorCredentialScope: service.DirectLinkKey("ed2k-strm", a.ID, a.UID, "2", a.Cookie), AttemptSeq: 1, TempDirName: "Cinema115-ed2k-relay-job-1", TempDirCID: "12", FreshDirectory: true}}
+	if _, err = db.SaveED2KRelayJob(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	const pool = "/api/admin/member-playback/pool"
+	call := func(id, body string, code int) string {
+		path, method := pool, "GET"
+		if id != "" {
+			path += "/" + id + "/ed2k-relay/retry-cleanup"
+			method = "POST"
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		raw := w.Body.String()
+		if w.Code != code || strings.Contains(raw, "private") || strings.Contains(raw, "executorCredential") || strings.Contains(raw, "UID=") {
+			t.Fatalf("清理权限或脱敏异常 %d/%d", w.Code, code)
+		}
+		return raw
+	}
+	role = "user"
+	call(a.ID, "{}", 403)
+	role = "admin"
+	call(main, "{}", 400)
+	call(a.ID, `{"revision":"invalid"}`, 400)
+	call(a.ID, `{"revision":1}`, 409)
+	if !strings.Contains(call("", "", 200), `"ed2kRelayCleanupAttention":1`) {
+		t.Fatal("未返回清理异常")
+	}
+	raw := call(a.ID, `{"revision":2}`, 200)
+	if !strings.Contains(raw, `"retried":1`) || !strings.Contains(raw, `"skipped":0`) || strings.Contains(raw, "ed2kRelayCleanupAttention") {
+		t.Fatal("未刷新清理状态")
+	}
+	if !strings.Contains(call(a.ID, "", 200), `"retried":0`) {
+		t.Fatal("重复调度")
+	}
+	got, err := db.GetED2KRelayJob(ctx, j.ID)
+	if err != nil || got.Status != j.Status || got.Stage != j.Stage || got.CleanupState != "pending" {
+		t.Fatal("清理重试误触业务", err)
 	}
 }

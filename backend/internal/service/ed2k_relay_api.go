@@ -167,7 +167,7 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 	}
 	switch {
 	case j.CleanupState == "attention" && j.Status != "attention" && j.Status != "failed":
-		j.CleanupState, j.CleanupNextAt, j.CleanupMessage = "pending", 0, "等待重新核对清理"
+		scheduleRelayCleanup(&j)
 	case j.Status == "attention":
 		if missingRelayDirectory(j) {
 			if j.Message != missingRelayDirectoryMessage {
@@ -216,10 +216,7 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 	if err = s.save(ctx, &j); err != nil {
 		return j, err
 	}
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
+	s.notify()
 	return s.Get(ctx, id)
 }
 

@@ -11,10 +11,17 @@ import (
 )
 
 // Only locally generated diagnostics may cross the playback log boundary.
-type PlaybackCompletionError struct{ Reason string }
+type PlaybackCompletionError struct {
+	Reason string
+	cause  error
+}
 
 func (e *PlaybackCompletionError) Error() string { return e.Reason }
-func completionFailure(reason string) error      { return &PlaybackCompletionError{Reason: reason} }
+func (e *PlaybackCompletionError) Unwrap() error { return e.cause }
+func completionConflict(reason string) error {
+	return &PlaybackCompletionError{Reason: reason, cause: ErrInstantSourceConflict}
+}
+func completionFailure(reason string) error { return &PlaybackCompletionError{Reason: reason} }
 
 func (c *ShareClient) CompletePlaybackUpload(ctx context.Context, info *DownloadInfo, cid string, result *InstantUploadResult, cookie, ua string) (DrivePlaybackFile, string, error) {
 	return completePlaybackReceipt(info, cid, result,
@@ -83,6 +90,11 @@ func (c *ShareClient) RelayFileInfo(ctx context.Context, id, cookie string) (Dri
 }
 
 func (c *ShareClient) playbackFileInfo(ctx context.Context, id, cookie string) (DrivePlaybackFile, error) {
+	return c.PickCodeFileInfo(ctx, id, "", 0, cookie)
+}
+
+// PickCodeFileInfo 精查指定文件。若有取链回执，先核对已返回的身份字段，再判断资料是否齐全。
+func (c *ShareClient) PickCodeFileInfo(ctx context.Context, id, expectedPC string, expectedSize int64, cookie string) (DrivePlaybackFile, error) {
 	if !validDriveID(id, false) {
 		return DrivePlaybackFile{}, completionFailure("目标文件 ID 无效")
 	}
@@ -112,9 +124,7 @@ func (c *ShareClient) playbackFileInfo(ctx context.Context, id, cookie string) (
 		return DrivePlaybackFile{}, completionFailure("目标精确查询响应数量或格式无效")
 	}
 	f := resp.Data[0]
-	// get_info uses compact fields on actual drive records, including permanent
-	// deletion tombstones (aid=120). Do not confuse a successful metadata read
-	// with an existing downloadable file. Reject conflicting aliases first.
+	// 精查同时支持长短字段。仅明确矛盾的身份信息标记冲突，缺字段或读取失败不能据此判定换源。
 	merge := func(a, b string) (string, bool) {
 		if a != "" && b != "" && a != b {
 			return "", false
@@ -125,8 +135,8 @@ func (c *ShareClient) playbackFileInfo(ctx context.Context, id, cookie string) (
 		return b, true
 	}
 	idValue, idOK := merge(f.ID.String(), f.FID.String())
-	if !idOK || idValue != id {
-		return DrivePlaybackFile{}, completionFailure("目标精确查询文件 ID 不匹配")
+	if !idOK || idValue != "" && idValue != id {
+		return DrivePlaybackFile{}, completionConflict("目标精确查询文件 ID 不匹配")
 	}
 	if f.Area == "120" {
 		return DrivePlaybackFile{}, ErrDriveFileMissing
@@ -138,21 +148,25 @@ func (c *ShareClient) playbackFileInfo(ctx context.Context, id, cookie string) (
 	hash, hashOK := merge(strings.ToUpper(f.SHA), strings.ToUpper(f.Hash))
 	sizeValue, sizeOK := merge(f.Size.String(), f.ShortSize.String())
 	cid, cidOK := merge(f.CID.String(), f.Parent.String())
-	if !pcOK || !hashOK || !sizeOK || !cidOK {
-		return DrivePlaybackFile{}, completionFailure("目标精确查询文件字段冲突")
+	name, nameOK := merge(f.Name, f.ShortName)
+	if !pcOK || !hashOK || !sizeOK || !cidOK || !nameOK {
+		return DrivePlaybackFile{}, completionConflict("目标精确查询文件字段冲突")
 	}
-	f.ID, f.PC, f.SHA, f.Size, f.CID = json.Number(idValue), pc, hash, json.Number(sizeValue), json.Number(cid)
-	if f.Name == "" {
-		f.Name = f.ShortName
+	size, sizeErr := json.Number(sizeValue).Int64()
+	validPC := instantPickCode.MatchString(pc)
+	if expectedPC != "" && validPC && pc != expectedPC || expectedSize > 0 && sizeErr == nil && size > 0 && size != expectedSize {
+		return DrivePlaybackFile{}, completionConflict("精查文件身份与取链回执不一致")
 	}
-	if f.ID.String() != id || !instantPickCode.MatchString(f.PC) || !instantHash.MatchString(f.SHA) {
-		return DrivePlaybackFile{}, completionFailure("目标精确查询缺少 SHA1、pickcode 或文件 ID 不匹配")
+	if idValue == "" {
+		return DrivePlaybackFile{}, completionFailure("目标精确查询缺少文件 ID")
 	}
-	size, sizeErr := f.Size.Int64()
+	if !validPC || !instantHash.MatchString(hash) {
+		return DrivePlaybackFile{}, completionFailure("目标精确查询缺少有效 SHA1 或 pickcode")
+	}
 	if sizeErr != nil || size <= 0 {
 		return DrivePlaybackFile{}, completionFailure("目标精确查询缺少有效文件大小")
 	}
-	return DrivePlaybackFile{ID: id, CID: f.CID.String(), Name: f.Name, Size: size, SHA1: strings.ToUpper(f.SHA), PickCode: f.PC}, nil
+	return DrivePlaybackFile{ID: id, CID: cid, Name: name, Size: size, SHA1: hash, PickCode: pc}, nil
 }
 
 // Fresh, exact read used only after a target link failed. Never consult the

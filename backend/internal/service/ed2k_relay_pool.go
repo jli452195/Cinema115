@@ -8,7 +8,11 @@ import (
 	"strm115/backend/internal/model"
 )
 
+const relayQuotaTTL = 30 * time.Minute
+
 type ED2KRelayQuota struct {
+	accountID    string
+	epoch        uint64
 	Known        bool  `json:"known"`
 	Surplus      int64 `json:"surplus"`
 	Total        int64 `json:"total"`
@@ -89,8 +93,8 @@ func (s *MemberPlaybackService) relayView(v *PoolAccountView, a, primary P115Acc
 	}
 	q := p.relayQuota[a.UID]
 	now := p.now().UnixMilli()
-	if q.CheckedAt+int64(10*time.Minute/time.Millisecond) <= now {
-		q.Known = false
+	if q.CheckedAt+relayQuotaTTL.Milliseconds() <= now || a.Cookie == "" || q.accountID == a.ID && q.epoch != a.RelayEpoch {
+		q = ED2KRelayQuota{CoolingUntil: q.CoolingUntil}
 	}
 	q.CoolingUntil = max(q.CoolingUntil, p.doc.GlobalUntil, s.PoolRequests.CoolingUntil(), v.Pool.RetryAt)
 	if q.CoolingUntil <= now {
@@ -109,7 +113,7 @@ func (s *MemberPlaybackService) RelayBackground(ctx context.Context) context.Con
 	return p115.WithBackgroundBudget(p115.WithRequestBudget(ctx, &s.PoolRequests))
 }
 
-func (p *DynamicPool) recordRelayQuota(uid string, value p115.CloudOfflineQuota, until time.Time) {
+func (p *DynamicPool) recordRelayQuota(a P115Account, value p115.CloudOfflineQuota, until time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.relayQuota == nil {
@@ -117,28 +121,45 @@ func (p *DynamicPool) recordRelayQuota(uid string, value p115.CloudOfflineQuota,
 	}
 	now := p.now().UnixMilli()
 	for key, q := range p.relayQuota {
-		if q.CheckedAt+600000 <= now && q.CoolingUntil <= now {
+		if q.CheckedAt+relayQuotaTTL.Milliseconds() <= now && q.CoolingUntil <= now {
 			delete(p.relayQuota, key)
 		}
 	}
-	q := p.relayQuota[uid]
+	q := p.relayQuota[a.UID]
+	if !value.Known && until.IsZero() {
+		// 主动刷新未确认时不继续展示旧余额，独立的冷却信息仍保留。
+		q = ED2KRelayQuota{CoolingUntil: q.CoolingUntil}
+	}
 	if value.Known {
+		q.accountID, q.epoch = a.ID, a.RelayEpoch
 		q.Known = true
 		q.Surplus = value.Surplus
 		q.Total = value.Total
 		q.CheckedAt = now
 	}
 	q.CoolingUntil = max(q.CoolingUntil, until.UnixMilli())
-	p.relayQuota[uid] = q
+	p.relayQuota[a.UID] = q
+}
+
+// 确认受理才预扣一次，不延长上游查询结果的有效期。
+func (p *DynamicPool) consumeRelayQuota(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.relayQuota[uid]
+	if q.Known && q.Surplus > 0 && q.CheckedAt+relayQuotaTTL.Milliseconds() > p.now().UnixMilli() {
+		q.Surplus--
+		p.relayQuota[uid] = q
+	}
 }
 
 func (s *MemberPlaybackService) refreshRelayQuota(ctx context.Context, a P115Account) (p115.CloudOfflineQuota, error) {
 	ctx, cancel := context.WithTimeout(s.RelayBackground(ctx), 4*time.Second)
 	defer cancel()
 	q, err := s.RelayQuotaClient.OfflineQuota(ctx, a.Cookie)
-	if err == nil && q.Known {
-		s.Pool.recordRelayQuota(a.UID, q, time.Time{})
+	if err != nil {
+		q = p115.CloudOfflineQuota{}
 	}
+	s.Pool.recordRelayQuota(a, q, time.Time{})
 	_ = s.PersistPoolCooling()
 	return q, err
 }

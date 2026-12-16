@@ -60,7 +60,7 @@ func (r *mixedRelayDrive) PickCodeInstantInfo(ctx context.Context, pc, cookie st
 	info.Size = 2097152
 	return info, err
 }
-func (r *mixedRelayDrive) InstantUpload(_ context.Context, info *p115.DownloadInfo, cid, cookie string, _ func(p115.InstantProgress)) (*p115.InstantUploadResult, error) {
+func (r *mixedRelayDrive) UploadRelay(_ context.Context, info *p115.DownloadInfo, scope, cid, cookie string) (*p115.InstantUploadResult, error) {
 	if cid != "12" || p115.CookieUserID(cookie) != "123" || info.Name != "film1.mkv" || info.SHA1 != relaySHA {
 		r.t.Fatal("主账号秒传目标错误")
 	}

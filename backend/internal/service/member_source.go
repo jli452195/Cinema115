@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"strm115/backend/internal/model"
+	"strm115/backend/internal/storage"
 )
 
 func (s *MemberPlaybackService) playbackAccount(r model.MemberPlayback) (P115Account, error) {
@@ -74,6 +75,22 @@ func (s *MemberPlaybackService) CurrentView(ctx context.Context, id string) (Mem
 		return MemberPlaybackView{}, err
 	}
 	return s.View(id), nil
+}
+
+// 仅管理端展示需要清理统计。选号、播放和后台探针仍只读内存。
+func (s *MemberPlaybackService) PoolAccountOptions(ctx context.Context) ([]PoolAccountView, error) {
+	views := s.AccountOptions()
+	if s.relay == nil || len(views) == 0 {
+		return views, nil
+	}
+	counts, err := s.relay.store.RelayCleanupCounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i, v := range views {
+		views[i].ED2KRelayCleanupAttention = counts[storage.RelayCleanupOwner{AccountID: v.ID, UID: v.UID}]
+	}
+	return views, nil
 }
 
 func (s *MemberPlaybackService) AccountOptions() []PoolAccountView {
@@ -165,10 +182,11 @@ func (s *MemberPlaybackService) UsePersonalDrive(ctx context.Context, id string)
 }
 
 type PoolAccountView struct {
-	ED2KRelayEnabled  bool              `json:"ed2kRelayEnabled"`
-	ED2KRelayEligible bool              `json:"ed2kRelayEligible"`
-	ED2KRelayHint     string            `json:"ed2kRelayHint"`
-	ED2KRelayQuota    ED2KRelayQuota    `json:"ed2kRelayQuota"`
-	Pool              PoolAccountStatus `json:"pool"`
+	ED2KRelayCleanupAttention int               `json:"ed2kRelayCleanupAttention,omitempty"`
+	ED2KRelayEnabled          bool              `json:"ed2kRelayEnabled"`
+	ED2KRelayEligible         bool              `json:"ed2kRelayEligible"`
+	ED2KRelayHint             string            `json:"ed2kRelayHint"`
+	ED2KRelayQuota            ED2KRelayQuota    `json:"ed2kRelayQuota"`
+	Pool                      PoolAccountStatus `json:"pool"`
 	P115AccountView
 }

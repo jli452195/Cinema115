@@ -136,7 +136,7 @@ func (r *fillRelayDrive) PickCodeInstantInfo(ctx context.Context, pc, cookie str
 	info.Size = 2097152
 	return info, err
 }
-func (r *fillRelayDrive) InstantUpload(_ context.Context, info *p115.DownloadInfo, cid, cookie string, _ func(p115.InstantProgress)) (*p115.InstantUploadResult, error) {
+func (r *fillRelayDrive) UploadRelay(_ context.Context, info *p115.DownloadInfo, scope, cid, cookie string) (*p115.InstantUploadResult, error) {
 	if cid != "9" || p115.CookieUserID(cookie) != "123" || info.Name != "Show.S01E01.mkv" || info.SHA1 != relaySHA {
 		r.t.Fatal("未使用原补集目标")
 	}

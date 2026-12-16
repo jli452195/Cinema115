@@ -65,28 +65,22 @@ export async function submitCloudDownload(token: string, target: CloudDownloadTa
     if ([400, 401, 403, 404, 409, 413, 422].includes(httpError?.status ?? 0) && !isCloudDownloadUncertain(reason)
       && data?.accepted !== true && typeof data?.error === 'string' && data.error.trim()) throw reason
   }
-  throw Object.assign(new Error('处理结果尚未确认，请先到 115 云下载核对，并查看 ED2K 中转进度'), { outcomeUncertain: true })
+  throw Object.assign(new Error('处理结果尚未确认，请核对近期转存记录与 115 云下载'), { outcomeUncertain: true })
 }
-
-export const relayExecutorLabels = { pool: '小号中转', instant: '零额度秒传', primary: '主账号直下' }
 
 export function cloudDownloadFeedback(targetPath: string, receipt: CloudDownloadReceipt) {
   const { job } = receipt
-  const id = receipt.relayJobId || job?.id
-  if (!receipt.relayed && !job && !id) return { kind: 'success', message: cloudDownloadNotice(targetPath) }
+  if (!receipt.relayed && !job && !receipt.relayJobId) return { kind: 'success', message: cloudDownloadNotice(targetPath) }
   const path = job?.primaryTargetPath || targetPath
   const directory = !path || path === '/' ? '115 根目录' : path
-  const executor = job?.executorKind && relayExecutorLabels[job.executorKind]
-  const detail = [id && `任务号 ${id}`, executor].filter(Boolean).join('，')
-  const suffix = detail ? `${detail}。` : ''
   switch (job?.status) {
-    case 'completed': return { kind: 'success', message: `ED2K 中转已交付至「${directory}」。${suffix}` }
-    case 'failed': return { kind: 'error', message: `ED2K 中转失败，请在 ED2K 中转进度查看原因。${suffix}` }
-    case 'attention': return { kind: 'warning', message: `ED2K 中转需处理，请在 ED2K 中转进度核对原任务。${suffix}` }
-    case 'cancelled': return { kind: 'warning', message: `ED2K 中转已取消，请在 ED2K 中转进度核对原任务。${suffix}` }
+    case 'completed': return { kind: 'success', message: `已转存至「${directory}」。` }
+    case 'failed': return { kind: 'error', message: '转存失败，请在近期转存记录查看原因。' }
+    case 'attention': return { kind: 'warning', message: '转存需处理，请在近期转存记录核对。' }
+    case 'cancelled': return { kind: 'warning', message: '转存已取消。' }
   }
   const status = job?.status === 'running' ? '处理中' : job?.status === 'queued' ? '排队中' : '已受理'
-  return { kind: 'success', message: `ED2K 中转${status}，目标目录「${directory}」。${suffix}` }
+  return { kind: 'success', message: `转存${status}，目标目录「${directory}」。` }
 }
 
 export function cloudDownloadNotice(targetPath: string): string {

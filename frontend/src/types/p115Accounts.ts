@@ -1,5 +1,6 @@
 export interface P115Account {
   ed2kRelayEnabled?: boolean
+  ed2kRelayCleanupAttention?: number
   ed2kRelayEligible?: boolean
   ed2kRelayHint?: string
   ed2kRelayQuota?: { known?: boolean; surplus?: number; total?: number; checkedAt?: number; coolingUntil?: number }

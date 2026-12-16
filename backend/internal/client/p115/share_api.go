@@ -148,6 +148,10 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 			return raw, nil
 		}
 		switch req.URL.Path {
+		case "/files/add":
+			if string(envelope.State) == "false" || string(envelope.State) == "0" {
+				return nil, ErrDriveRejected
+			}
 		case "/app/chrome/downurl", "/files/get_info", "/files/supervision", "/files/shasearch", "/files/search", "/files":
 			return nil, driveAPIError(req.URL.Path, raw, envelope)
 		}

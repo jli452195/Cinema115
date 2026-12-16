@@ -24,9 +24,19 @@ const accounts = ref<P115Account[]>([])
 const accountsLoaded = ref(false)
 const url = ref('')
 const submitting = ref(false)
+const linkInput = ref<HTMLTextAreaElement>()
 const relayPanel = ref<InstanceType<typeof ED2KRelayJobsPanel>>()
+// 面板切换页签时会卸载，提交回执和待核对状态跟随当前转存页面。
+const latestRelayJobId = ref<string>()
+const pendingCheckCount = ref(0)
+function showLatest(id?: string, pending = 0) {
+  latestRelayJobId.value = id
+  pendingCheckCount.value = pending
+  relayPanel.value?.refreshLatest()
+}
+
 const submission = createCloudSubmissionHistory()
-const checkBoth = '请先核对下方 ED2K 中转进度与 115 云下载，避免重复提交。'
+const checkBoth = '请先核对近期转存记录与 115 云下载，避免重复提交。'
 const warning = ref('')
 const error = ref('')
 const notice = ref('')
@@ -94,6 +104,7 @@ async function submit() {
   const snapshot = cloudTarget.snapshot()
   if (!snapshot) return
   submitting.value = true
+  pendingCheckCount.value = 0
   warning.value = ''
   error.value = ''
   notice.value = ''
@@ -103,7 +114,7 @@ async function submit() {
     if (request.blocked.size) {
       url.value = urls.filter((_, i) => !request.blocked.has(i)).join('\n')
       warning.value = `已移除 ${request.blocked.size} 条其他请求中待核对的链接，本次未提交。${checkBoth}`
-      relayPanel.value?.showLatest()
+      showLatest(undefined, request.blocked.size)
       return
     }
     if (urls.length === 1) {
@@ -113,7 +124,7 @@ async function submit() {
       if (feedback.kind === 'error') error.value = feedback.message
       else if (feedback.kind === 'warning') warning.value = feedback.message
       else notice.value = feedback.message
-      if (receipt.relayed || receipt.job || receipt.relayJobId) relayPanel.value?.showLatest(receipt.relayJobId || receipt.job?.id)
+      if (receipt.relayed || receipt.job || receipt.relayJobId) showLatest(receipt.relayJobId || receipt.job?.id)
       url.value = ''
     } else {
       request.finish(await submitBatch(urls, snapshot, request.id, request.previouslyUnknown))
@@ -126,7 +137,7 @@ async function submit() {
         request.finish([0])
         url.value = ''
         warning.value = `提交结果尚未确认，已移除这条链接。${checkBoth}`
-        relayPanel.value?.showLatest()
+        showLatest(undefined, 1)
       } else {
         if (isCloudTargetChangedError(reason)) await cloudTarget.handleTargetChanged(snapshot, message)
         error.value = message
@@ -168,17 +179,13 @@ async function submitBatch(urls: string[], target: CloudDownloadTargetSnapshot, 
   const unknown = receipts.unknownIndexes()
   // 已接收和接收结果不明的链接从输入框移除，保留明确失败或尚未提交的链接。
   const retryable = urls.filter((_, index) => rejected.has(index) || (receipts.done && !receipts.completed.has(index) && !receipts.uncertain.has(index)))
-  if (unknown.length) {
-    const message = `${unknown.length} 条提交结果待核对，已移出输入框。${checkBoth}`
-    if (rejected.size) error.value = message
-    else warning.value = message
-  }
+  if (unknown.length) warning.value = `${unknown.length} 条提交结果待核对，已移出输入框。${checkBoth}`
   if (rejected.size) error.value += `${rejected.size} 条提交失败。首条错误为「${firstFailure}」。`
   const unsent = retryable.length - rejected.size
   if (unsent) error.value += `${unsent} 条尚未提交。`
   url.value = retryable.join('\n')
-  if (accepted) notice.value = `已提交 ${accepted} 条` + (relayed ? `（其中 ${relayed} 条已加入 ED2K 中转队列）` : '')
-  if (relayed || unknown.length) relayPanel.value?.showLatest(relayJobId)
+  if (accepted) notice.value = `已提交 ${accepted} 条` + (relayed ? `（其中 ${relayed} 条可在近期转存记录核对）` : '')
+  if (relayed || relayJobId || unknown.length) showLatest(relayJobId, unknown.length)
   return unknown
 }
 
@@ -188,7 +195,7 @@ async function loadMagnetDirectories() {
 }
 
 watch(activeTab, tab => {
-  warning.value = ''
+  if (!pendingCheckCount.value) warning.value = ''
   if (tab === 'magnet' && !cloudTarget.loaded.value) void loadMagnetDirectories()
 }, { immediate: true })
 onMounted(() => {
@@ -211,7 +218,7 @@ onBeforeUnmount(() => lifecycle.abort())
         <section class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900 sm:p-6">
           <div class="flex items-start gap-3"><span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"><IconCloudDownload :size="19" aria-hidden="true" /></span><h2 class="text-base font-semibold text-slate-900 dark:text-slate-100">手动提交磁力或 ED2K</h2></div>
           <P115PrimaryStatus v-if="accountsLoaded" :accounts="accounts" class="mt-4" />
-          <label class="mt-4 block text-sm font-medium text-slate-700 dark:text-slate-300">磁力或 ED2K 链接<textarea v-model="url" rows="3" :readonly="submitting" placeholder="每行一条链接" class="mt-2 block w-full resize-y rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-700 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200" /></label>
+          <label class="mt-4 block text-sm font-medium text-slate-700 dark:text-slate-300">磁力或 ED2K 链接<textarea ref="linkInput" v-model="url" rows="3" :readonly="submitting" placeholder="每行一条链接" class="mt-2 block w-full resize-y rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-700 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200" /></label>
           <div class="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950">
             <CloudDownloadDirectory :controller="cloudTarget" label="下载到" variant="panel" :disabled="submitting" />
             <div v-if="importableLegacy" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
@@ -219,12 +226,13 @@ onBeforeUnmount(() => lifecycle.abort())
               <button type="button" :disabled="importingLegacy || submitting" class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-40 dark:border-blue-800/60 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/50" @click="importLegacyDirectory"><IconFolderPlus :size="15" aria-hidden="true" />{{ importingLegacy ? '导入中…' : '导入为转存目录' }}</button>
             </div>
           </div>
-          <p v-if="error" role="alert" class="mt-4 break-words rounded-lg bg-red-50 p-3 text-sm leading-6 text-red-700 dark:bg-red-950/30 dark:text-red-300">{{ error }}</p>
-          <p v-if="warning" role="alert" class="mt-4 break-words rounded-lg bg-amber-50 p-3 text-sm leading-6 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">{{ warning }}</p>
-          <p v-if="notice" role="status" class="mt-4 break-words rounded-lg bg-emerald-50 p-3 text-sm leading-6 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300">{{ notice }}</p>
+          <p v-if="error" role="alert" class="mt-4 break-words rounded-lg bg-status-danger-surface p-3 text-sm leading-6 text-status-danger">{{ warning }}{{ error }}</p>
+          <p v-else-if="warning" role="alert" class="mt-4 break-words rounded-lg bg-status-warning-surface p-3 text-sm leading-6 text-status-warning">{{ warning }}</p>
+          <p v-if="notice" role="status" class="mt-4 break-words rounded-lg bg-status-success-surface p-3 text-sm leading-6 text-status-success">{{ notice }}</p>
           <div class="mt-4 flex justify-end"><button type="button" :disabled="!canSubmit" class="inline-flex min-h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40" @click="submit"><IconCloudDownload :size="17" aria-hidden="true" />{{ submitting ? '正在提交…' : '提交' }}</button></div>
         </section>
-        <ED2KRelayJobsPanel ref="relayPanel" :token="token" />
+        <ED2KRelayJobsPanel ref="relayPanel" :token="token" :latest-id="latestRelayJobId" :pending-check-count="pendingCheckCount"
+          @checked="pendingCheckCount = 0; warning = ''" @restore-focus="linkInput?.focus({ preventScroll: true })" />
         <P115TransferTargetSettings :token="token" endpoint="cloud-download/profiles" :account-id="configuredPrimary?.id || ''" :account-ready="!!configuredPrimary" :directory-list="directoryList" title="磁力/ED2K 转存目录" description="手动提交和网页资源搜索共用。可在 Telegram 配置中分配给 Bot。" empty-text="还没有磁力/ED2K 转存目录" @change="loadMagnetDirectories" />
       </section>
 

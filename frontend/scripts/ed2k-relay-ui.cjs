@@ -22,12 +22,14 @@ const accounts = [
   { ...account, id: 'third', uid: '103', name: '共享小号 3', ed2kRelayEligible: false, ed2kRelayHint: '小号登录已失效', ed2kRelayEnabled: true, ed2kRelayQuota: { known: true, coolingUntil: Date.now() + 3600000 } },
 ]
 const settings = { maxSessions: 3, maxAttempts: 2, budgetSeconds: 60, leaseMinutes: 10, cooldownSeconds: 60, uidIntervalMs: 250, globalIntervalMs: 50, notificationBotId: 'bot', ed2kRelayMode: '' }
-const job = { id: 'one', sourceModule: 'cloud_download', name: '测试影片.mkv', size: 1073741824, primaryTargetPath: '/电影', status: 'queued', message: '等待选择账号', executorKind: '' }
+const job = { id: 'a'.repeat(32), sourceModule: 'cloud_download', name: '测试影片.mkv', size: 1073741824, primaryTargetPath: '/电影', status: 'queued', message: '等待选择账号', executorKind: '' }
 const jobs = []
 const writes = [], reads = [], errors = []
-let failRetry = true, failSwitch = false
+let failRetry = true, failSwitch = false, failList = false
+const cleanupPath = poolPath + '/first/ed2k-relay/retry-cleanup'
+const cleanupResults = [null, { retried: 1, skipped: 2 }, { retried: 0, skipped: 2 }, { retried: 0, skipped: 0 }, { retried: 2, skipped: 0 }]
 const gatewayErrors = [504, 502, 503, 500]
-let switchGate, retryGate, interruptBatch = false
+let switchGate, retryGate, cleanupGate, submitGate, interruptBatch = false, uncertainCount = 0
 async function mock(route) {
   const request = route.request(), url = new URL(request.url()), p = url.pathname
   const post = request.method() === 'POST', body = request.postDataJSON()
@@ -39,6 +41,16 @@ async function mock(route) {
   else if (p === poolPath) {
     if (post) Object.assign(settings, body)
     json = { accounts, settings }
+  } else if (p === cleanupPath && post) {
+    assert.deepEqual(body, { revision: account.revision })
+    await cleanupGate
+    const result = cleanupResults.shift()
+    if (!result) { status = 409; json = { error: '清理时账号已变更' } }
+    else {
+      if (result.skipped) account.ed2kRelayCleanupAttention = result.skipped
+      else if (result.retried) delete account.ed2kRelayCleanupAttention
+      json = { ...result, accounts }
+    }
   } else if (p.startsWith(poolPath + '/') && p.endsWith('/ed2k-relay') && post) {
     const item = accounts.find(a => a.id === p.split('/').at(-2))
     assert.deepEqual(body, { enabled: !item.ed2kRelayEnabled, revision: item.revision })
@@ -50,6 +62,7 @@ async function mock(route) {
   else if (p.endsWith('/cloud-download/tasks') && post) {
     assert.match(body.requestId, /^[a-f0-9-]{36}$/)
     assert.equal(body.targetCID, '123')
+    await submitGate
     if (body.url === ed2k && gatewayErrors.length) {
       const status = gatewayErrors.shift()
       return route.fulfill(status === 504 ? { status, body: '' } : { status, json: { error: '上游服务异常' } })
@@ -64,6 +77,12 @@ async function mock(route) {
   } else if (p.endsWith('/cloud-download/tasks/batch') && post) {
     assert.deepEqual(body.urls, [magnet, ed2k])
     assert.match(body.requestId, /^[a-f0-9-]{36}$/)
+    if (uncertainCount) {
+      const events = [{ type: 'ready' }, { type: 'start', index: 0 }, { type: 'start', index: 1 },
+        { type: 'result', index: 1, ...(uncertainCount === 2 ? { outcomeUncertain: true } : { accepted: true, relayed: true, relayJobId: job.id }) },
+        { type: 'result', index: 0, outcomeUncertain: true }, { type: 'done' }]
+      return route.fulfill({ contentType: 'application/x-ndjson', body: events.map(e => JSON.stringify({ total: 2, ...e })).join('\n') })
+    }
     if (interruptBatch) {
       const events = [{ type: 'ready' }, { type: 'start', index: 0 }, { type: 'start', index: 1 },
         { type: 'result', index: 0, error: '磁力链接被拒绝' }]
@@ -81,9 +100,16 @@ async function mock(route) {
     return route.fulfill({ contentType: 'application/x-ndjson', body: events.map(e => JSON.stringify({ total: 2, ...e })).join('\n') })
   } else if (p === jobsPath && !post) {
     const query = Object.fromEntries(url.searchParams)
+    assert.equal(query.sourceModule, 'cloud_download')
+    assert.equal(query.limit, '5')
     reads.push(query)
-    const filtered = jobs.filter(j => !query.sourceModule || j.sourceModule === query.sourceModule)
-    json = { jobs: filtered.slice(+query.offset, +query.offset + +query.limit), hasMore: filtered.length > +query.offset + +query.limit }
+    if (failList) return route.fulfill({ status: 503, json: { error: '读取转存记录失败' } })
+    const filtered = jobs.filter(j => j.sourceModule === query.sourceModule)
+    // 模拟服务端意外混入其他来源的记录，前端也不能展示。
+    const others = jobs.filter(j => j.sourceModule !== query.sourceModule)
+    json = { jobs: [...filtered.slice(+query.offset, +query.offset + +query.limit), ...others], hasMore: filtered.length > +query.offset + +query.limit }
+  } else if (p === jobsPath + '/two/retry' && post && jobs[1].cleanupState === 'attention') {
+    json = { job: Object.assign(jobs[1], { cleanupState: 'pending', cleanupMessage: '' }) }
   } else if (p === jobsPath + '/two/retry' && post) {
     await retryGate
     if (failRetry) { failRetry = false; status = 409; json = { error: '请核对原任务' } }
@@ -129,6 +155,11 @@ async function testPool(page) {
     await switches.nth(index).focus()
     await page.keyboard.press('Space')
   }
+  const row = pool.getByRole('article', { name: account.name })
+  const cleanup = row.getByRole('button', { name: '重试清理' })
+  assert.equal(await pool.locator('.cleanup-warning').count(), 0)
+  account.ed2kRelayCleanupAttention = 3
+  accounts[1].ed2kRelayCleanupAttention = 0
   let releaseSwitch
   switchGate = new Promise(resolve => { releaseSwitch = resolve })
   await toggle(0)
@@ -149,6 +180,24 @@ async function testPool(page) {
   assert(await switches.first().isChecked())
   failSwitch = false
   assert.equal(writes.filter(w => w.p.endsWith('/ed2k-relay')).length, 3)
+  await row.getByText('有 3 个中转临时目录待清理').waitFor()
+  assert.equal(await pool.locator('.cleanup-warning').count(), 1)
+  assert.equal(await row.locator('.cleanup-warning svg').count(), 1)
+  let releaseCleanup
+  cleanupGate = new Promise(resolve => { releaseCleanup = resolve })
+  await cleanup.click()
+  await row.locator('.cleanup-warning button:disabled').waitFor()
+  assert(await pool.getByRole('button', { name: '调度设置' }).isDisabled())
+  releaseCleanup()
+  await row.getByRole('alert').filter({ hasText: '清理时账号已变更' }).waitFor()
+  await cleanup.click()
+  await row.getByText('已重新安排 1 项清理，另有 2 项状态已变化未重排。').waitFor()
+  await row.getByText('有 2 个中转临时目录待清理').waitFor()
+  assert.equal(await row.getByRole('alert').count(), 0)
+  await cleanup.click()
+  await row.getByText('有 2 项清理状态已变化，暂未重排，已刷新最新状态。').waitFor()
+  await cleanup.click()
+  await row.getByText('暂无可重排的清理任务，已刷新最新状态。').waitFor()
   const open = pool.getByRole('button', { name: '调度设置' })
   const mode = page.getByRole('combobox', { name: 'ED2K 离线中转策略' })
   const save = page.getByRole('button', { name: '保存', exact: true })
@@ -168,6 +217,12 @@ async function testPool(page) {
   assert.equal(saved[0].body.ed2kRelayMode, 'primary_only')
   assert.equal(saved[0].body.notificationBotId, 'bot')
   await layouts(page, pool, 'pool')
+  await cleanup.focus()
+  await page.keyboard.press('Enter')
+  await row.getByText('已重新安排 2 项中转目录清理，后台正在处理。').waitFor()
+  assert.equal(await pool.locator('.cleanup-warning').count(), 0)
+  await row.locator('.drive-more:focus').waitFor()
+  assert.equal(writes.filter(w => w.p === cleanupPath).length, 5)
   await open.click()
   await selectOption(mode, 'prefer_pool')
   settings.ed2kRelayMode = 'pool_only'
@@ -196,28 +251,51 @@ async function testPool(page) {
 
 async function testCloud(page) {
   await page.clock.install()
-  await page.goto(origin + '/115/cloud-download')
-  const panel = page.getByRole('region', { name: 'ED2K 中转进度' })
+  const refresh = () => page.waitForResponse(response => new URL(response.url()).pathname === jobsPath)
+  await Promise.all([refresh(), page.goto(origin + '/115/cloud-download')])
+  const panel = page.getByRole('region', { name: '近期转存记录' })
   const button = name => panel.getByRole('button', { name, exact: true })
   const submit = async text => {
     await page.locator('#magnet-panel textarea').fill(text)
     await page.getByRole('button', { name: '提交', exact: true }).click()
   }
-  await panel.getByText(/暂无云转存中转记录/).waitFor()
-  assert.deepEqual(reads.at(-1), { sourceModule: 'cloud_download', status: '', limit: '20', offset: '0' })
-  assert.equal(await panel.getByRole('link').getAttribute('href'), '/helper115#pool')
-  const refresh = () => page.waitForResponse(response => new URL(response.url()).pathname === jobsPath)
+  await panel.waitFor({ state: 'detached' })
+  assert.deepEqual(reads.at(-1), { sourceModule: 'cloud_download', status: '', limit: '5', offset: '0' })
+  const directory = page.getByRole('heading', { name: '磁力/ED2K 转存目录' })
+  await directory.waitFor()
+  assert(await directory.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight))
+  failList = true
   const firstRead = refresh()
   await submit(ed2k)
   await page.getByText(/已移除这条链接/).waitFor()
   await firstRead
+  await panel.getByRole('alert').filter({ hasText: '读取转存记录失败' }).waitFor()
+  failList = false
+  await button('刷新').click()
+  const pending = panel.getByText('1 条提交结果待核对，请同时查看 115 云下载。')
+  const checkPending = async () => {
+    await panel.locator('header button:enabled').waitFor()
+    await pending.waitFor()
+    assert(await button('刷新').isEnabled())
+    assert(await button('已核对').isEnabled())
+  }
+  await checkPending()
+  await panel.locator('h2:focus').waitFor()
+  const returnToRecords = async () => {
+    await page.locator('#share-tab').click()
+    await panel.waitFor({ state: 'detached' })
+    await Promise.all([refresh(), page.locator('#magnet-tab').click()])
+  }
+  await returnToRecords()
+  await checkPending()
   const original = writes.at(-1).body.requestId
   for (const status of [...gatewayErrors]) {
     const read = refresh()
     const count = writes.length
     await submit(ed2k)
     await read
-    await page.getByRole('alert').filter({ hasText: /尚未确认.*已移除.*ED2K 中转进度.*115 云下载/ }).waitFor()
+    await page.getByRole('alert').filter({ hasText: /尚未确认.*已移除.*近期转存记录.*115 云下载/ }).waitFor()
+    await checkPending()
     assert.equal(writes.length, count + 1)
     assert.equal(writes.at(-1).body.requestId, original, '代理 JSON ' + status + ' 后应保留原请求编号')
     assert.equal(await page.locator('#magnet-panel textarea').inputValue(), '')
@@ -225,16 +303,42 @@ async function testCloud(page) {
   await submit(magnet)
   await page.getByText('已提交 1 条（/电影）').waitFor()
   await submit('  ' + ed2k + '\n')
-  await page.getByText('ED2K 中转排队中，目标目录「/电影」。任务号 one。').waitFor()
+  await page.getByText('转存排队中，目标目录「/电影」。').waitFor()
   await panel.getByText('排队中', { exact: true }).waitFor()
   assert.equal(writes.at(-1).body.requestId, original)
   await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  assert.equal(await panel.locator('[aria-label="中转来源"]').count(), 0)
+  assert.equal(await panel.getByRole('button').count(), 1)
+  assert.doesNotMatch(await page.locator('#magnet-panel').innerText(), /任务号|[a-f0-9]{32}|等待选择账号/)
+  await returnToRecords()
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
   const input = page.locator('#magnet-panel textarea')
+  assert.equal(await pending.count(), 0)
+  jobs.length = 0
   interruptBatch = true
   const interruptedRead = refresh()
   await submit(magnet + '\n' + ed2k)
-  await page.getByRole('alert').filter({ hasText: /1 条提交结果待核对.*ED2K 中转进度.*115 云下载/ }).waitFor()
+  await page.getByRole('alert').filter({ hasText: /1 条提交结果待核对.*近期转存记录.*115 云下载/ }).waitFor()
   await interruptedRead
+  await pending.waitFor()
+  await returnToRecords()
+  await checkPending()
+  // 无关历史记录不能替代用户核对，刷新和切换页签后仍保留提示。
+  jobs.push({ ...job, id: 'history', name: '历史文件.mkv', status: 'completed' })
+  await button('刷新').click()
+  await panel.getByText('历史文件.mkv').waitFor()
+  await checkPending()
+  await returnToRecords()
+  await panel.getByText('历史文件.mkv').waitFor()
+  await checkPending()
+  jobs.length = 0
+  await button('刷新').click()
+  await panel.getByText('历史文件.mkv').waitFor({ state: 'detached' })
+  await checkPending()
+  await button('已核对').click()
+  await panel.waitFor({ state: 'detached' })
+  await page.locator('#magnet-panel textarea:focus').waitFor()
+  jobs.push(job)
   const batchID = writes.at(-1).body.requestId
   assert.equal(await input.inputValue(), magnet)
   const before = writes.length
@@ -246,13 +350,14 @@ async function testCloud(page) {
   await submit(magnet)
   await page.getByText('已提交 1 条（/电影）').waitFor()
   await submit(magnet + '\n' + ed2k)
-  await page.getByText('已提交 2 条（其中 1 条已加入 ED2K 中转队列）').waitFor()
+  await page.getByText('已提交 2 条（其中 1 条可在近期转存记录核对）').waitFor()
   assert.equal(writes.at(-1).body.requestId, batchID)
   await panel.locator('li[aria-current=true]').getByText('失败文件.mkv').waitFor()
-  await panel.getByText('中转中').waitFor()
+  await panel.getByText('处理中').waitFor()
   await panel.getByText('1 GiB').first().waitFor()
-  await panel.getByText(/小号中转.*共享小号 1/).waitFor()
-  await panel.getByText('主账号直下').waitFor()
+  await panel.getByText('离线下载失败').waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 2)
+  assert.doesNotMatch(await panel.innerText(), /小号|主账号直下|任务号|正在离线下载|分享文件|过长|ED2K 分享|ED2K STRM/)
   assert.equal(await button('重试 / 核对').count(), 1)
   let releaseRetry
   retryGate = new Promise(resolve => { releaseRetry = resolve })
@@ -260,12 +365,13 @@ async function testCloud(page) {
   await button('核对中…').waitFor()
   job.status = 'completed'
   await submit(ed2k)
-  await page.getByText('ED2K 中转已交付至「/电影」。任务号 one，小号中转。').waitFor()
+  await page.getByText('已转存至「/电影」。').waitFor()
   releaseRetry()
-  const issue = panel.getByRole('alert').filter({ hasText: /失败文件.mkv.*two.*请核对原任务/ })
+  const issue = panel.getByRole('alert').filter({ hasText: /失败文件.mkv.*请核对原任务/ })
   await issue.waitFor()
-  for (const [state, text] of [['failed', 'ED2K 中转失败'], ['attention', 'ED2K 中转需处理'], ['completed', 'ED2K 中转已交付至']]) {
+  for (const [state, text] of [['failed', '转存失败'], ['attention', '转存需处理'], ['completed', '已转存至']]) {
     job.status = state
+    job.message = state === 'completed' ? '主账号文件已核验' : '需要核对原任务'
     const read = refresh()
     await submit(ed2k)
     await page.getByRole(state === 'completed' ? 'status' : 'alert').filter({ hasText: text }).waitFor()
@@ -274,13 +380,12 @@ async function testCloud(page) {
     await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
   }
   await button('重试 / 核对').click()
-  await panel.getByText('清理临时目录中').waitFor()
+  await panel.getByText('已转存', { exact: true }).nth(1).waitFor()
+  assert.doesNotMatch(await panel.innerText(), /清理临时目录中|已确认交付|主账号文件已核验|任务号|[a-f0-9]{32}/)
   await issue.waitFor({ state: 'detached' })
   await panel.locator('h3:focus').filter({ hasText: '失败文件.mkv' }).waitFor()
   assert.equal(await button('重试 / 核对').count(), 0)
-  Object.assign(job, { status: 'completed', message: '已交付第一条' })
-  await button('刷新').click()
-  await panel.getByText('已交付第一条').waitFor()
+  await Promise.all([refresh(), button('刷新').click()])
   await panel.locator('h2:focus').waitFor()
   // 只剩清理时也要轮询。页面隐藏时暂停，可见时立即核对。
   const hide = hidden => page.evaluate(value => {
@@ -292,54 +397,99 @@ async function testCloud(page) {
   const hiddenCount = reads.length
   await page.waitForTimeout(4200)
   assert.equal(reads.length, hiddenCount)
-  jobs[1].message = '页面恢复后刷新'
+  jobs[1].primaryTargetPath = '/页面恢复后刷新'
   await hide(false)
-  await panel.getByText('页面恢复后刷新').waitFor({ timeout: 2000 })
-  Object.assign(jobs[1], { cleanupState: 'done', message: '清理已完成' })
-  await panel.getByText('清理已完成').waitFor({ timeout: 6500 })
-  const doneCount = reads.length
-  await page.waitForTimeout(4200)
-  assert.equal(reads.length, doneCount)
-  await button('ED2K 分享').click()
-  await panel.getByText('零额度秒传').waitFor()
-  await panel.getByText(/请核对临时目录/).waitFor()
+  await panel.getByText('/页面恢复后刷新').waitFor({ timeout: 2000 })
+  Object.assign(jobs[1], { cleanupState: 'attention', cleanupMessage: '请核对临时目录' })
+  await panel.getByText(/请核对临时目录/).waitFor({ timeout: 6500 })
   const lowFrequency = reads.length
   await page.clock.fastForward(25000)
   assert.equal(reads.length, lowFrequency)
-  jobs[2].message = '清理异常低频核对'
+  jobs[1].cleanupMessage = '清理异常低频核对'
   await page.clock.fastForward(5100)
-  await panel.getByText('清理异常低频核对').waitFor({ timeout: 2000 })
+  await panel.getByText(/清理异常低频核对/).waitFor({ timeout: 2000 })
   await hide(true)
-  jobs[2].message = '清理异常恢复可见'
+  jobs[1].cleanupMessage = '清理异常恢复可见'
   await hide(false)
-  await panel.getByText('清理异常恢复可见').waitFor({ timeout: 2000 })
-  assert.equal(await button('重试 / 核对').count(), 1)
-  await button('ED2K STRM').click()
-  await panel.getByText('需处理').waitFor()
-  assert.equal(reads.at(-1).sourceModule, 'ed2k_strm')
-  await button('全部').click()
-  await panel.getByText('分享文件.mkv').waitFor()
-  assert.equal(reads.at(-1).sourceModule, '')
-  assert.equal(await panel.getByRole('listitem').count(), 4)
-  await layouts(page, panel, 'jobs')
-  for (let i = 5; i <= 21; i++) jobs.push({ ...job, id: String(i), name: '电影' + i + '.mkv' })
-  // 旧任务重放时可能已排在第二页，首屏仍要提供任务号以供核对。
+  await panel.getByText(/清理异常恢复可见/).waitFor({ timeout: 2000 })
+  await button('重试 / 核对').click()
+  await panel.locator('h3:focus').filter({ hasText: '失败文件.mkv' }).waitFor()
+  assert.equal(await panel.locator('.warning').count(), 0)
+  Object.assign(jobs[1], { cleanupState: 'done', primaryTargetPath: '/归档' })
+  await page.clock.fastForward(4100)
+  await panel.getByText('/归档').waitFor()
+  const doneCount = reads.length
+  await page.clock.fastForward(31000)
+  assert.equal(reads.length, doneCount)
+  jobs.push(
+    { ...job, id: 'long', name: '过长'.repeat(50) + '.mkv', primaryTargetPath: '/' + 'X'.repeat(100), status: 'attention', message: '检查原任务' },
+    { ...job, id: 'cancel', name: '取消.mkv', status: 'cancelled' },
+    { ...job, id: 'done', name: '完成.mkv' },
+    { ...job, id: 'done2', name: '已归档.mkv' },
+  )
   jobs.push(jobs.shift())
   Object.assign(job, { status: 'running', executorKind: 'primary' })
   await submit(ed2k)
-  await page.getByText('ED2K 中转处理中，目标目录「/电影」。任务号 one，主账号直下。').waitFor()
-  await panel.getByText(/任务号 one 未显示在当前页/).waitFor()
+  await page.getByText('转存处理中，目标目录「/电影」。').waitFor()
+  await panel.getByText(/本次提交未显示在当前页，可翻页或刷新核对/).waitFor()
   assert.equal(await panel.locator('li[aria-current=true]').count(), 0)
+  assert.equal(await panel.getByRole('listitem').count(), 5)
+  await panel.getByText('已取消').waitFor()
+  await panel.getByText('需处理').waitFor()
+  await panel.getByText('检查原任务').waitFor()
+  assert.equal(await button('重试 / 核对').count(), 1)
+  assert.doesNotMatch(await page.locator('#magnet-panel').innerText(), /切换来源|任务号|[a-f0-9]{32}|主账号直下|主账号文件已核验/)
+  await layouts(page, panel, 'jobs')
   await button('下一页').click()
-  await panel.locator('li[aria-current=true]').getByText('任务号 one').waitFor()
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
   await panel.locator('h2:focus').waitFor()
-  assert.equal(reads.at(-1).offset, '20')
+  assert.equal(reads.at(-1).offset, '5')
+  assert.equal(await panel.getByRole('listitem').count(), 1)
   assert(await button('下一页').isDisabled())
   jobs.unshift(jobs.pop())
   await button('上一页').click()
-  await panel.getByText('中转中').waitFor()
+  await panel.getByText('处理中').waitFor()
   await panel.locator('h2:focus').waitFor()
   assert(await button('上一页').isDisabled())
+  // 同批中已接收的任务编号与另一条未决提示必须并存。
+  uncertainCount = 1
+  await submit(magnet + '\n' + ed2k)
+  await checkPending()
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  await returnToRecords()
+  await checkPending()
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  await button('刷新').click()
+  await checkPending()
+  await button('已核对').click()
+  await panel.locator('h2:focus').waitFor()
+  assert.equal(await pending.count(), 0)
+  assert.equal(await page.getByRole('alert').filter({ hasText: '提交结果待核对' }).count(), 0)
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  // 同批重放时按实际未决条数更新，确认提示不影响原请求编号。
+  const mixedID = writes.at(-1).body.requestId
+  uncertainCount = 2
+  await submit(magnet + '\n' + ed2k)
+  await panel.getByText('2 条提交结果待核对，请同时查看 115 云下载。').waitFor()
+  assert.equal(writes.at(-1).body.requestId, mixedID)
+  uncertainCount = 1
+  await submit(magnet + '\n' + ed2k)
+  await checkPending()
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  assert.equal(writes.at(-1).body.requestId, mixedID)
+  // 回执到达时面板已卸载，返回页签后仍应定位最新任务。
+  job.id = 'b'.repeat(32)
+  let releaseSubmit
+  submitGate = new Promise(resolve => { releaseSubmit = resolve })
+  const response = page.waitForResponse(res => res.url().endsWith('/cloud-download/tasks'))
+  await submit(ed2k)
+  await page.locator('#share-tab').click()
+  await panel.waitFor({ state: 'detached' })
+  releaseSubmit()
+  await (await response).finished()
+  await Promise.all([refresh(), page.locator('#magnet-tab').click()])
+  await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
+  assert.equal(await pending.count(), 0)
   await page.locator('#share-tab').click()
   await panel.waitFor({ state: 'detached' })
   const left = reads.length
@@ -360,6 +510,6 @@ async function testCloud(page) {
     await testPool(page)
     await testCloud(page)
     assert.deepEqual(errors, [])
-    console.log('ED2K 中转回归通过，覆盖小号开关、版本冲突、调度策略、单条与混批提交、来源、重试、分页、轮询及深浅主题 320–1440px 布局。')
+    console.log('ED2K 中转回归通过，覆盖小号开关、版本冲突、调度策略、清理重排、单条与混批提交、来源隔离、重试、分页、轮询及深浅主题 320–1440px 布局。')
   } finally { await browser.close() }
 })().catch(error => { console.error(error); process.exitCode = 1 })

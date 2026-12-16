@@ -23,10 +23,12 @@ type ED2KRelayInput struct {
 }
 
 type relayDrive interface {
+	ReadDirectory(context.Context, string, string) (p115.DriveDirectory, error)
+	PlaybackRangeSHA1(context.Context, *p115.DownloadInfo, int64, int64) (string, error)
 	ReadDirectoryFiles(context.Context, string, string) (p115.DriveDirectory, []p115.ShareFile, error)
 	CreateDirectory(context.Context, string, string, string) (string, error)
 	PickCodeInstantInfo(context.Context, string, string) (*p115.DownloadInfo, error)
-	InstantUpload(context.Context, *p115.DownloadInfo, string, string, func(p115.InstantProgress)) (*p115.InstantUploadResult, error)
+	UploadRelay(context.Context, *p115.DownloadInfo, string, string, string) (*p115.InstantUploadResult, error)
 	RelayFileInfo(context.Context, string, string) (p115.DrivePlaybackFile, error)
 	DeleteDirectory(context.Context, string, string) error
 	DirectoryMissing(context.Context, string, string) (bool, error)
@@ -67,6 +69,7 @@ func NewED2KRelayService(ctx context.Context, db *storage.Store, members *Member
 	drive.ExcludeRelayFile = s.Excluded
 	cache.excludeRelay = s.Excluded
 	members.RelayQuotaClient = cloud
+	members.relay = s
 	return s, nil
 }
 
@@ -151,13 +154,17 @@ func (s *ED2KRelayService) Submit(ctx context.Context, in ED2KRelayInput) (model
 		j, err = prev, nil
 	}
 	if err == nil {
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
+		s.notify()
 	}
 	return j, err
 }
+func (s *ED2KRelayService) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *ED2KRelayService) Get(ctx context.Context, id string) (model.ED2KRelayJob, error) {
 	return s.store.GetED2KRelayJob(ctx, id)
 }
@@ -176,6 +183,15 @@ func (s *ED2KRelayService) executor(a model.ED2KRelayAttempt) (P115Account, bool
 
 func (s *ED2KRelayService) save(ctx context.Context, j *model.ED2KRelayJob) error {
 	revision, err := s.store.SaveED2KRelayJob(ctx, *j)
+	return s.savedRelay(j, revision, err)
+}
+
+func (s *ED2KRelayService) saveCleanup(ctx context.Context, j *model.ED2KRelayJob) error {
+	revision, err := s.store.SaveED2KRelayCleanup(ctx, *j)
+	return s.savedRelay(j, revision, err)
+}
+
+func (s *ED2KRelayService) savedRelay(j *model.ED2KRelayJob, revision int64, err error) error {
 	if err == nil {
 		j.Revision = revision
 		s.track(*j)

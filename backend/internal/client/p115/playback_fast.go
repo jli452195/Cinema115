@@ -187,6 +187,32 @@ func (c *ShareClient) RefreshPlaybackDirectory(ctx context.Context, scope, cid, 
 	return c.ValidatePlaybackDirectory(ctx, scope, cid, cookie)
 }
 
+// UploadRelay 仅用于本轮已完整读取目标目录并排除同名冲突的中转。票据不能替代每次提交前的授权。
+func (c *ShareClient) UploadRelay(ctx context.Context, info *DownloadInfo, scope, cid, cookie string) (*InstantUploadResult, error) {
+	if info == nil || info.CheckInstantAuthorization == nil || !validDriveID(cid, true) {
+		return nil, instantNotSubmitted{fmt.Errorf("中转未完成目标授权检查")}
+	}
+	if err := info.CheckInstantAuthorization(); err != nil {
+		return nil, instantNotSubmitted{err}
+	}
+	ticket, err := c.PreparePlaybackAccount(ctx, scope, cookie)
+	if err != nil {
+		return nil, instantNotSubmitted{err}
+	}
+	result, err := c.instantUploadPrepared(ctx, info, cid, cookie, nil, false, ticket)
+	if err != nil {
+		c.discardPlaybackPreparation(scope, cid, cookie)
+	}
+	return result, err
+}
+
+func (c *ShareClient) discardPlaybackPreparation(scope, cid, cookie string) {
+	c.playbackPreparation.mu.Lock()
+	defer c.playbackPreparation.mu.Unlock()
+	delete(c.playbackPreparation.accounts, playbackPreparationKey(scope, cookie))
+	delete(c.playbackPreparation.directories, playbackPreparationKey(scope+"\x00"+cid, cookie))
+}
+
 func (c *ShareClient) UploadPlayback(ctx context.Context, info *DownloadInfo, scope, cid, cookie string, ticket *PlaybackUploadTicket, progress func(InstantProgress)) (*InstantUploadResult, error) {
 	if !validDriveID(cid, true) || ticket == nil || ticket.scope != scope {
 		return nil, &PlaybackPreflightError{Stage: "配置检查", Err: fmt.Errorf("秒传缓存目录或预检凭据无效")}
@@ -204,10 +230,7 @@ func (c *ShareClient) UploadPlayback(ctx context.Context, info *DownloadInfo, sc
 		}
 	}, false, ticket)
 	if err != nil {
-		c.playbackPreparation.mu.Lock()
-		delete(c.playbackPreparation.accounts, playbackPreparationKey(scope, cookie))
-		delete(c.playbackPreparation.directories, playbackPreparationKey(scope+"\x00"+cid, cookie))
-		c.playbackPreparation.mu.Unlock()
+		c.discardPlaybackPreparation(scope, cid, cookie)
 		if !submitted {
 			return nil, &PlaybackPreflightError{Stage: "上传凭据或参数校验", Err: err}
 		}

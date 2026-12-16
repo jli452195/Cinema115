@@ -113,12 +113,12 @@ func TestED2KRelaySelectAccount(t *testing.T) {
 					t.Fatal("未按 UID 汇总")
 				}
 			case "冷却":
-				p.recordRelayQuota("2", p115.CloudOfflineQuota{}, time.Now().Add(time.Minute))
+				p.recordRelayQuota(poolTestAccount("a", "2"), p115.CloudOfflineQuota{}, time.Now().Add(time.Minute))
 			case "零配额":
-				p.recordRelayQuota("2", p115.CloudOfflineQuota{Known: true}, time.Time{})
+				p.recordRelayQuota(poolTestAccount("a", "2"), p115.CloudOfflineQuota{Known: true}, time.Time{})
 			case "配额排序":
-				p.recordRelayQuota("2", p115.CloudOfflineQuota{Known: true, Surplus: 1}, time.Time{})
-				p.recordRelayQuota("3", p115.CloudOfflineQuota{Known: true, Surplus: 2}, time.Time{})
+				p.recordRelayQuota(poolTestAccount("a", "2"), p115.CloudOfflineQuota{Known: true, Surplus: 1}, time.Time{})
+				p.recordRelayQuota(poolTestAccount("b", "3"), p115.CloudOfflineQuota{Known: true, Surplus: 2}, time.Time{})
 			case "空间排序":
 				s.members.accounts.value.Accounts[2].Summary = model.P115Summary{SpaceKnown: true, RemainingBytes: 1000}
 			case "同 UID 忙":
@@ -245,7 +245,7 @@ func TestED2KRelayInstantCheck(t *testing.T) {
 	s.cache.rebuildPlaybackIndexLocked()
 	j := relayJob(t, s, "test")
 	relayUntil(t, s, &j, "completed")
-	if len(r.sent) != 0 || r.posts != 1 || r.creates != 0 || j.Attempt.ExecutorKind != "instant" {
+	if len(r.sent) != 0 || r.posts != 1 || r.creates != 0 || r.targets != 1 || r.light != 0 || r.details != 1 || j.Attempt.ExecutorKind != "instant" {
 		t.Fatal("未短路离线")
 	}
 }

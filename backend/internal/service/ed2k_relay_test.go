@@ -25,10 +25,18 @@ const relayHash = "0123456789abcdef0123456789abcdef"
 const relaySHA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 type relayStub struct {
-	picks        int
-	failAt       string
-	beforeRange  func()
-	beforeSubmit func()
+	picks, light, roots, targets, temps, inspections, details, tickets, quotaReads int
+	pause                                                                          string
+	direct, noReceipt, pickOnly                                                    bool
+	quota                                                                          p115.CloudOfflineQuota
+	beforeChallenge                                                                func()
+	pickOverride                                                                   *p115.DownloadInfo
+	afterTaskRemoved                                                               func()
+	relayDetail                                                                    p115.DrivePlaybackFile
+	relayDetails                                                                   int
+	failAt                                                                         string
+	beforeRange                                                                    func()
+	beforeSubmit                                                                   func()
 	*p115.CloudClient
 	t                                        *testing.T
 	dirs                                     map[string]p115.DriveDirectory
@@ -44,9 +52,30 @@ type relayStub struct {
 }
 
 func (r *relayStub) OfflineQuota(context.Context, string) (p115.CloudOfflineQuota, error) {
-	return p115.CloudOfflineQuota{}, nil
+	r.quotaReads++
+	return r.quota, nil
+}
+func (r *relayStub) ReadDirectory(_ context.Context, cid, cookie string) (p115.DriveDirectory, error) {
+	r.light++
+	if cid == "0" {
+		return p115.DriveDirectory{CID: "0", Path: "/"}, nil
+	}
+	return r.dirs[cid], nil
+}
+func (r *relayStub) PlaybackRangeSHA1(ctx context.Context, info *p115.DownloadInfo, start, end int64) (string, error) {
+	return r.client.PlaybackRangeSHA1(ctx, info, start, end)
 }
 func (r *relayStub) ReadDirectoryFiles(_ context.Context, cid, cookie string) (p115.DriveDirectory, []p115.ShareFile, error) {
+	if cid == "0" {
+		r.roots++
+	} else if cid == "55" {
+		r.targets++
+		if r.failAt == "/files" {
+			return p115.DriveDirectory{}, nil, context.DeadlineExceeded
+		}
+	} else {
+		r.temps++
+	}
 	if cid == "0" {
 		if p115.CookieUserID(cookie) == "1" {
 			return p115.DriveDirectory{CID: "0", Path: "/"}, r.files[cid], nil
@@ -99,6 +128,10 @@ func (r *relayStub) SubmitURLWithCheck(_ context.Context, cookie, link, cid stri
 	return err
 }
 func (r *relayStub) InspectED2KTask(_ context.Context, cookie, hash string) (p115.ED2KTaskObservation, error) {
+	r.inspections++
+	if r.pause == "relay_ready" {
+		return p115.ED2KTaskObservation{}, context.DeadlineExceeded
+	}
 	if r.hide {
 		return p115.ED2KTaskObservation{}, nil
 	}
@@ -111,6 +144,9 @@ func (r *relayStub) DeleteTaskKeepFiles(_ context.Context, cookie, hash string) 
 	}
 	delete(r.tasks, uid)
 	r.removed++
+	if r.afterTaskRemoved != nil {
+		r.afterTaskRemoved()
+	}
 	return nil
 }
 func (r *relayStub) DirectoryMissing(_ context.Context, cid, cookie string) (bool, error) {
@@ -129,27 +165,47 @@ func (r *relayStub) DeleteDirectory(_ context.Context, cid, cookie string) error
 }
 func (r *relayStub) PickCodeInstantInfo(_ context.Context, pc, cookie string) (*p115.DownloadInfo, error) {
 	r.picks++
+	if r.pickOverride != nil {
+		return r.pickOverride, nil
+	}
 	if pc != "abc12345" || p115.CookieUserID(cookie) == "1" {
 		r.t.Fatal("取链来源错误")
 	}
 	return &p115.DownloadInfo{FileID: "88", Size: 100, SHA1: relaySHA, Name: "other", URL: "https://cdn.115cdn.net/file?sign=secret"}, nil
 }
-func (r *relayStub) RelayFileInfo(context.Context, string, string) (p115.DrivePlaybackFile, error) {
+func (r *relayStub) RelayFileInfo(_ context.Context, id, cookie string) (p115.DrivePlaybackFile, error) {
+	if p115.CookieUserID(cookie) == "2" {
+		if id != "88" {
+			r.t.Fatal("精查未固定小号与文件编号")
+		}
+		r.relayDetails++
+		return r.relayDetail, nil
+	}
+	r.details++
+	if r.pause == "primary_verify" {
+		return p115.DrivePlaybackFile{}, context.DeadlineExceeded
+	}
 	return r.actual, nil
 }
-func (r *relayStub) InstantUpload(ctx context.Context, info *p115.DownloadInfo, cid, cookie string, f func(p115.InstantProgress)) (*p115.InstantUploadResult, error) {
+func (r *relayStub) UploadRelay(ctx context.Context, info *p115.DownloadInfo, scope, cid, cookie string) (*p115.InstantUploadResult, error) {
 	if cookie != "UID=1_A" || cid != "55" || info.Name != r.actual.Name || info.SHA1 != relaySHA {
 		r.t.Fatal("未固定主账号目标与文件身份")
 	}
-	if info.ResolveRangeSHA1 != nil {
+	result := &p115.InstantUploadResult{FileID: "99", PickCode: "xyz12345"}
+	if info.FileID == "" {
 		r.posts++
 	} else {
-		if _, err := r.client.InstantUpload(ctx, info, cid, cookie, f); err != nil {
+		var err error
+		result, err = r.client.UploadRelay(ctx, info, scope, cid, cookie)
+		if err != nil {
 			return nil, err
 		}
 	}
 	r.files[cid] = []p115.ShareFile{{ID: "99", Name: info.Name, Size: 100, SHA1: relaySHA, PickCode: "xyz12345"}}
-	return &p115.InstantUploadResult{FileID: "99", PickCode: "xyz12345"}, nil
+	if r.noReceipt {
+		return nil, p115.ErrInstantUncertain
+	}
+	return result, nil
 }
 
 // 用真实 115 秒传协议驱动二次校验，仅替换传输层和网盘列表。
@@ -178,8 +234,9 @@ func (r *relayStub) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	switch req.URL.Path {
 	case "/files":
-		return reply([]byte(`{"state":true,"cid":"55"}`)), nil
+		r.t.Fatal("秒传内部重复读取目录")
 	case "/files/uploadinfo":
+		r.tickets++
 		return reply([]byte(`{"user_id":1,"userkey":"test"}`)), nil
 	case "/4.0/initupload.php":
 		r.posts++
@@ -195,8 +252,15 @@ func (r *relayStub) RoundTrip(req *http.Request) (*http.Response, error) {
 		body := `{"status":7,"sign_key":"key","sign_check":"1-3"}`
 		if r.unsupported {
 			body = `{"status":1}`
-		} else if form.Get("sign_val") != "" {
+		} else if r.direct || form.Get("sign_val") != "" {
 			body = `{"status":2,"file_id":"99","pickcode":"xyz12345"}`
+			if r.pickOnly {
+				body = `{"status":2,"pickcode":"xyz12345"}`
+			}
+		}
+		if r.beforeChallenge != nil {
+			r.beforeChallenge()
+			r.beforeChallenge = nil
 		}
 		block := []byte{byte(min(15, len(body)) << 4)}
 		if len(body) >= 15 {
@@ -218,8 +282,13 @@ func (r *relayStub) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func newRelayTest(t *testing.T) (*ED2KRelayService, *relayStub) {
 	t.Helper()
+	return newRelayTestAt(t, filepath.Join(t.TempDir(), "relay.db"))
+}
+
+func newRelayTestAt(t *testing.T, path string) (*ED2KRelayService, *relayStub) {
+	t.Helper()
 	ctx := context.Background()
-	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	db, err := storage.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +327,11 @@ func relayJob(t *testing.T, s *ED2KRelayService, key string) model.ED2KRelayJob 
 }
 func relayUntil(t *testing.T, s *ED2KRelayService, j *model.ED2KRelayJob, want string) {
 	t.Helper()
+	// 连续执行的两个阶段通过模拟下一次只读请求超时停在持久化检查点。
+	if r, ok := s.drive.(*relayStub); ok && (want == "relay_ready" || want == "primary_verify") {
+		r.pause = want
+		defer func() { r.pause = "" }()
+	}
 	for i := 0; i < 18; i++ {
 		if j.Stage == want || j.Status == want {
 			return

@@ -14,7 +14,7 @@ import SettingSwitch from './SettingSwitch.vue'
 import { poolHealthLabel } from '../types/dynamicPool'
 
 const props = defineProps<{ account: P115Account; token: string; startLogin?: boolean; maxSessions?: number; sharedConfigs?: number; poolBusy?: boolean; poolWorking?: boolean; poolError?: string; poolNotice?: string }>()
-const emit = defineEmits<{ changed: []; loginStarted: []; interaction: [editing: boolean]; poolMode: [mode: string, revision: number]; poolCheck: []; poolRelay: [enabled: boolean] }>()
+const emit = defineEmits<{ changed: []; loginStarted: []; interaction: [editing: boolean]; poolMode: [mode: string, revision: number]; poolCheck: []; poolCleanupRetry: []; poolRelay: [enabled: boolean] }>()
 const accountName = computed(() => props.account.primary ? '主账号' : props.account.name)
 const needsDirectory = computed(() => !props.account.primary && !props.account.playbackParentCid)
 const primaryCheck = ref<{ state: 'checking' | 'ready' | 'invalid' | 'unavailable'; at?: Date }>()
@@ -42,6 +42,12 @@ const rename = ref<string>()
 const menu = ref<HTMLElement>(), menuTrigger = ref<HTMLButtonElement>()
 const menuID = useId(), uidCopied = ref(false)
 const login = ref(false), selecting = ref(false), busy = ref(false)
+const cleanupButton = ref<HTMLButtonElement>()
+const cleanupCount = computed(() => props.account.ed2kRelayCleanupAttention || 0)
+// 提交时按钮会立即禁用，轮询也可能直接移除警告。
+watch([disabled, cleanupCount], ([locked, count]) => {
+  if ((locked || count <= 0) && cleanupButton.value === document.activeElement) menuTrigger.value?.focus({ preventScroll: true })
+})
 const relayControl = ref<HTMLElement>()
 const relayDisabled = computed(() => busy.value || (!props.account.ed2kRelayEligible && !props.account.ed2kRelayEnabled))
 // 关闭失效账号的授权后，原生开关即将禁用。仅在焦点仍在本行开关上时移交。
@@ -234,6 +240,10 @@ onBeforeUnmount(() => {
         <button ref="menuTrigger" type="button" class="drive-more" aria-label="更多操作" :popovertarget="menuID"><P115Icon name="more" /></button>
       </div>
     </div>
+    <div v-if="cleanupCount > 0" class="cleanup-warning">
+      <span class="flex min-w-0 items-start gap-1.5"><P115Icon name="warning" />有 {{ cleanupCount }} 个中转临时目录待清理</span>
+      <button ref="cleanupButton" type="button" class="drive-link" :disabled="disabled" @click="emit('poolCleanupRetry')">重试清理</button>
+    </div>
     <p v-if="overCapacity" class="drive-alert mt-2">超过当前上限，已有会话保留</p>
     <p v-if="notice || poolNotice" role="status" class="drive-note mt-2">{{ notice || poolNotice }}</p>
     <p v-if="(error && !confirmation && rename === undefined && !selecting) || poolError" role="alert" class="drive-alert mt-2">{{ poolError || error }}</p>
@@ -279,6 +289,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.cleanup-warning { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; margin-top:8px; padding:4px 10px; border-radius:8px; font-size:13px; color:rgb(var(--status-warning)); background:rgb(var(--status-warning-surface)); }
 .pool-row { padding:16px 0; font-size:14px; }
 .pool-row ~ .pool-row { border-top:1px solid rgb(var(--line-default)); }
 .account-info,.account-tools { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }

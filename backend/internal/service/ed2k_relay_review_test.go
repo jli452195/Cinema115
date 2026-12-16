@@ -354,7 +354,7 @@ func TestED2KRelayPreflightAndUnknownInstant(t *testing.T) {
 				t.Fatal(err)
 			}
 			relayUntil(t, s, &next, "attention")
-			if len(r.sent) != 1 || r.picks != 1 || next.Attempt.VerifyChecks != 8 {
+			if len(r.sent) != 1 || r.picks != 0 || next.Attempt.VerifyChecks != 8 {
 				t.Fatal("重试重新发起写入", next)
 			}
 		})

@@ -38,7 +38,7 @@ func parsePickCodeInfo(raw []byte, pickCode string) (*DownloadInfo, string, erro
 	}
 	for id, f := range files {
 		if !validDriveID(id, false) || f.PC != pickCode || (f.ID != "" && f.ID.String() != id) {
-			return nil, "", fmt.Errorf("pickcode 文件身份校验失败")
+			return nil, "", ErrInstantSourceConflict
 		}
 		link, err := parseDrivePlaybackURL(raw, id, pickCode)
 		if err != nil {
@@ -82,17 +82,16 @@ func (c *ShareClient) completePickCodeInstantInfo(ctx context.Context, info *Dow
 	if info == nil || !validDriveID(id, false) {
 		return nil, ErrDriveInvalidResponse
 	}
-	// A missing hash permits one exact lookup; malformed/conflicting data does
-	// not. Use the playback reader so this lookup cannot queue behind a scan.
+	// 仅缺少哈希时精查。透传请求错误，只有已确认的元数据冲突才能停止重试。
 	if info.SHA1 == "" {
-		f, err := c.playbackFileInfo(ctx, id, cookie)
+		f, err := c.PickCodeFileInfo(ctx, id, pickCode, info.Size, cookie)
 		if err != nil {
 			return nil, fmt.Errorf("读取 pickcode 文件 SHA1: %w", err)
 		}
-		if f.ID != id || f.PickCode != pickCode || f.Size != info.Size {
-			return nil, fmt.Errorf("pickcode 文件 SHA1 与取链元数据不一致")
-		}
 		info.SHA1 = f.SHA1
+	}
+	if !instantHash.MatchString(info.SHA1) {
+		return nil, ErrInstantSourceConflict
 	}
 	info.FileID = id
 	if err := ValidateInstantSource(info); err != nil {

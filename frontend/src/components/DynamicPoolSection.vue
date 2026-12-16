@@ -62,21 +62,32 @@ async function load(force = false) {
   } catch (e) { if (!lifecycle.signal.aborted && current === sequence && !controller.signal.aborted) refreshError.value = e instanceof Error ? e.message : '读取共享池失败' }
   finally { if (current === sequence) refreshing.value = false }
 }
-type PoolChange = { action: 'check' } | { action: 'mode'; mode: string } | { action: 'relay'; enabled: boolean }
+const poolPaths = { check: '/check', mode: '', relay: '/ed2k-relay', cleanup: '/ed2k-relay/retry-cleanup' }
+type PoolChange = { action: 'check' } | { action: 'cleanup' } | { action: 'mode'; mode: string } | { action: 'relay'; enabled: boolean }
 async function updateAccount(account: P115Account, change: PoolChange, revision = account.revision) {
   if (pendingAccount.value || !snapshot.value) return
   if (accounts.value.find(a => a.id === account.id)?.revision !== revision) {
     accountError.value = { id: account.id, message: '账号配置已变化，请重新发起操作' }; return
   }
-  if (change.action !== 'relay') onlyIssues.value = false
+  if (change.action === 'mode' || change.action === 'check') onlyIssues.value = false
   notice.value = ''
   invalidateRead(); pendingAccount.value = account.id; accountError.value = undefined; accountNotice.value = undefined
   try {
-    const suffix = change.action === 'check' ? '/check' : change.action === 'relay' ? '/ed2k-relay' : ''
-    const body = change.action === 'relay' ? { enabled: change.enabled, revision } : change.action === 'mode' ? { mode: change.mode } : {}
-    const data = await memberRequest(props.token, lifecycle.signal, `/pool/${encodeURIComponent(account.id)}${suffix}`, body) as { accounts: P115Account[] }
+    const path = `/pool/${encodeURIComponent(account.id)}${poolPaths[change.action]}`
+    const body = change.action === 'mode' ? { mode: change.mode }
+      : change.action === 'relay' ? { enabled: change.enabled, revision }
+        : change.action === 'cleanup' ? { revision } : {}
+    const data = await memberRequest(props.token, lifecycle.signal, path, body) as { accounts: P115Account[]; retried?: number; skipped?: number }
     if (lifecycle.signal.aborted) return
     snapshot.value = { ...snapshot.value, accounts: data.accounts }; emit('accountsChanged', data.accounts)
+    if (change.action === 'cleanup') {
+      const { retried, skipped } = data
+      if (!retried && skipped) notify(`有 ${skipped} 项清理状态已变化，暂未重排，已刷新最新状态。`, account.id)
+      else if (!retried) notify('暂无可重排的清理任务，已刷新最新状态。', account.id)
+      else if (skipped) notify(`已重新安排 ${retried} 项清理，另有 ${skipped} 项状态已变化未重排。`, account.id)
+      else notify(`已重新安排 ${retried} 项中转目录清理，后台正在处理。`, account.id)
+      return
+    }
     if (change.action === 'relay') {
       notify(change.enabled ? '已开启 ED2K 离线中转' : '已关闭 ED2K 离线中转', account.id)
       return
@@ -135,6 +146,7 @@ onBeforeUnmount(() => {
           :start-login="loginAccountId === account.id" @login-started="emit('loginStarted')"
           @interaction="editing => editing ? interactingAccounts.add(account.id) : interactingAccounts.delete(account.id)"
           @changed="load(true)" @pool-mode="(mode, revision) => updateAccount(account, { action: 'mode', mode }, revision)"
+          @pool-cleanup-retry="updateAccount(account, { action: 'cleanup' })"
           @pool-relay="enabled => updateAccount(account, { action: 'relay', enabled })"
           @pool-check="updateAccount(account, { action: 'check' })" />
       </div>

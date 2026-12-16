@@ -10,6 +10,8 @@ import (
 	"strm115/backend/internal/model"
 )
 
+const relaySourceConflictMessage = "中转文件校验不一致"
+
 func relayDirectory(dir p115.DriveDirectory, a model.ED2KRelayAttempt) bool {
 	return organizeID(a.TempDirCID) && a.TempDirCID != "0" && dir.CID == a.TempDirCID && dir.ParentCID == "0" && dir.Name == a.TempDirName
 }
@@ -61,7 +63,7 @@ func (s *ED2KRelayService) relayFile(ctx context.Context, j *model.ED2KRelayJob,
 	if err != nil || !relayDirectory(dir, a) || len(files) != 1 {
 		return p115.ShareFile{}, false, err
 	}
-	entry := files[0]
+	entry, parent := files[0], dir.CID
 	if entry.Directory {
 		if a.ResultID != entry.ID || !organizeID(entry.ID) || entry.ID == "0" || entry.ID == a.TempDirCID {
 			return p115.ShareFile{}, false, nil
@@ -70,26 +72,32 @@ func (s *ED2KRelayService) relayFile(ctx context.Context, j *model.ED2KRelayJob,
 		if err != nil || !ok {
 			return p115.ShareFile{}, false, err
 		}
-		entry = child
+		entry, parent = child, entry.ID
 	} else if a.ResultID != "" && a.ResultID != a.TempDirCID && a.ResultID != entry.ID {
 		return p115.ShareFile{}, false, nil
 	}
-	return entry, relayFileMatches(j, a, entry), nil
-}
-
-// 仅文件编号能直接定位叶子。目录编号必须另有内容证据或本次新建空目录和严格同名。
-func relayFileMatches(j *model.ED2KRelayJob, a model.ED2KRelayAttempt, f p115.ShareFile) bool {
-	if f.Directory || !organizeID(f.ID) || f.ID == "0" || f.ID == a.TempDirCID || f.Size != j.Size || f.PickCode == "" ||
-		a.TempFileID != "" && (a.TempFileID != f.ID || a.TempPickCode != f.PickCode) {
-		return false
+	if entry.Directory || !organizeID(entry.ID) || entry.ID == "0" || entry.ID == a.TempDirCID || entry.Size != j.Size || entry.PickCode == "" ||
+		a.TempFileID != "" && (a.TempFileID != entry.ID || a.TempPickCode != entry.PickCode) {
+		return p115.ShareFile{}, false, nil
 	}
-	if a.ResultID != f.ID {
-		return directoryResultMatches(j, a, f, a.FreshDirectory && a.TargetWasEmpty)
+	// 只有列表缺失哈希时才按唯一叶子精查，不用精查覆盖畸形或冲突的列表证据。
+	if entry.SHA1 == "" && (a.ExpectedSHA1 != "" || j.ExpectedSHA1 != "") {
+		actual, err := s.drive.RelayFileInfo(ctx, entry.ID, cookie)
+		if err != nil {
+			return p115.ShareFile{}, false, err
+		}
+		if actual.ID != entry.ID || actual.CID != parent || actual.Size != entry.Size || actual.PickCode != entry.PickCode || !validMaterialHash(actual.SHA1) {
+			return p115.ShareFile{}, false, p115.ErrInstantSourceConflict
+		}
+		entry.SHA1 = actual.SHA1
 	}
-	if a.ExpectedSHA1 != "" || j.ExpectedSHA1 != "" {
-		return relaySHAAllowed(j, a, f.SHA1)
+	if entry.SHA1 != "" && !relaySHAAllowed(j, a, entry.SHA1) {
+		return p115.ShareFile{}, false, p115.ErrInstantSourceConflict
 	}
-	return true
+	if a.ResultID != entry.ID && !directoryResultMatches(j, a, entry, a.FreshDirectory && a.TargetWasEmpty) {
+		return p115.ShareFile{}, false, nil
+	}
+	return entry, true, nil
 }
 
 // 仅使用本轮开始时冻结的管理员共享副本。二次校验沿用播放的限时、轮换和身份验证。
@@ -146,6 +154,9 @@ func (s *ED2KRelayService) instantSource(j *model.ED2KRelayJob, primary P115Acco
 func (s *ED2KRelayService) verifyRelay(ctx context.Context, j *model.ED2KRelayJob, account, primary P115Account) error {
 	a := &j.Attempt
 	f, matched, err := s.relayFile(ctx, j, *a, account.Cookie)
+	if errors.Is(err, p115.ErrInstantSourceConflict) {
+		return s.attention(ctx, j, relaySourceConflictMessage)
+	}
 	if err != nil {
 		return s.advance(ctx, j, j.Stage, "等待中转文件落盘", 15*time.Second)
 	}
@@ -158,20 +169,53 @@ func (s *ED2KRelayService) verifyRelay(ctx context.Context, j *model.ED2KRelayJo
 	if !s.authorized(j, account) {
 		return s.attention(ctx, j, "中转授权或策略已变化，已停止取链")
 	}
-	// 按小号自己的 pickcode 取链；客户端只在 status=7 时无凭据读取有界片段。
-	info, err := s.drive.PickCodeInstantInfo(ctx, f.PickCode, account.Cookie)
-	if err != nil {
-		return s.advance(ctx, j, j.Stage, "等待核验中转文件", 15*time.Second)
+	// 列表已给出可靠哈希时，只有二次校验才取链。直链仅留在本轮回调内。
+	var source *p115.DownloadInfo
+	if f.SHA1 == "" {
+		source, err = s.drive.PickCodeInstantInfo(ctx, f.PickCode, account.Cookie)
+		if errors.Is(err, p115.ErrInstantSourceConflict) {
+			return s.attention(ctx, j, relaySourceConflictMessage)
+		}
+		if err != nil {
+			return s.advance(ctx, j, j.Stage, "等待核验中转文件", 15*time.Second)
+		}
+		if source == nil || source.FileID != f.ID || source.Size != j.Size {
+			return s.attention(ctx, j, relaySourceConflictMessage)
+		}
+		f.SHA1 = source.SHA1
 	}
-	if info == nil || info.FileID != f.ID || info.Size != j.Size || !relaySHAAllowed(j, *a, info.SHA1) || f.SHA1 != "" && !strings.EqualFold(f.SHA1, info.SHA1) {
-		return s.attention(ctx, j, "中转文件校验不一致")
+	if !relaySHAAllowed(j, *a, f.SHA1) {
+		return s.attention(ctx, j, relaySourceConflictMessage)
 	}
 	if a.TempFileID == "" {
 		a.MatchedBySHA1 = a.ExpectedSHA1 != "" || j.ExpectedSHA1 != ""
 	}
-	a.TempFileID, a.TempPickCode, a.ExpectedSHA1 = f.ID, f.PickCode, strings.ToUpper(info.SHA1)
+	a.TempFileID, a.TempPickCode, a.ExpectedSHA1 = f.ID, f.PickCode, strings.ToUpper(f.SHA1)
 	s.track(*j)
-	info.Name = j.Name
+	info := &p115.DownloadInfo{FileID: f.ID, Name: j.Name, Size: j.Size, SHA1: a.ExpectedSHA1}
+	info.ResolveRangeSHA1 = func(ctx context.Context, start, end int64) (string, error) {
+		if start < 0 || end < start || end >= j.Size || end-start+1 > p115.MaxInstantRangeBytes {
+			return "", p115.ErrPlaybackRangeUnavailable
+		}
+		// authorized 同时复核主账号、原执行凭据和逐号授权。
+		if !s.authorized(j, account) {
+			return "", ErrAccountChanged
+		}
+		if source == nil {
+			link, err := s.drive.PickCodeInstantInfo(ctx, f.PickCode, account.Cookie)
+			if err != nil {
+				return "", err
+			}
+			source = link
+		}
+		if source == nil || source.FileID != f.ID || source.Size != j.Size || !strings.EqualFold(source.SHA1, info.SHA1) {
+			return "", p115.ErrInstantSourceConflict
+		}
+		if !s.authorized(j, account) {
+			return "", ErrAccountChanged
+		}
+		return s.drive.PlaybackRangeSHA1(ctx, source, start, end)
+	}
 	return s.upload(ctx, j, primary, info)
 }
 
@@ -179,7 +223,7 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 	if ok, err := s.checkRelayHash(ctx, j); !ok {
 		return err
 	}
-	if info == nil || info.Size != j.Size || !relaySHAAllowed(j, j.Attempt, info.SHA1) {
+	if info != nil && (info.Size != j.Size || !relaySHAAllowed(j, j.Attempt, info.SHA1)) {
 		return s.attention(ctx, j, "秒传来源与原资源不一致")
 	}
 	release, err := s.cache.acquirePlayback(ctx, primary.UID)
@@ -197,9 +241,15 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 	for _, f := range files {
 		if f.Name == j.Name {
 			if !f.Directory && f.Size == j.Size && strings.EqualFold(f.SHA1, j.Attempt.ExpectedSHA1) {
-				return s.verifyPrimary(ctx, j, primary)
+				return s.verifyPrimary(ctx, j, primary, &relayListing{dir, files})
 			}
 			return s.attention(ctx, j, "目标目录存在同名冲突")
+		}
+	}
+	if info == nil {
+		info = s.instantSource(j, primary)
+		if info == nil {
+			return s.advance(ctx, j, "select_account", "未找到可用校验来源", 0)
 		}
 	}
 	checkDonors := info.CheckInstantAuthorization
@@ -230,12 +280,16 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 	if err := s.advance(ctx, j, "instant_upload", "正在向主账号秒传", 0); err != nil {
 		return err
 	}
-	result, err := s.drive.InstantUpload(ctx, info, j.PrimaryTargetCID, primary.Cookie, nil)
+	result, err := s.drive.UploadRelay(ctx, info, primary.ID, j.PrimaryTargetCID, primary.Cookie)
 	if ctx.Err() != nil {
 		// 外层超时不应抹掉客户端已经确认的未写入结论。
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
+	}
+	// 挑战阶段的身份冲突也带有未提交标记，不能按瞬时读失败重投。
+	if errors.Is(err, p115.ErrInstantSourceConflict) {
+		return s.attention(ctx, j, relaySourceConflictMessage)
 	}
 	if errors.Is(err, ErrAccountChanged) {
 		j.Stage = retryStage
@@ -254,13 +308,25 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 		return s.advance(ctx, j, "instant_upload", "115 要求普通上传，已停止", 0)
 	}
 	if err == nil && result != nil {
-		j.Attempt.ReceiptID, j.Attempt.ReceiptPickCode = result.FileID, result.PickCode
+		j.Attempt.ReceiptPickCode = result.PickCode
+		if organizeID(result.FileID) && result.FileID != "0" {
+			j.Attempt.ReceiptID = result.FileID
+			j.Stage, j.Message = "primary_verify", "正在核验主账号落盘"
+			// verifyPrimary 在精查前将回执与检查次数一并落盘。
+			return s.verifyPrimary(ctx, j, primary, &relayListing{dir: dir})
+		}
 	}
 	// 结果不明也只精查目标目录。重启恢复不得重复写入。
 	return s.advance(ctx, j, "primary_verify", "正在核验主账号落盘", 0)
 }
 
-func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelayJob, primary P115Account) error {
+// 只可在本轮持有主账号写锁期间复用，恢复时一律重新核对。
+type relayListing struct {
+	dir   p115.DriveDirectory
+	files []p115.ShareFile
+}
+
+func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelayJob, primary P115Account, listed *relayListing) error {
 	// 旧检查点可能只凭同名取过链。事后得到的哈希不能补作离线任务的关联证据。
 	a := j.Attempt
 	if a.ExecutorKind == "pool" && !hasPriorRelaySHA(j, a) &&
@@ -275,7 +341,20 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	if err := s.save(ctx, j); err != nil {
 		return err
 	}
-	dir, files, err := s.drive.ReadDirectoryFiles(ctx, j.PrimaryTargetCID, primary.Cookie)
+	var dir p115.DriveDirectory
+	var files []p115.ShareFile
+	var err error
+	if a.ReceiptID != "" && (a.ExecutorKind == "primary" || !organizeID(a.ReceiptID) || a.ReceiptID == "0" || a.ReceiptID == j.PrimaryTargetCID || !validMaterialHash(a.ExpectedSHA1)) {
+		return s.attention(ctx, j, "主账号秒传回执无效")
+	}
+	switch {
+	case listed != nil:
+		dir, files = listed.dir, listed.files
+	case a.ReceiptID != "":
+		dir, err = s.drive.ReadDirectory(ctx, j.PrimaryTargetCID, primary.Cookie)
+	default:
+		dir, files, err = s.drive.ReadDirectoryFiles(ctx, j.PrimaryTargetCID, primary.Cookie)
+	}
 	if err != nil {
 		return s.advance(ctx, j, "primary_verify", "等待核对主目录", 15*time.Second)
 	}
@@ -288,7 +367,9 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	var match p115.ShareFile
 	parent := dir.CID
 	// 主目录通常是复用目录，不能仅凭同名认领；本次在空目标内生成的结果子目录除外。
-	if a.ExecutorKind == "primary" && (a.ResultID == "" || a.ResultID == dir.CID) {
+	if a.ReceiptID != "" {
+		match = p115.ShareFile{ID: a.ReceiptID, Name: j.Name}
+	} else if a.ExecutorKind == "primary" && (a.ResultID == "" || a.ResultID == dir.CID) {
 		if len(files) != 1 || files[0].ID == dir.CID || !directoryResultMatches(j, a, files[0], a.FreshDirectory && a.TargetWasEmpty) {
 			return s.attention(ctx, j, "主目录结果缺少唯一文件或独立关联证据")
 		}
@@ -309,7 +390,7 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 			if a.ExecutorKind == "primary" && f.ID != a.ResultID || a.ExecutorKind != "primary" && f.Name != j.Name {
 				continue
 			}
-			if match.ID != "" || f.Directory || f.Size != j.Size || !organizeID(f.ID) || f.ID == "0" || f.ID == dir.CID || a.ReceiptID != "" && a.ReceiptID != f.ID || a.ReceiptPickCode != "" && f.PickCode != "" && a.ReceiptPickCode != f.PickCode {
+			if match.ID != "" || f.Directory || f.Size != j.Size || !organizeID(f.ID) || f.ID == "0" || f.ID == dir.CID {
 				return s.attention(ctx, j, "主目录文件身份或数量不符")
 			}
 			match = f

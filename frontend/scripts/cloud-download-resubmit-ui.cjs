@@ -182,7 +182,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         if (mode === 'unconfigured') {
           assert.equal(calls.length, before)
         } else {
-          const text = mode === 'new' ? '已提交 1 条（/测试目标）' : mode === 'failed' ? failures.failed : /尚未确认.*(?:115 云下载.*ED2K 中转进度|ED2K 中转进度.*115 云下载)/
+          const text = mode === 'new' ? '已提交 1 条（/测试目标）' : mode === 'failed' ? failures.failed : /尚未确认.*(?:115 云下载.*近期转存记录|近期转存记录.*115 云下载)/
           try { await page.getByText(text, { exact: false }).first().waitFor() }
           catch (error) { throw new Error(`${source}:${mode}: ${await page.locator('[role="alert"], [role="status"]').allTextContents()}\n${error.message}`) }
           assert.equal(calls.length, before + 1)
@@ -206,7 +206,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.match(batches[0].requestId, /^[a-f0-9-]{36}$/)
     assert.deepEqual(batches.map(({ requestId, ...payload }) => payload), [{ profileId: 'download', accountId: 'selected-account', targetCID: '987', urls }])
     assert.equal(await textbox.inputValue(), urls[100])
-    await page.getByRole('alert').filter({ hasText: 'ED2K 中转进度与 115 云下载' }).waitFor()
+    await page.getByRole('alert').filter({ hasText: '近期转存记录与 115 云下载' }).waitFor()
     const submitted = calls.length
     await textbox.fill(urls[101])
     await page.getByRole('button', { name: '提交', exact: true }).click()

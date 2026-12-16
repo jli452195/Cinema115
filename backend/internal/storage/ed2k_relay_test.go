@@ -61,8 +61,115 @@ func TestED2KRelayStorage(t *testing.T) {
 	if list, err := db.ListActiveRelayExclusions(ctx); err != nil || len(list) != 1 || len(list[0].Cleanup) != 1 || list[0].Cleanup[0].TempDirCID != "9" {
 		t.Fatal(err, list)
 	}
-	if list, err := db.ListED2KRelayJobs(ctx, 2, 0); err != nil || len(list) != 1 {
+	if list, err := db.FilterED2KRelayJobs(ctx, "", "", 2, 0); err != nil || len(list) != 1 {
 		t.Fatal(err, list)
+	}
+}
+
+func TestED2KRelayCleanupHead(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := model.ED2KRelayAttempt{ExecutorKind: "pool", ExecutorAccountID: "a", ExecutorUID: "1"}
+	b := model.ED2KRelayAttempt{ExecutorKind: "pool", ExecutorAccountID: "b", ExecutorUID: "1"}
+	other := a
+	other.ExecutorUID = "2"
+	for id, q := range map[string][]model.ED2KRelayAttempt{"first": {a, b}, "second": {b, a}, "changed": {other}, "empty": {}, "pending": {a}, "done": {a}} {
+		j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: id, RequestKey: id, ResourceKey: id, PrimaryAccountID: "main", PrimaryUID: "9", PrimaryTargetCID: "55", PrimaryCredentialScope: "scope", Size: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.CleanupState = "attention"
+		if id == "pending" || id == "done" {
+			j.CleanupState = id
+		}
+		j.Cleanup = q
+		if _, err := db.SaveED2KRelayJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, raw := range map[string]string{
+		"broken": "[{", "wrong-root": "{}", "no-head": "[]",
+		"bad-tail":        `[{"executorKind":"pool","executorAccountId":"a","executorUid":"1"},{"executorUid":2}]`,
+		"bad-cid":         `[{"executorKind":"pool","executorAccountId":"a","executorUid":"1","tempDirCid":3}]`,
+		"numeric-uid":     `[{"executorKind":"pool","executorAccountId":"a","executorUid":1}]`,
+		"numeric-account": `[{"executorKind":"pool","executorAccountId":2,"executorUid":"1"}]`,
+	} {
+		_, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: id, RequestKey: id, ResourceKey: id, PrimaryAccountID: "main", PrimaryUID: "9", PrimaryTargetCID: "55", PrimaryCredentialScope: "scope", Size: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.db.ExecContext(ctx, "UPDATE ed2k_relay_jobs SET cleanup_state='attention',cleanup_json=? WHERE id=?", raw, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := db.RelayCleanupCounts(ctx)
+	if err != nil || len(counts) != 3 || counts[RelayCleanupOwner{"a", "1"}] != 3 || counts[RelayCleanupOwner{"b", "1"}] != 1 || counts[RelayCleanupOwner{"a", "2"}] != 1 {
+		t.Fatal("异常统计未按队首身份隔离", err)
+	}
+	jobs, skipped, err := db.RelayCleanupAttention(ctx, "a", "1")
+	if err != nil || skipped != 2 || len(jobs) != 1 || jobs[0].ID != "first" {
+		t.Fatal("清理队列筛选错误", err)
+	}
+	jobs[0].CleanupState = "pending"
+	if ok, err := db.ScheduleRelayCleanup(ctx, jobs[0]); err != nil || !ok {
+		t.Fatal("坏数据影响合法队首重排", err)
+	}
+	if counts, err := db.RelayCleanupCounts(ctx); err != nil || len(counts) != 3 || counts[RelayCleanupOwner{"a", "1"}] != 2 {
+		t.Fatal("重排影响其他队首", err)
+	}
+}
+
+func TestED2KRelayDeliveryPreservesCleanupSchedule(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: "job", RequestKey: "r", ResourceKey: "key", PrimaryAccountID: "main", PrimaryUID: "9", PrimaryTargetCID: "55", PrimaryCredentialScope: "scope", Size: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Status, j.Stage = "running", "relay_wait"
+	j.CleanupState, j.CleanupMessage, j.CleanupNextAt = "attention", "等待", time.Now().Add(time.Hour).UnixMilli()
+	j.Cleanup = []model.ED2KRelayAttempt{{ExecutorKind: "pool", ExecutorAccountID: "a", ExecutorUID: "1", TempDirCID: "33"}}
+	if _, err = db.SaveED2KRelayJob(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := db.GetED2KRelayJob(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake := stale
+	wake.CleanupState, wake.CleanupMessage = "pending", "重新核对"
+	if ok, err := db.ScheduleRelayCleanup(ctx, wake); err != nil || !ok {
+		t.Fatal("未重排", err)
+	}
+	stale.Stage = "relay_verify"
+	if stale.Revision, err = db.SaveED2KRelayJob(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetED2KRelayJob(ctx, j.ID)
+	if err != nil || got.Stage != stale.Stage || got.CleanupState != "pending" || got.CleanupNextAt != 0 || got.CleanupMessage != wake.CleanupMessage || len(got.Cleanup) != 1 {
+		t.Fatal("交付覆盖并发重排", err)
+	}
+	stale.CleanupState = "pending"
+	stale.Cleanup = append(stale.Cleanup, model.ED2KRelayAttempt{TempDirCID: "44"})
+	if stale.Revision, err = db.SaveED2KRelayJob(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	stale.Stage = "不应写入"
+	stale.CleanupState, stale.CleanupMessage = "attention", "再次失败"
+	if _, err = db.SaveED2KRelayCleanup(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.GetED2KRelayJob(ctx, j.ID)
+	if err != nil || got.Stage != "relay_verify" || got.CleanupState != "attention" || got.CleanupMessage != "再次失败" || len(got.Cleanup) != 2 || got.Cleanup[1].TempDirCID != "44" {
+		t.Fatal("新增清理被吞掉或清理覆盖交付", err)
 	}
 }
 

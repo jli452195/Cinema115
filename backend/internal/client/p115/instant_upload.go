@@ -29,6 +29,7 @@ const MaxInstantRangeBytes int64 = 8 << 20
 var ErrInstantUnsupported = errors.New("115 要求普通上传，此文件未秒传；已停止，不上传整部视频")
 var ErrInstantUncertain = errors.New("秒传结果未确认，请先检查目标目录，避免重复提交")
 var ErrInstantNotSubmitted = errors.New("秒传尚未写入")
+var ErrInstantSourceConflict = errors.New("秒传源文件身份或校验值不一致")
 
 // 保留底层错误类型和原有脱敏文案，同时标记本次失败确定未产生文件。
 type instantNotSubmitted struct{ error }
@@ -242,6 +243,10 @@ func (c *ShareClient) instantUploadPrepared(ctx context.Context, info *DownloadI
 				hash, err = info.ResolveRangeSHA1(ctx, start, end)
 			} else {
 				hash, err = c.PlaybackRangeSHA1(ctx, info, start, end)
+			}
+			// 明确的来源冲突不能抹平成暂不可读，保留错误链供调用方停止重试。
+			if errors.Is(err, ErrInstantSourceConflict) {
+				return nil, instantFailure("二次校验片段读取", ErrInstantSourceConflict.Error(), err)
 			}
 			if err != nil {
 				return nil, instantFailure("二次校验片段读取", SharePlaybackFailureReason(err), err)

@@ -101,21 +101,19 @@ for (const failure of ['structured', 'network', 'truncated', 'malformed', 'excep
   })
 }
 
-test('中转回执展示任务号、目标目录和实际执行方式，未分配时不预告离线或秒传', () => {
+test('转存回执仅展示状态与目标目录，不泄露任务号、执行方式和内部流水', () => {
   const receipt = { accepted: true, relayed: true, relayJobId: 'relay-001' }
-  const pending = cloudDownloadFeedback('/电影', receipt)
-  assert.match(pending.message, /已受理.*电影.*relay-001/)
-  assert.doesNotMatch(pending.message, /小号|离线|秒传/)
-  for (const [executorKind, label] of [['primary', '主账号直下'], ['instant', '零额度秒传'], ['pool', '小号中转']]) {
-    const job = { id: 'relay-002', status: 'running', executorKind, primaryTargetPath: '/原目录' }
-    const running = cloudDownloadFeedback('/电影', { accepted: true, job })
-    assert.match(running.message, /处理中.*原目录.*relay-002/)
-    assert.ok(running.message.includes(label))
-    for (const [status, kind] of [['completed', 'success'], ['attention', 'warning'], ['failed', 'error'], ['cancelled', 'warning']]) {
-      const feedback = cloudDownloadFeedback('/电影', { ...receipt, job: { ...job, id: receipt.relayJobId, status } })
-      assert.equal(feedback.kind, kind)
-      assert.ok(feedback.message.includes('relay-001') && feedback.message.includes(label))
-    }
+  assert.equal(cloudDownloadFeedback('/电影', receipt).message, '转存已受理，目标目录「/电影」。')
+  for (const [status, kind, text] of [
+    ['queued', 'success', '排队中，目标目录「/原目录」'], ['running', 'success', '处理中，目标目录「/原目录」'],
+    ['completed', 'success', '已转存至「/原目录」'], ['attention', 'warning', '转存需处理'],
+    ['failed', 'error', '转存失败'], ['cancelled', 'warning', '转存已取消'],
+  ]) {
+    const job = { id: receipt.relayJobId, status, primaryTargetPath: '/原目录', executorKind: 'pool', executorAccountName: '共享小号', message: '主账号文件已核验' }
+    const feedback = cloudDownloadFeedback('/电影', { ...receipt, job })
+    assert.equal(feedback.kind, kind)
+    assert.ok(feedback.message.includes(text))
+    assert.doesNotMatch(feedback.message, /任务号|relay-001|小号|主账号|离线|秒传/)
   }
 })
 

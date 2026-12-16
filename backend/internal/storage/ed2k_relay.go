@@ -183,9 +183,80 @@ func (s *Store) listRelay(ctx context.Context, clause string, args ...any) ([]mo
 	}
 	return jobs, rows.Err()
 }
-func (s *Store) ListED2KRelayJobs(ctx context.Context, limit, offset int) ([]model.ED2KRelayJob, error) {
-	return s.listRelay(ctx, "ORDER BY rowid DESC LIMIT ? OFFSET ?", limit, offset)
+
+// 只检查异常队列首项。历史任务的当前执行账号可能已切换，不能用于判断清理归属。
+type RelayCleanupOwner struct{ AccountID, UID string }
+
+// CASE 保证损坏的 JSON 不会进入提取函数，数字型标识不能被 SQLite 隐式转成账号文本。
+const relayCleanupHead = `WHERE cleanup_state='attention' AND CASE
+	WHEN NOT json_valid(cleanup_json) THEN 0
+	WHEN json_type(cleanup_json) != 'array' THEN 0
+	ELSE json_extract(cleanup_json,'$[0].executorKind')='pool'
+	 AND typeof(json_extract(cleanup_json,'$[0].executorAccountId'))='text'
+	 AND typeof(json_extract(cleanup_json,'$[0].executorUid'))='text'
+	END`
+
+func (s *Store) RelayCleanupCounts(ctx context.Context) (map[RelayCleanupOwner]int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT json_extract(cleanup_json,'$[0].executorAccountId'),json_extract(cleanup_json,'$[0].executorUid'),COUNT(*) FROM ed2k_relay_jobs `+relayCleanupHead+` GROUP BY 1,2`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[RelayCleanupOwner]int)
+	for rows.Next() {
+		var owner RelayCleanupOwner
+		var n int
+		if err := rows.Scan(&owner.AccountID, &owner.UID, &n); err != nil {
+			return nil, err
+		}
+		if owner.AccountID != "" && owner.UID != "" {
+			counts[owner] = n
+		}
+	}
+	return counts, rows.Err()
 }
+
+// 仅加载重排所需的归属和版本。整条队列解码成功后才允许重排，不能使用部分解码的队首。
+func (s *Store) RelayCleanupAttention(ctx context.Context, id, uid string) ([]model.ED2KRelayJob, int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,revision,primary_uid,cleanup_state,cleanup_json FROM ed2k_relay_jobs `+relayCleanupHead+`
+		AND json_extract(cleanup_json,'$[0].executorAccountId')=? AND json_extract(cleanup_json,'$[0].executorUid')=?`, id, uid)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var jobs []model.ED2KRelayJob
+	skipped := 0
+	for rows.Next() {
+		var j model.ED2KRelayJob
+		var raw []byte
+		if err := rows.Scan(&j.ID, &j.Revision, &j.PrimaryUID, &j.CleanupState, &raw); err != nil {
+			return nil, 0, err
+		}
+		if err := json.Unmarshal(raw, &j.Cleanup); err != nil {
+			skipped++
+			continue
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, skipped, rows.Err()
+}
+
+// 仅提前清理调度，不能修改交付列或使正在提交的业务快照失效。队首变化或重复点击时跳过。
+func (s *Store) ScheduleRelayCleanup(ctx context.Context, j model.ED2KRelayJob) (bool, error) {
+	if len(j.Cleanup) == 0 || j.CleanupState != "pending" {
+		return false, nil
+	}
+	head := j.Cleanup[0]
+	result, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET cleanup_state='pending',cleanup_next_at=0,cleanup_message=? `+relayCleanupHead+`
+	AND id=? AND revision=? AND json_extract(cleanup_json,'$[0].executorAccountId')=? AND json_extract(cleanup_json,'$[0].executorUid')=?`,
+		j.CleanupMessage, j.ID, j.Revision, head.ExecutorAccountID, head.ExecutorUID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 func (s *Store) DueED2KRelayJobs(ctx context.Context, now time.Time, limit int) ([]model.ED2KRelayJob, error) {
 	return s.listRelay(ctx, `WHERE status IN ('queued','running') AND next_run_at<=? ORDER BY next_run_at,rowid LIMIT ?`, now.UnixMilli(), limit)
 }
@@ -216,7 +287,34 @@ func (s *Store) SaveED2KRelayJob(ctx context.Context, j model.ED2KRelayJob) (int
 	if err != nil {
 		return 0, err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET updated_at=?,status=?,stage=?,message=?,attempts=?,next_run_at=?,revision=revision+1,attempt_json=?,delivered_file_id=?,delivered_pick_code=?,delivered_sha1=?,delivered_name=?,delivered_parent_cid=?,cleanup_state=?,cleanup_message=?,cleanup_next_at=?,cleanup_json=? WHERE id=? AND revision=? AND (?!='completed' OR expected_sha1='' OR upper(expected_sha1)=upper(?))`, time.Now().UnixMilli(), j.Status, j.Stage, j.Message, j.Attempts, j.NextRunAt, string(attempt), j.DeliveredFileID, j.DeliveredPickCode, j.DeliveredSHA1, j.DeliveredName, j.DeliveredParentCID, j.CleanupState, j.CleanupMessage, j.CleanupNextAt, string(cleanup), j.ID, j.Revision, j.Status, j.DeliveredSHA1)
+	// 管理员重排不改变交付版本。旧交付快照带回的异常状态不能覆盖已唤醒的队列；
+	// 新入队时状态必为 pending，和交付一起原子提交。清理器另走专用保存入口。
+	const keep = `cleanup_state='pending' AND cleanup_next_at=0 AND :incoming='attention'`
+	result, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET updated_at=?,status=?,stage=?,message=?,attempts=?,next_run_at=?,revision=revision+1,
+		attempt_json=?,delivered_file_id=?,delivered_pick_code=?,delivered_sha1=?,delivered_name=?,delivered_parent_cid=?,
+		cleanup_state=CASE WHEN `+keep+` THEN cleanup_state ELSE :incoming END,
+		cleanup_message=CASE WHEN `+keep+` THEN cleanup_message ELSE ? END,
+		cleanup_next_at=CASE WHEN `+keep+` THEN cleanup_next_at ELSE ? END,cleanup_json=?
+		WHERE id=? AND revision=? AND (?!='completed' OR expected_sha1='' OR upper(expected_sha1)=upper(?))`,
+		time.Now().UnixMilli(), j.Status, j.Stage, j.Message, j.Attempts, j.NextRunAt, string(attempt), j.DeliveredFileID, j.DeliveredPickCode,
+		j.DeliveredSHA1, j.DeliveredName, j.DeliveredParentCID, sql.Named("incoming", j.CleanupState), j.CleanupMessage, j.CleanupNextAt,
+		string(cleanup), j.ID, j.Revision, j.Status, j.DeliveredSHA1)
+	return relaySaveRevision(result, err, j.Revision)
+}
+
+// 清理检查点只推进清理列，重排后实际核验失败仍须允许写回异常。
+func (s *Store) SaveED2KRelayCleanup(ctx context.Context, j model.ED2KRelayJob) (int64, error) {
+	cleanup, err := json.Marshal(j.Cleanup)
+	if err != nil {
+		return 0, err
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET updated_at=?, revision=revision+1,
+		cleanup_state=?,cleanup_message=?,cleanup_next_at=?,cleanup_json=? WHERE id=? AND revision=?`,
+		time.Now().UnixMilli(), j.CleanupState, j.CleanupMessage, j.CleanupNextAt, string(cleanup), j.ID, j.Revision)
+	return relaySaveRevision(result, err, j.Revision)
+}
+
+func relaySaveRevision(result sql.Result, err error, revision int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
@@ -227,7 +325,7 @@ func (s *Store) SaveED2KRelayJob(ctx context.Context, j model.ED2KRelayJob) (int
 	if n != 1 {
 		return 0, ErrED2KRelayConflict
 	}
-	return j.Revision + 1, nil
+	return revision + 1, nil
 }
 
 func (s *Store) FilterED2KRelayJobs(ctx context.Context, source, status string, limit, offset int) ([]model.ED2KRelayJob, error) {

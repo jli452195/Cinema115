@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -281,7 +282,16 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		}
 		c.JSON(200, gin.H{"settings": s.Settings(), "members": members})
 	})
-	manage.GET("/accounts", func(c *gin.Context) { c.JSON(200, gin.H{"accounts": s.AccountOptions()}) })
+	poolAccounts := func(c *gin.Context, result gin.H) {
+		views, err := s.PoolAccountOptions(c.Request.Context())
+		if err != nil {
+			poolFail(c, err)
+			return
+		}
+		result["accounts"] = views
+		c.JSON(http.StatusOK, result)
+	}
+	manage.GET("/accounts", func(c *gin.Context) { poolAccounts(c, gin.H{}) })
 	manage.GET("/playback-sessions", func(c *gin.Context) {
 		c.JSON(200, gin.H{"sessions": s.UserPlayback.List(), "devicePolicy": s.UserPlayback.DevicePolicy(), "serverTime": time.Now().UnixMilli()})
 	})
@@ -304,7 +314,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		c.JSON(200, gin.H{"sessions": s.UserPlayback.List(), "serverTime": time.Now().UnixMilli()})
 	})
 	manage.GET("/pool", func(c *gin.Context) {
-		c.JSON(200, gin.H{"settings": s.Pool.Settings(), "accounts": s.AccountOptions()})
+		poolAccounts(c, gin.H{"settings": s.Pool.Settings()})
 	})
 	manage.POST("/pool", func(c *gin.Context) {
 		var input struct {
@@ -350,7 +360,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			poolFail(c, err)
 			return
 		}
-		c.JSON(200, gin.H{"accounts": s.AccountOptions()})
+		poolAccounts(c, gin.H{})
 	})
 	manage.POST("/pool/:accountID/ed2k-relay", func(c *gin.Context) {
 		var input struct {
@@ -365,14 +375,29 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			poolFail(c, err)
 			return
 		}
-		c.JSON(200, gin.H{"accounts": s.AccountOptions()})
+		poolAccounts(c, gin.H{})
+	})
+	manage.POST("/pool/:accountID/ed2k-relay/retry-cleanup", func(c *gin.Context) {
+		var input struct {
+			Revision *uint64 `json:"revision"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(400, gin.H{"error": "清理重试参数无效"})
+			return
+		}
+		retried, skipped, err := s.RetryPoolCleanup(c.Request.Context(), c.Param("accountID"), input.Revision)
+		if err != nil {
+			poolFail(c, err)
+			return
+		}
+		poolAccounts(c, gin.H{"retried": retried, "skipped": skipped})
 	})
 	manage.POST("/pool/:accountID/check", func(c *gin.Context) {
 		if err := s.CheckPoolAccount(c.Request.Context(), c.Param("accountID")); err != nil {
 			poolFail(c, err)
 			return
 		}
-		c.JSON(200, gin.H{"accounts": s.AccountOptions()})
+		poolAccounts(c, gin.H{})
 	})
 	manage.POST("/:id/sync", func(c *gin.Context) {
 		if err := s.CheckUserPlayback(c.Request.Context(), c.Param("id")); err != nil {

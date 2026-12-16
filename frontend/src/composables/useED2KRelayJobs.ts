@@ -1,13 +1,12 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { listRelayJobs, retryRelayJob } from '../lib/ed2k-relay-api'
-import type { ED2KRelayJob, RelaySource } from '../types/ed2kRelay'
+import type { ED2KRelayJob } from '../types/ed2kRelay'
 
 export function canRetryRelay(job: ED2KRelayJob) {
   return job.status === 'failed' || job.status === 'attention' || job.cleanupState === 'attention'
 }
 
 export function useED2KRelayJobs(token: string) {
-  const source = ref<RelaySource | ''>('cloud_download')
   const page = ref(1), hasMore = ref(false)
   const jobs = ref<ED2KRelayJob[]>([])
   const loading = ref(false), loadError = ref(''), retrying = ref('')
@@ -40,16 +39,15 @@ export function useED2KRelayJobs(token: string) {
     read = controller
     loading.value = true
     try {
-      const result = await listRelayJobs(token, source.value, page.value, controller.signal)
+      const result = await listRelayJobs(token, page.value, controller.signal)
       if (controller.signal.aborted) return
-      if (!Array.isArray(result.jobs)) throw new Error('中转任务列表格式异常')
       jobs.value = result.jobs
-      // 翻页、切换来源或刷新首屏不代表此前的重试错误已解决。
+      // 翻页或刷新首屏不代表此前的重试错误已解决。
       for (const job of result.jobs) if (!canRetryRelay(job)) retryErrors.delete(job.id)
       hasMore.value = result.hasMore
       loadError.value = ''
     } catch (error) {
-      if (!controller.signal.aborted) loadError.value = error instanceof Error ? error.message : '读取中转任务失败'
+      if (!controller.signal.aborted) loadError.value = error instanceof Error ? error.message : '读取转存记录失败'
     } finally {
       if (!controller.signal.aborted) {
         loading.value = false
@@ -58,11 +56,10 @@ export function useED2KRelayJobs(token: string) {
     }
   }
 
-  function show(nextSource: RelaySource | '', nextPage = 1) {
-    if (source.value !== nextSource || page.value !== nextPage) {
+  function show(nextPage = 1) {
+    if (page.value !== nextPage) {
       jobs.value = []
       hasMore.value = false
-      source.value = nextSource
       page.value = nextPage
     }
     loadError.value = ''
@@ -78,9 +75,8 @@ export function useED2KRelayJobs(token: string) {
     read?.abort()
     loading.value = false
     try {
-      const { job } = await retryRelayJob(token, id, lifecycle.signal)
+      const job = await retryRelayJob(token, id, lifecycle.signal)
       if (lifecycle.signal.aborted) return
-      if (job?.id !== id) throw new Error('核对回执与原任务不符')
       jobs.value = jobs.value.map(item => item.id === id ? job : item)
     } catch (error) {
       if (!lifecycle.signal.aborted) retryErrors.set(id, { name, message: error instanceof Error ? error.message : '重新核对失败' })
@@ -108,5 +104,5 @@ export function useED2KRelayJobs(token: string) {
     read?.abort()
   })
 
-  return { source, page, hasMore, jobs, loading, loadError, retryErrors, retrying, show, retry }
+  return { page, hasMore, jobs, loading, loadError, retryErrors, retrying, show, retry }
 }
