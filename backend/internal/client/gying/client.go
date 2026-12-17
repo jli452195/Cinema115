@@ -603,14 +603,14 @@ func detailLinks(detail detailData) []ResourceLink {
 		}
 		kind := classifyPanURL(linkURL)
 		if kind == "other" && i < len(detail.Panlist.Type) {
-			if mapped, ok := panTypes[detail.Panlist.Type[i]]; ok {
-				kind = mapped
-			}
-		}
-		if kind == "other" && i < len(detail.Panlist.Type) {
 			code := detail.Panlist.Type[i]
 			if code >= 0 && code < len(detail.Panlist.TName) {
 				kind = classifyPanName(detail.Panlist.TName[code])
+			}
+		}
+		if kind == "other" && i < len(detail.Panlist.Type) {
+			if mapped, ok := panTypes[detail.Panlist.Type[i]]; ok {
+				kind = mapped
 			}
 		}
 		password := extractPassword(raw, "")
@@ -741,7 +741,7 @@ func hostMatches(host string, roots ...string) bool {
 
 func classifyPanName(raw string) string {
 	value := strings.ToLower(strings.TrimSpace(raw))
-	for needle, kind := range map[string]string{"天翼": "tianyi", "移动": "mobile", "彩云": "mobile", "百度": "baidu", "夸克": "quark", "迅雷": "xunlei", "阿里": "aliyun", "115": "115", "123": "123", "uc": "uc"} {
+	for needle, kind := range map[string]string{"天翼": "tianyi", "移动": "mobile", "彩云": "mobile", "百度": "baidu", "夸克": "quark", "迅雷": "xunlei", "阿里": "aliyun", "光鸭": "guangya", "115": "115", "123": "123", "uc": "uc"} {
 		if strings.Contains(value, needle) {
 			return kind
 		}

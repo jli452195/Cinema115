@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-var torrentPathPattern = regexp.MustCompile(`^/dbt/[A-Za-z0-9]{1,64}/[a-fA-F0-9]{32,128}$`)
-var torrentIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
+// 仅约束 /dbt/ 下的两段安全路径字符，不写死上游签名的编码格式或固定长度。
+var torrentPathPattern = regexp.MustCompile(`^/dbt/[A-Za-z0-9_-]{1,64}/[A-Za-z0-9_-]{1,256}$`)
+var torrentIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 var ErrTorrentExpired = errors.New("观影种子链接已过期")
 

@@ -77,3 +77,26 @@ func TestTorrentDoesNotFollowExternalRedirectOrExposeTicket(t *testing.T) {
 		t.Fatal("cancellation lost", err)
 	}
 }
+
+func TestTorrentSupportsAlphanumericTicketAndDynamicPanName(t *testing.T) {
+	hash := strings.Repeat("a", 40)
+	// 观影新版种子签名为 35 位大小写字母加数字，非纯十六进制。
+	signature := "McjWSzYfx0123456789GhIjKlMnOpQrStUv"
+	var detail detailData
+	if err := json.Unmarshal([]byte(`{"downlist":{"hex":"`+signature+`","list":{"m":["`+hash+`"],"u":["62X6y"],"k":[0]}},"panlist":{"url":["https://unknown.example/s/1"],"type":[5],"tname":["迅雷网盘","百度网盘","夸克网盘","天翼网盘","阿里网盘","光鸭网盘"]}}`), &detail); err != nil {
+		t.Fatal(err)
+	}
+	links := detailLinks(detail)
+	if len(links) != 2 {
+		t.Fatalf("预期 2 条资源，实际 %d", len(links))
+	}
+	if links[0].Type != "guangya" {
+		t.Fatalf("应优先按动态 tname 识别为光鸭网盘，实际 %#v", links[0])
+	}
+	if !links[1].HasTorrent || links[1].TorrentPath != "/dbt/62X6y/"+signature {
+		t.Fatalf("新版字母数字种子签名未被识别: %#v", links[1])
+	}
+	if torrentPathPattern.MatchString("/dbt/62X6y/../other") || torrentPathPattern.MatchString("/dbt/62X6y/a?b=1") {
+		t.Fatal("非法路径不应通过校验")
+	}
+}
