@@ -52,6 +52,8 @@ export function ed2kShareItemStatusLabel(status: ED2KShareItemStatus): string {
   const labels: Record<ED2KShareItemStatus, string> = {
     queued: '排队中',
     waiting: '等待中',
+    downloading: '处理中',
+    attention: '待核对',
     ready: '已就绪',
     failed: '失败',
     excluded: '已排除',
@@ -61,7 +63,7 @@ export function ed2kShareItemStatusLabel(status: ED2KShareItemStatus): string {
 
 export function ed2kShareItemStatusTone(
   status: ED2KShareItemStatus,
-): 'neutral' | 'info' | 'success' | 'danger' | 'muted' {
+): 'neutral' | 'info' | 'success' | 'danger' | 'muted' | 'warning' {
   switch (status) {
     case 'ready':
       return 'success'
@@ -71,6 +73,10 @@ export function ed2kShareItemStatusTone(
       return 'muted'
     case 'waiting':
       return 'info'
+    case 'downloading':
+      return 'info'
+    case 'attention':
+      return 'warning'
     default:
       return 'neutral'
   }

@@ -13,6 +13,8 @@ export type ED2KShareBatchStatus =
 export type ED2KShareItemStatus =
   | 'queued'
   | 'waiting'
+  | 'downloading'
+  | 'attention'
   | 'ready'
   | 'failed'
   | 'excluded'

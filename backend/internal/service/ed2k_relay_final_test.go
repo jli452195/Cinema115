@@ -89,7 +89,7 @@ func TestED2KRelayPrimaryDirectoryProof(t *testing.T) {
 				j.Attempt.ExpectedSHA1 = relaySHA
 			}
 			r.tasks["1"] = task
-			if tc == "子目录" || strings.HasSuffix(tc, "有哈希") {
+			if tc == "子目录" || tc == "目标目录无哈希" || strings.HasSuffix(tc, "有哈希") {
 				relayUntil(t, s, &j, "completed")
 				if !verifiedRelayDelivery(j, "cloud_download", relayHash, 100, "main", "1", "55") || j.DeliveredParentCID != r.actual.CID {
 					t.Fatal(j)

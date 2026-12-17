@@ -114,6 +114,10 @@ func (r *relayStub) SubmitURLWithCheck(_ context.Context, cookie, link, cid stri
 		return err
 	}
 	uid := p115.CookieUserID(cookie)
+	claim, parseErr := parseED2KFile(link)
+	if parseErr != nil {
+		r.t.Fatal(parseErr)
+	}
 	r.sent = append(r.sent, uid)
 	err := r.reject[uid]
 	if err != nil && p115.CloudSubmissionCause(err) != p115.ErrCloudSubmissionUncertain {
@@ -123,8 +127,8 @@ func (r *relayStub) SubmitURLWithCheck(_ context.Context, cookie, link, cid stri
 	if uid == "1" {
 		id, pc = "99", "xyz12345"
 	}
-	r.tasks[uid] = p115.ED2KTaskObservation{Present: true, Hash: relayHash, TargetCID: cid, ResultID: id, State: "completed"}
-	r.files[cid] = []p115.ShareFile{{ID: id, PickCode: pc, Name: "video.mkv", Size: 100, SHA1: relaySHA}}
+	r.tasks[uid] = p115.ED2KTaskObservation{Present: true, Hash: claim.Hash, TargetCID: cid, ResultID: id, State: "completed", Name: claim.Name, Size: claim.Size}
+	r.files[cid] = []p115.ShareFile{{ID: id, PickCode: pc, Name: claim.Name, Size: claim.Size, SHA1: relaySHA}}
 	return err
 }
 func (r *relayStub) InspectED2KTask(_ context.Context, cookie, hash string) (p115.ED2KTaskObservation, error) {
@@ -135,7 +139,11 @@ func (r *relayStub) InspectED2KTask(_ context.Context, cookie, hash string) (p11
 	if r.hide {
 		return p115.ED2KTaskObservation{}, nil
 	}
-	return r.tasks[p115.CookieUserID(cookie)], nil
+	task := r.tasks[p115.CookieUserID(cookie)]
+	if task.Hash != hash {
+		return p115.ED2KTaskObservation{}, nil
+	}
+	return task, nil
 }
 func (r *relayStub) DeleteTaskKeepFiles(_ context.Context, cookie, hash string) error {
 	uid := p115.CookieUserID(cookie)

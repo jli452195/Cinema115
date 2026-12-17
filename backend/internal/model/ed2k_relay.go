@@ -18,6 +18,7 @@ type ED2KRelayAttempt struct {
 	MatchedBySHA1           bool     `json:"matchedBySha1,omitempty"`
 	FreshDirectory          bool     `json:"freshDirectory,omitempty"`
 	TargetWasEmpty          bool     `json:"targetWasEmpty,omitempty"`
+	TargetNameAbsent        bool     `json:"targetNameAbsent,omitempty"`
 	TaskStrippedSpaces      bool     `json:"taskStrippedSpaces,omitempty"`
 	ResultID                string   `json:"resultId,omitempty"`
 	ReceiptID               string   `json:"receiptId,omitempty"`

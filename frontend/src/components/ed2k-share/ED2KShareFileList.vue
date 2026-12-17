@@ -7,6 +7,7 @@ defineProps<{ items: readonly ED2KShareBatchItem[] }>()
 const statusTextClass: Partial<Record<ReturnType<typeof ed2kShareItemStatusTone>, string>> = {
   danger: 'font-medium text-status-danger',
   info: 'text-action-link',
+  warning: 'font-medium text-status-warning',
 }
 </script>
 

@@ -104,6 +104,8 @@ func TestED2KRelayPrimaryStrippedSpaces(t *testing.T) {
 	task := r.tasks["1"]
 	task.TargetCID, task.Name, task.Size = "", "video.mkv", j.Size
 	r.tasks["1"] = task
+	r.files["55"][0].Name = task.Name
+	r.actual.Name = task.Name
 	relayUntil(t, s, &j, "completed")
 	if !verifiedRelayDelivery(j, "cloud_download", relayHash, 100, "main", "1", "55") {
 		t.Fatal("主账号离线交付名应匹配任务回执")

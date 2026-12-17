@@ -369,7 +369,25 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	// 主目录通常是复用目录，不能仅凭同名认领；本次在空目标内生成的结果子目录除外。
 	if a.ReceiptID != "" {
 		match = p115.ShareFile{ID: a.ReceiptID, Name: j.Name}
-	} else if a.ExecutorKind == "primary" && (a.ResultID == "" || a.ResultID == dir.CID) {
+	} else if a.ExecutorKind == "primary" && a.ResultID == dir.CID {
+		matches := make([]p115.ShareFile, 0, 1)
+		for _, f := range files {
+			if f.Directory || f.ID == "0" || f.ID == dir.CID || !organizeID(f.ID) || f.Size != j.Size || f.Name != relayOfflineName(j.Name, a) {
+				continue
+			}
+			if hasPriorRelaySHA(j, a) {
+				if relaySHAAllowed(j, a, f.SHA1) {
+					matches = append(matches, f)
+				}
+			} else if a.TargetNameAbsent {
+				matches = append(matches, f)
+			}
+		}
+		if len(matches) != 1 {
+			return s.attention(ctx, j, "主目录结果缺少唯一文件或独立关联证据")
+		}
+		match = matches[0]
+	} else if a.ExecutorKind == "primary" && a.ResultID == "" {
 		if len(files) != 1 || files[0].ID == dir.CID || !directoryResultMatches(j, a, files[0], a.FreshDirectory && a.TargetWasEmpty) {
 			return s.attention(ctx, j, "主目录结果缺少唯一文件或独立关联证据")
 		}
