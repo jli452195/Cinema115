@@ -114,24 +114,30 @@ func TestPlaybackPreflightErrorsNeverSubmit(t *testing.T) {
 }
 
 func TestSharedDirectoryPaginationAndForeignFolders(t *testing.T) {
-	for _, mode := range []string{"valid", "changed-count", "duplicate", "short-page"} {
+	for _, mode := range []string{"valid", "changed-count", "duplicate", "short-page", "empty-page", "over-limit"} {
 		t.Run(mode, func(t *testing.T) {
 			c := newTestShareClient()
 			calls := 0
 			c.HTTP.Transport = metadataTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-				count := 101
+				query := r.URL.Query()
+				offset, err := strconv.Atoi(query.Get("offset"))
+				if err != nil || offset != (calls-1)*driveTreePageSize || query.Get("limit") != strconv.Itoa(driveTreePageSize) {
+					t.Fatal("unexpected pagination", query)
+				}
+				count := driveTreePageSize + 1
 				if mode == "changed-count" && offset > 0 {
-					count = 102
+					count++
 				}
-				data := make([]map[string]any, 0, 100)
-				end := offset + 100
-				if end > 101 {
-					end = 101
-				}
-				if mode == "short-page" {
+				data := make([]map[string]any, 0, driveTreePageSize)
+				end := min(offset+driveTreePageSize, count)
+				switch mode {
+				case "short-page":
 					end = 1
+				case "empty-page":
+					end = offset
+				case "over-limit":
+					count = 10001
 				}
 				for i := offset; i < end; i++ {
 					if i == 0 {
@@ -149,11 +155,17 @@ func TestSharedDirectoryPaginationAndForeignFolders(t *testing.T) {
 			})
 			files, err := c.SharedCacheDirectoryFiles(context.Background(), "9", "UID=22_A")
 			if mode == "valid" {
-				if err != nil || len(files) != 100 || calls != 2 {
+				if err != nil || len(files) != driveTreePageSize || calls != 2 {
 					t.Fatal("pagination failed", err, len(files), calls)
 				}
-			} else if err == nil {
+			} else if err == nil || files != nil {
 				t.Fatal("incomplete scan accepted")
+			} else if mode == "changed-count" || mode == "duplicate" {
+				if calls != 2 {
+					t.Fatal("expected failure on second page", calls)
+				}
+			} else if calls != 1 {
+				t.Fatal("unexpected pagination failure point", calls)
 			}
 		})
 	}
