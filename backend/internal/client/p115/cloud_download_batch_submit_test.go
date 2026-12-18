@@ -65,6 +65,58 @@ func TestCloudClientSubmitURLRequiresConfirmation(t *testing.T) {
 	}
 }
 
+func TestCloudClientAddURLsWithCheck(t *testing.T) {
+	payload, err := json.Marshal(map[string]string{"ac": "add_task_urls", "app_ver": "36.2.28", "wp_path_id": "123", "url[0]": batchED2K, "url[1]": batchMagnet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != "/lixianssp/" || r.ParseForm() != nil || r.Form.Get("data") != RSAEncrypt(payload) {
+			t.Error("批量接口或链接参数错误")
+		}
+		_, _ = io.WriteString(w, `{"state":true,"result":[{"state":true},{"state":false,"errno":0,"errcode":"10004","url":"`+batchMagnet+`"}]}`)
+	}))
+	defer server.Close()
+	client := NewCloudClient()
+	client.HTTP, client.BaseURL = server.Client(), server.URL
+	links := []string{batchED2K, batchMagnet}
+	revoked := errors.New("已撤权")
+	_, err = client.AddURLsWithCheck(context.Background(), "UID=123_A", links, "123", func() error { return revoked })
+	if !errors.Is(err, revoked) || calls.Load() != 0 {
+		t.Fatal("未在发包前拦截", err)
+	}
+	checked := false
+	results, err := client.AddURLsWithCheck(context.Background(), "UID=123_A", links, "123", func() error { checked = true; return nil })
+	if err != nil || !checked || calls.Load() != 1 || len(results) != 2 || !results[0].Confirmed || results[0].Rejected || results[1].Confirmed || !results[1].Rejected || results[1].Code != 10004 {
+		t.Fatal("批量回执解析错误", results, err)
+	}
+	if _, err := client.AddURLsWithCheck(context.Background(), "UID=123_A", make([]string, 101), "123", nil); !errors.Is(err, ErrCloudInput) || calls.Load() != 1 {
+		t.Fatal("批量上限失效", err)
+	}
+}
+
+func TestCloudClientAddURLsRejectionCauses(t *testing.T) {
+	_, err := parseCloudURLAddResults([]byte(`{"state":false,"errno":99,"error":"离线配额不足"}`))
+	if !errors.Is(err, ErrCloudSubmissionRejected) || CloudSubmissionCause(err) != ErrCloudQuotaExhausted {
+		t.Fatal("未识别整包拒绝", err)
+	}
+	rows, err := parseCloudURLAddResults([]byte(`{"result":[
+		{"state":false,"errcode":99,"message":"任务列表已满"},
+		{"state":false,"errcode":10008,"message":"离线配额不足"},
+		{"state":false,"errcode":99,"message":"未知错误"},
+		{"state":true,"errcode":99,"message":"离线配额不足"}]}`))
+	if err != nil || len(rows) != 4 || rows[0].RejectionCause != ErrCloudListFull {
+		t.Fatal("未识别单项明确拒绝", rows, err)
+	}
+	for _, row := range rows[1:] {
+		if row.RejectionCause != nil {
+			t.Fatal("未知或矛盾回执不可换号", row)
+		}
+	}
+}
+
 func TestCloudClientAddURLsUsesOneSSPRequest(t *testing.T) {
 	payload, err := json.Marshal(map[string]string{
 		"ac": "add_task_urls", "app_ver": "36.2.28", "wp_path_id": "123",

@@ -42,25 +42,26 @@ type relayCloud interface {
 }
 
 type ED2KRelayService struct {
-	onDone            []func(model.ED2KRelayJob)
-	store             *storage.Store
-	members           *MemberPlaybackService
-	cache             *PlaybackCache
-	drive             relayDrive
-	cloud             relayCloud
-	coordinator       *CloudDownloadCoordinator
-	wake              chan struct{}
-	mu                sync.RWMutex
-	exclusions        map[string][]model.ED2KRelayAttempt
-	dirExclusions     map[string]model.ED2KRelayDir
-	selectionMu       sync.Mutex
-	cacheMu           sync.Mutex
-	uidLocks          map[string]*sync.Mutex
-	taskCache         map[string]relayTaskSnapshot
-	taskGen           map[string]uint64
-	sharedDirCache    map[string]relayDirListingCache
-	primaryDirCache   map[string]relayDirListingCache
-	primaryLightCache map[string]relayDirListingCache
+	onDone              []func(model.ED2KRelayJob)
+	store               *storage.Store
+	members             *MemberPlaybackService
+	cache               *PlaybackCache
+	drive               relayDrive
+	cloud               relayCloud
+	coordinator         *CloudDownloadCoordinator
+	wake                chan struct{}
+	mu                  sync.RWMutex
+	exclusions          map[string][]model.ED2KRelayAttempt
+	dirExclusions       map[string]model.ED2KRelayDir
+	selectionMu         sync.Mutex
+	maxConcurrentPerUID int
+	cacheMu             sync.Mutex
+	uidLocks            map[string]*sync.Mutex
+	taskCache           map[string]relayTaskSnapshot
+	taskGen             map[string]uint64
+	sharedDirCache      map[string]relayDirListingCache
+	primaryDirCache     map[string]relayDirListingCache
+	primaryLightCache   map[string]relayDirListingCache
 }
 
 func NewED2KRelayService(ctx context.Context, db *storage.Store, members *MemberPlaybackService, cache *PlaybackCache, drive *p115.ShareClient, cloud *p115.CloudClient, coord *CloudDownloadCoordinator) (*ED2KRelayService, error) {
@@ -228,7 +229,7 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		jobs, err := s.store.DueED2KRelayJobs(ctx, time.Now(), 16)
+		jobs, err := s.store.DueED2KRelayJobs(ctx, time.Now(), CloudDownloadBatchSize)
 		if err != nil {
 			return err
 		}
@@ -245,7 +246,7 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 			if len(cleanups[i].Cleanup) == 0 {
 				continue
 			}
-			if err := s.cleanup(ctx, &cleanups[i]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+			if err := s.cleanup(ctx, &cleanups[i]); err != nil && !relayRetryLater(err) {
 				return err
 			}
 		}
@@ -254,7 +255,7 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 			return err
 		}
 		for i := range dirs {
-			if err := s.cleanupSharedDir(ctx, &dirs[i]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+			if err := s.cleanupSharedDir(ctx, &dirs[i]); err != nil && !relayRetryLater(err) {
 				return err
 			}
 		}
@@ -262,6 +263,14 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-s.wake:
+			// 批次连续入队（例如 40 集分享约耗时 120ms）时做 200ms 聚批缓冲，避免第 1 条抢跑拆包。
+			coalesce := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				coalesce.Stop()
+				return nil
+			case <-coalesce.C:
+			}
 		case <-ticker.C:
 		}
 	}
@@ -269,11 +278,28 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 }
 
 func (s *ED2KRelayService) runJobBatch(ctx context.Context, jobs []model.ED2KRelayJob) error {
-	if len(jobs) == 1 {
-		if err := s.step(ctx, &jobs[0]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+	batch, supported := s.cloud.(relayBatchSubmitCloud)
+	if supported && len(jobs) >= 2 {
+		var err error
+		jobs, err = s.prepareRelayBatch(ctx, jobs, batch)
+		if err != nil && !relayRetryLater(err) {
 			return err
 		}
-		return nil
+	}
+	return s.runRelaySteps(ctx, jobs)
+}
+
+func relayRetryLater(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, storage.ErrED2KRelayConflict)
+}
+
+func (s *ED2KRelayService) runRelaySteps(ctx context.Context, jobs []model.ED2KRelayJob) error {
+	if len(jobs) == 1 {
+		err := s.step(ctx, &jobs[0])
+		if relayRetryLater(err) {
+			return nil
+		}
+		return err
 	}
 	sem := make(chan struct{}, relayWorkerConcurrency)
 	var wg sync.WaitGroup
@@ -289,7 +315,7 @@ func (s *ED2KRelayService) runJobBatch(ctx context.Context, jobs []model.ED2KRel
 		go func(j model.ED2KRelayJob) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := s.step(ctx, &j); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+			if err := s.step(ctx, &j); err != nil && !relayRetryLater(err) {
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -300,4 +326,417 @@ func (s *ED2KRelayService) runJobBatch(ctx context.Context, jobs []model.ED2KRel
 	}
 	wg.Wait()
 	return firstErr
+}
+
+func (s *ED2KRelayService) ShouldRelay() bool {
+	_, enabled := s.relayPolicy()
+	return enabled
+}
+
+// 同一份策略快照同时决定本批分流和子任务的策略上限。
+func (s *ED2KRelayService) relayPolicy() (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	switch s.members.Pool.Settings().ED2KRelayMode {
+	case "primary_only":
+		return "primary_only", false
+	case "pool_only":
+		return "pool_only", true
+	}
+	for _, a := range s.members.AccountOptions() {
+		if a.ED2KRelayEnabled && a.ED2KRelayEligible {
+			return "prefer_pool", true
+		}
+	}
+	return "prefer_pool", false
+}
+
+// 普通云下载允许非视频文件；没有可靠文件声明的链接保留原有处理方式。
+func CanRelayED2K(raw string) bool {
+	c, err := parseED2KFile(raw)
+	return err == nil && validRelayName(c.Name)
+}
+
+func validRelayName(name string) bool {
+	return name != "." && name != ".." && !strings.Contains(name, "|") && !relaySensitive.MatchString(name)
+}
+
+func (s *ED2KRelayService) OnDone(fn func(model.ED2KRelayJob)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onDone = append(s.onDone, fn)
+}
+
+func (s *ED2KRelayService) notifyRelayDone(j model.ED2KRelayJob) {
+	s.mu.RLock()
+	callbacks := s.onDone
+	s.mu.RUnlock()
+	for _, fn := range callbacks {
+		fn(j)
+	}
+}
+
+// 终态唤醒只是提示；断电或父任务正在保存时仍有正常轮询兜底。
+func (s *ED2KRelayService) Bind(share *ED2KShareService, strm *ED2KSTRMService, downloads *CloudDownloadService, fill *EpisodeFillService) {
+	share.Relay, strm.Relay, downloads.Relay, fill.Relay = s, s, s, s
+	s.OnDone(func(j model.ED2KRelayJob) {
+		switch j.SourceModule {
+		case "ed2k_strm":
+			key := ed2kResourceKey(j.ED2KHash, j.Size)
+			strm.mu.Lock()
+			if v, ok := strm.resources[key]; ok && v.RelayJobID == j.ID && v.Stage == "relay_wait" {
+				v.NextRunAt = time.Time{}
+				strm.resources[key] = v
+			}
+			strm.mu.Unlock()
+			strm.notify()
+		default:
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = s.store.WakeRelayParent(ctx, j)
+			if j.SourceModule == "ed2k_share" {
+				share.notify()
+			} else {
+				fill.wakeFill()
+			}
+		}
+	})
+}
+
+type ED2KRelayJobView struct {
+	ID                  string `json:"id"`
+	SourceModule        string `json:"sourceModule"`
+	Name                string `json:"name"`
+	Size                int64  `json:"size"`
+	PrimaryTargetPath   string `json:"primaryTargetPath"`
+	Status              string `json:"status"`
+	Stage               string `json:"stage"`
+	Message             string `json:"message"`
+	ExecutorKind        string `json:"executorKind"`
+	ExecutorAccountName string `json:"executorAccountName"`
+	Attempts            int    `json:"attempts"`
+	CleanupState        string `json:"cleanupState"`
+	CleanupMessage      string `json:"cleanupMessage"`
+	DeliveredFileID     string `json:"deliveredFileId"`
+	CreatedAt           int64  `json:"createdAt"`
+	UpdatedAt           int64  `json:"updatedAt"`
+}
+
+func relayPublic(v string) string {
+	if relaySensitive.MatchString(v) || strings.Contains(strings.ToLower(v), "ed2k://") {
+		return "已隐藏敏感内容"
+	}
+	return v
+}
+func (s *ED2KRelayService) View(j model.ED2KRelayJob) ED2KRelayJobView {
+	var name string
+	if a, err := s.members.accounts.Get(j.Attempt.ExecutorAccountID); err == nil && a.UID == j.Attempt.ExecutorUID && (relayAdmin(a) || relayPrimary(a)) {
+		name = relayPublic(a.Name)
+	}
+	return ED2KRelayJobView{
+		ID: j.ID, SourceModule: j.SourceModule, Name: relayPublic(j.Name), Size: j.Size, PrimaryTargetPath: relayPublic(j.PrimaryTargetPath),
+		Status: j.Status, Stage: j.Stage, Message: relayPublic(j.Message), ExecutorKind: j.Attempt.ExecutorKind, ExecutorAccountName: name, Attempts: j.Attempts,
+		CleanupState: j.CleanupState, CleanupMessage: relayPublic(j.CleanupMessage), DeliveredFileID: j.DeliveredFileID, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt,
+	}
+}
+
+func (s *ED2KRelayService) List(ctx context.Context, source, status string, limit, offset int) ([]ED2KRelayJobView, bool, error) {
+	switch source {
+	case "", "ed2k_share", "ed2k_strm", "cloud_download":
+	default:
+		return nil, false, generationInputError("中转来源无效")
+	}
+	switch status {
+	case "", "queued", "running", "completed", "failed", "attention", "cancelled":
+	default:
+		return nil, false, generationInputError("中转状态无效")
+	}
+	if limit < 1 || limit > 100 || offset < 0 {
+		return nil, false, generationInputError("中转分页参数无效")
+	}
+	jobs, err := s.store.FilterED2KRelayJobs(ctx, source, status, limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]ED2KRelayJobView, 0, min(len(jobs), limit))
+	for _, j := range jobs[:min(len(jobs), limit)] {
+		out = append(out, s.View(j))
+	}
+	return out, len(jobs) > limit, nil
+}
+
+// 仅无外部写入或明确失败的尝试可以重新选号。任何不明写入只重查原目标。
+func relayCanRestart(j model.ED2KRelayJob) bool {
+	return j.Status == "failed" && j.Stage == "instant_upload" && j.Attempt.TempDirCID == "" ||
+		j.Status == "attention" && (j.Stage == "instant_check" || j.Stage == "select_account" || j.Stage == "primary_ready" || j.Stage == "relay_ready")
+}
+
+const missingRelayDirectoryMessage = "缺少原中转目录编号，无法核对提交结果，请人工核对原任务"
+
+func missingRelayDirectory(j model.ED2KRelayJob) bool {
+	return (j.Stage == "relay_submit" || j.Stage == "relay_wait" || j.Stage == "relay_failed") &&
+		(!organizeID(j.Attempt.TempDirCID) || j.Attempt.TempDirCID == "0")
+}
+
+func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRelayJob, error) {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return j, err
+	}
+	switch {
+	case j.CleanupState == "attention" && j.Status != "attention" && j.Status != "failed":
+		if j.TempDirGroupID != "" && len(j.Cleanup) == 0 {
+			if err := s.store.ScheduleRelayDirCleanupByID(ctx, j.TempDirGroupID, "等待重新核对清理"); err != nil {
+				return j, err
+			}
+			s.notify()
+			return s.Get(ctx, id)
+		}
+		scheduleRelayCleanup(&j)
+	case j.Status == "attention":
+		if missingRelayDirectory(j) {
+			if j.Message != missingRelayDirectoryMessage {
+				if err := s.attention(ctx, &j, missingRelayDirectoryMessage); err != nil {
+					return j, err
+				}
+			}
+			return j, storage.ErrED2KRelayConflict
+		}
+		if j.SourceModule == "cloud_download" {
+			released, err := s.store.RelayFillReleased(ctx, j.ID)
+			if err != nil {
+				return j, err
+			}
+			if released {
+				return j, storage.ErrED2KRelayConflict
+			}
+		}
+		if _, ok := s.primary(&j); !ok {
+			return j, ErrAccountChanged
+		}
+		if relayCanRestart(j) {
+			detachRelayDirectory(&j)
+			j.Stage, j.Attempt = "instant_check", model.ED2KRelayAttempt{}
+			j.Status = "queued"
+		} else {
+			// 保留原资源互斥和临时文件排除，重启也不能让新任务抢占。
+			j.Status = "running"
+			switch j.Stage {
+			case "relay_submit", "relay_wait", "relay_failed":
+				j.Stage = "relay_wait"
+			case "primary_submit", "primary_wait", "primary_failed":
+				j.Stage = "primary_wait"
+			case "instant_upload", "primary_verify":
+				j.Stage = "primary_verify"
+				j.Attempt.VerifyChecks = 0
+			case "relay_mkdir", "relay_verify":
+			default:
+				return j, storage.ErrED2KRelayConflict
+			}
+		}
+		j.NextRunAt, j.Message = 0, "等待重新核对"
+	default:
+		return j, storage.ErrED2KRelayConflict
+	}
+	if err = s.save(ctx, &j); err != nil {
+		return j, err
+	}
+	s.notify()
+	return s.Get(ctx, id)
+}
+
+// Dismiss 允许管理员显式忽略停滞的待核对任务以解除同资源阻塞，绝不自动删除未核验的网盘文件。
+func (s *ED2KRelayService) Dismiss(ctx context.Context, id string) (model.ED2KRelayJob, error) {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return j, err
+	}
+	if j.Status != "attention" {
+		return j, storage.ErrED2KRelayConflict
+	}
+	j.Status = "cancelled"
+	if j.Attempt.TempDirGroupID == "" && j.Attempt.ExecutorKind == "pool" && j.Attempt.TempDirCID != "" &&
+		j.Attempt.TempFileID == "" && j.Attempt.FreshDirectory && j.Attempt.ResultID == "" {
+		queueRelayCleanup(&j)
+	}
+	if err := s.advance(ctx, &j, j.Stage, "已手动忽略待核对任务", 0); err != nil {
+		return j, err
+	}
+	return j, nil
+}
+
+func verifiedRelayDelivery(j model.ED2KRelayJob, source, hash string, size int64, accountID, uid, cid string) bool {
+	// 云下载允许已精查的直接结果子目录。平铺分享和缓存仍要求文件直接位于指定目录。
+	inTarget := j.DeliveredParentCID == cid || source == "cloud_download" && j.Attempt.ExecutorKind == "primary" &&
+		j.Attempt.ResultID != "" && j.Attempt.ResultID == j.DeliveredParentCID && j.DeliveredParentCID != "0" && organizeID(j.DeliveredParentCID)
+	expectedName := j.Name
+	if j.Attempt.ExecutorKind == "primary" {
+		expectedName = relayOfflineName(j.Name, j.Attempt)
+	}
+	return j.SourceModule == source && j.ED2KHash == hash && j.Size == size && j.PrimaryAccountID == accountID && j.PrimaryUID == uid && j.PrimaryTargetCID == cid &&
+		j.Status == "completed" && inTarget && organizeID(j.DeliveredFileID) && j.DeliveredFileID != "0" && j.DeliveredPickCode != "" && validMaterialHash(j.DeliveredSHA1) && j.DeliveredName == expectedName && (j.ExpectedSHA1 == "" || strings.EqualFold(j.DeliveredSHA1, j.ExpectedSHA1))
+}
+
+func relayProgress(j model.ED2KRelayJob) string {
+	if j.Message == "" {
+		return "等待中转处理"
+	}
+	return "ED2K 中转：" + relayPublic(j.Message)
+}
+
+const relayQuotaTTL = 30 * time.Minute
+
+type ED2KRelayQuota struct {
+	accountID    string
+	epoch        uint64
+	Known        bool  `json:"known"`
+	Surplus      int64 `json:"surplus"`
+	Total        int64 `json:"total"`
+	CheckedAt    int64 `json:"checkedAt"`
+	CoolingUntil int64 `json:"coolingUntil"`
+}
+
+func relayAdmin(a P115Account) bool {
+	return !a.Primary && a.ID != "" && !IsMemberAccount(a.ID) && a.OwnerUserID == "" && (a.Ownership == "" || a.Ownership == "admin")
+}
+func relayEligible(a, primary P115Account, mode string) string {
+	switch {
+	case !relayAdmin(a):
+		return "仅管理员共享小号可参与中转"
+	case primary.UID == "" || !primary.Primary || p115.CookieUserID(primary.Cookie) != primary.UID:
+		return "请先登录主账号"
+	case a.UID == "" || p115.CookieUserID(a.Cookie) != a.UID:
+		return "请先登录小号"
+	case a.UID == primary.UID:
+		return "与主账号为同一 UID"
+	case mode != "" && mode != "enabled":
+		return "小号已停用或正在排空"
+	}
+	return ""
+}
+
+// 与池健康检查保持相同的锁顺序，保存授权时账号和主账号均不可被替换。
+func (s *MemberPlaybackService) SetED2KRelay(ctx context.Context, id string, enabled bool, revision *uint64) error {
+	p := s.Pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s.accounts.mu.RLock()
+	defer s.accounts.mu.RUnlock()
+	var a, primary P115Account
+	for _, v := range s.accounts.value.Accounts {
+		if v.Primary {
+			primary = v
+		}
+		if v.ID == id {
+			a = v
+		}
+	}
+	if !relayAdmin(a) {
+		return memberError("仅管理员共享小号可配置中转")
+	}
+	if revision != nil && *revision != a.Revision {
+		return ErrAccountChanged
+	}
+	d := p.clone()
+	if enabled {
+		if hint := relayEligible(a, primary, d.Modes[id]); hint != "" {
+			return memberError(hint)
+		}
+		if h := d.Health[id]; h.Revision == a.Revision && h.State == "invalid_credentials" {
+			return memberError("小号登录已失效")
+		}
+		if d.Accounts == nil {
+			d.Accounts = make(map[string]model.PlaybackPoolAccount)
+		}
+		d.Accounts[id] = model.PlaybackPoolAccount{ED2KRelayEnabled: true, ED2KRelayUID: a.UID, ED2KRelayEpoch: a.RelayEpoch}
+	} else {
+		delete(d.Accounts, id)
+	}
+	return p.save(ctx, d)
+}
+func (s *MemberPlaybackService) relayView(v *PoolAccountView, a, primary P115Account) {
+	p := s.Pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v.ED2KRelayHint = relayEligible(a, primary, p.doc.Modes[a.ID])
+	v.ED2KRelayEligible = v.ED2KRelayHint == ""
+	binding := p.doc.Accounts[a.ID]
+	// 仅正常分配中的小号可保留授权，临时登录失效时也允许主动关闭。
+	v.ED2KRelayEnabled = relayAdmin(a) && a.UID != "" && a.Cookie != "" && (p.doc.Modes[a.ID] == "" || p.doc.Modes[a.ID] == "enabled") && binding.ED2KRelayEnabled && binding.ED2KRelayUID == a.UID && binding.ED2KRelayEpoch == a.RelayEpoch
+	if h := p.doc.Health[a.ID]; h.Revision == a.Revision && h.State == "invalid_credentials" {
+		v.ED2KRelayEligible = false
+		v.ED2KRelayHint = "小号登录已失效"
+	}
+	q := p.relayQuota[a.UID]
+	now := p.now().UnixMilli()
+	if q.CheckedAt+relayQuotaTTL.Milliseconds() <= now || a.Cookie == "" || q.accountID == a.ID && q.epoch != a.RelayEpoch {
+		q = ED2KRelayQuota{CoolingUntil: q.CoolingUntil}
+	}
+	q.CoolingUntil = max(q.CoolingUntil, p.doc.GlobalUntil, s.PoolRequests.CoolingUntil(), v.Pool.RetryAt)
+	if q.CoolingUntil <= now {
+		q.CoolingUntil = 0
+	}
+	v.ED2KRelayQuota = q
+}
+
+func (p *DynamicPool) RelayActiveLeases(uid string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return poolUIDOccupancy(p.doc, uid, p.now().UnixMilli()).total
+}
+
+func (s *MemberPlaybackService) RelayBackground(ctx context.Context) context.Context {
+	return p115.WithBackgroundBudget(p115.WithRequestBudget(ctx, &s.PoolRequests))
+}
+
+func (p *DynamicPool) recordRelayQuota(a P115Account, value p115.CloudOfflineQuota, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.relayQuota == nil {
+		p.relayQuota = make(map[string]ED2KRelayQuota)
+	}
+	now := p.now().UnixMilli()
+	for key, q := range p.relayQuota {
+		if q.CheckedAt+relayQuotaTTL.Milliseconds() <= now && q.CoolingUntil <= now {
+			delete(p.relayQuota, key)
+		}
+	}
+	q := p.relayQuota[a.UID]
+	if !value.Known && until.IsZero() {
+		// 主动刷新未确认时不继续展示旧余额，独立的冷却信息仍保留。
+		q = ED2KRelayQuota{CoolingUntil: q.CoolingUntil}
+	}
+	if value.Known {
+		q.accountID, q.epoch = a.ID, a.RelayEpoch
+		q.Known = true
+		q.Surplus = value.Surplus
+		q.Total = value.Total
+		q.CheckedAt = now
+	}
+	q.CoolingUntil = max(q.CoolingUntil, until.UnixMilli())
+	p.relayQuota[a.UID] = q
+}
+
+// 确认受理才预扣一次，不延长上游查询结果的有效期。
+func (p *DynamicPool) consumeRelayQuota(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.relayQuota[uid]
+	if q.Known && q.Surplus > 0 && q.CheckedAt+relayQuotaTTL.Milliseconds() > p.now().UnixMilli() {
+		q.Surplus--
+		p.relayQuota[uid] = q
+	}
+}
+
+func (s *MemberPlaybackService) refreshRelayQuota(ctx context.Context, a P115Account) (p115.CloudOfflineQuota, error) {
+	ctx, cancel := context.WithTimeout(s.RelayBackground(ctx), 4*time.Second)
+	defer cancel()
+	q, err := s.RelayQuotaClient.OfflineQuota(ctx, a.Cookie)
+	if err != nil {
+		q = p115.CloudOfflineQuota{}
+	}
+	s.Pool.recordRelayQuota(a, q, time.Time{})
+	_ = s.PersistPoolCooling()
+	return q, err
 }

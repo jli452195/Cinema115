@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
 )
 
@@ -203,4 +204,285 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 		return retry()
 	}
 	return done()
+}
+
+func (s *ED2KRelayService) deleteTasksBatch(ctx context.Context, cookie string, hashes []string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if batch, ok := s.cloud.(relayBatchCloud); ok {
+		return batch.DeleteTasksKeepFiles(ctx, cookie, hashes)
+	}
+	for _, h := range hashes {
+		if err := s.cloud.DeleteTaskKeepFiles(ctx, cookie, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *ED2KRelayService) sharedDirExecutor(d model.ED2KRelayDir) (P115Account, bool) {
+	v, err := s.members.accounts.Get(d.AccountID)
+	primary, _ := s.members.accounts.Get(s.members.accounts.PrimaryID())
+	return v, err == nil && relayAdmin(v) && v.UID != primary.UID && v.UID != "" &&
+		v.UID == d.UID && v.Revision == d.Revision && p115.CookieUserID(v.Cookie) == v.UID &&
+		ed2kCredentialScope(v) == d.CredentialScope && validShortRelayDirName(d.DirName)
+}
+
+func (s *ED2KRelayService) saveRelayDir(ctx context.Context, d *model.ED2KRelayDir) error {
+	ver, err := s.store.SaveED2KRelayDir(ctx, *d)
+	if err == nil {
+		d.Version = ver
+		s.trackDir(*d)
+	}
+	return err
+}
+
+// 仅已确认未提交且准备重新选号的待核对任务可以释放目录。
+func holdsRelayDirectory(j model.ED2KRelayJob, id string) bool {
+	switch j.Status {
+	case "queued", "running":
+		return j.Attempt.TempDirGroupID == id
+	case "attention":
+		return j.Stage != "select_account"
+	}
+	return false
+}
+
+// cleanupSharedDir 在同目录任务结束后统一校验、批量删任务记录并一次删目录。
+func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2KRelayDir) error {
+	ctx, cancel := context.WithTimeout(s.cloud.WithRequestGate(s.members.RelayBackground(parent)), 45*time.Second)
+	defer cancel()
+	defer s.members.PersistPoolCooling()
+
+	jobs, err := s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
+	if err != nil {
+		return err
+	}
+	hasAttention := false
+	for _, j := range jobs {
+		if !holdsRelayDirectory(j, d.ID) {
+			continue
+		}
+		if j.Status != "attention" {
+			return nil
+		}
+		hasAttention = true
+	}
+	if hasAttention {
+		if d.State == "open" {
+			d.State = "closing"
+		}
+		d.CleanupNextAt = time.Now().Add(30 * time.Second).UnixMilli()
+		return s.saveRelayDir(parent, d)
+	}
+	// 短暂等待下一波待选号任务，不让其他长时间下载的任务阻塞清理。
+	if d.State == "open" && len(jobs) < relayMaxJobsPerSharedDir && time.Since(time.UnixMilli(d.UpdatedAt)) < 5*time.Second {
+		pending, err := s.store.HasRelayJobsAwaitingAccount(ctx)
+		if err != nil || pending {
+			return err
+		}
+	}
+
+	markAttention := func(msg string) error {
+		d.State = "closing"
+		d.CleanupState = "attention"
+		d.CleanupMessage = msg
+		d.CleanupNextAt = time.Now().Add(time.Minute).UnixMilli()
+		return s.saveRelayDir(parent, d)
+	}
+	markDone := func() error {
+		d.State = "closed"
+		d.CleanupState = "done"
+		d.CleanupMessage = "临时目录清理完成"
+		d.CleanupNextAt = 0
+		if err := s.saveRelayDir(parent, d); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		for _, j := range jobs {
+			if len(j.Cleanup) == 0 {
+				delete(s.exclusions, j.ID)
+			}
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
+	// 进入关闭清理流程，阻止并发分配再复用该目录。
+	mu := s.uidLock("alloc:" + d.UID)
+	mu.Lock()
+	// 加锁后复查一次是否有新任务刚刚接入。
+	jobs, err = s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
+	if err != nil {
+		mu.Unlock()
+		return err
+	}
+	for _, j := range jobs {
+		if holdsRelayDirectory(j, d.ID) {
+			mu.Unlock()
+			return nil
+		}
+	}
+	if d.State != "closing" {
+		d.State = "closing"
+		if d.CleanupState == "none" {
+			d.CleanupState = "pending"
+			d.CleanupMessage = "等待清理共享临时目录"
+		}
+		if err := s.saveRelayDir(parent, d); err != nil {
+			mu.Unlock()
+			return err
+		}
+	}
+	mu.Unlock()
+
+	account, ok := s.sharedDirExecutor(*d)
+	if !ok {
+		return markAttention("清理未确认，原共享小号凭据或身份已变化")
+	}
+
+	// 若建目录结果不明而无 CID，先核对根目录是否实际创建。
+	if d.DirCID == "" {
+		root, rows, readErr := s.drive.ReadDirectoryFiles(ctx, "0", account.Cookie)
+		if readErr != nil || root.CID != "0" {
+			return markAttention("清理未确认，暂时无法核对小号根目录")
+		}
+		foundCID := ""
+		for _, v := range rows {
+			if v.Name != d.DirName {
+				continue
+			}
+			if !v.Directory || foundCID != "" {
+				return markAttention("小号根目录存在同名冲突，未自动删除")
+			}
+			foundCID = v.ID
+		}
+		if foundCID == "" {
+			return markDone()
+		}
+		d.DirCID = foundCID
+		if err := s.saveRelayDir(parent, d); err != nil {
+			return err
+		}
+	}
+
+	if !organizeID(d.DirCID) || d.DirCID == "0" {
+		return markAttention("共享临时目录编号无效")
+	}
+
+	if d.DeletePending {
+		missing, err := s.drive.DirectoryMissing(ctx, d.DirCID, account.Cookie)
+		if err != nil {
+			return markAttention("清理未确认，将重新核对原账号和目录")
+		}
+		if missing {
+			return markDone()
+		}
+	}
+
+	// 终审目录身份和内部全部条目，严禁误删外部新增文件或被移出根目录的目录。
+	dir, files, err := s.drive.ReadDirectoryFiles(ctx, d.DirCID, account.Cookie)
+	if err != nil {
+		missing, missErr := s.drive.DirectoryMissing(ctx, d.DirCID, account.Cookie)
+		if missErr == nil && missing {
+			return markDone()
+		}
+		return markAttention("清理未确认，暂时无法读取临时目录")
+	}
+	if dir.CID != d.DirCID || dir.ParentCID != "0" || dir.Name != d.DirName {
+		return markAttention("共享临时目录归属已变化，未自动删除")
+	}
+
+	// 核验目录内每一个文件都属于本目录关联任务。
+	expectedIDs := make(map[string]model.ED2KRelayJob, len(jobs))
+	expectedResultDirs := make(map[string]model.ED2KRelayJob)
+	expectedNames := make(map[string]int64, len(jobs)*2)
+	hashesToDelete := make([]string, 0, len(jobs))
+	seenHash := make(map[string]struct{}, len(jobs))
+
+	for _, j := range jobs {
+		// 忽略只解除阻塞，不能据此认领未知文件或删除同哈希任务。
+		if j.Status == "cancelled" && j.Attempt.TempFileID == "" && j.DeliveredFileID == "" {
+			continue
+		}
+		if j.Attempt.TempFileID != "" {
+			expectedIDs[j.Attempt.TempFileID] = j
+		}
+		if j.Attempt.ResultID != "" && j.Attempt.ResultID != d.DirCID {
+			expectedResultDirs[j.Attempt.ResultID] = j
+		}
+		submittedOnPool := j.Attempt.ExecutorKind == "pool" && j.Attempt.ExecutorUID == d.UID &&
+			(j.Attempt.TempFileID != "" || j.DeliveredFileID != "" ||
+				j.Stage == "relay_submit" || j.Stage == "relay_wait" || j.Stage == "relay_verify" ||
+				j.Stage == "instant_upload" || j.Stage == "primary_verify" || j.Stage == "completed" || j.Stage == "relay_failed")
+		if submittedOnPool {
+			if j.Attempt.TempFileID == "" {
+				expectedNames[j.Name] = j.Size
+				expectedNames[relayNormalizedFileName(j.Name)] = j.Size
+			}
+			if _, ok := seenHash[j.ED2KHash]; !ok {
+				seenHash[j.ED2KHash] = struct{}{}
+				hashesToDelete = append(hashesToDelete, j.ED2KHash)
+			}
+		}
+	}
+
+	for _, f := range files {
+		if f.Directory {
+			owner, ok := expectedResultDirs[f.ID]
+			if !ok {
+				return markAttention("临时目录存在未知子目录，未自动删除")
+			}
+			child, ok, err := s.resultChild(ctx, d.DirCID, f, account.Cookie)
+			if err != nil || !ok || child.Size != owner.Size {
+				return markAttention("临时结果子目录核验失败，未自动删除")
+			}
+			if owner.Attempt.TempFileID != "" && child.ID != owner.Attempt.TempFileID {
+				return markAttention("临时结果子目录文件已变化，未自动删除")
+			}
+			continue
+		}
+		if owner, ok := expectedIDs[f.ID]; ok {
+			if f.Size != owner.Size {
+				return markAttention("临时目录文件大小已变化，未自动删除")
+			}
+			// 目录级结果编号且无先验哈希时，仍要求文件名与原始/去空格规范名一致，防止替换文件被误删。
+			if owner.Attempt.ResultID != f.ID && !hasPriorRelaySHA(&owner, owner.Attempt) && f.Name != relayOfflineName(owner.Name, owner.Attempt) {
+				return markAttention("临时目录文件名称已变化，未自动删除")
+			}
+			continue
+		}
+		if expectedSize, ok := expectedNames[f.Name]; ok && f.Size == expectedSize {
+			continue
+		}
+		return markAttention("临时目录存在未知文件，未自动删除")
+	}
+
+	if !d.TasksRemoved && len(hashesToDelete) > 0 {
+		if _, ok := s.sharedDirExecutor(*d); !ok {
+			return markAttention("删除任务前小号凭据已变化")
+		}
+		if err := s.deleteTasksBatch(ctx, account.Cookie, hashesToDelete); err != nil {
+			return markAttention("批量删除小号离线任务记录未确认，将重试")
+		}
+		s.invalidateTaskCache(d.UID)
+		d.TasksRemoved = true
+		if err := s.saveRelayDir(parent, d); err != nil {
+			return err
+		}
+	}
+
+	d.DeletePending = true
+	if err := s.saveRelayDir(parent, d); err != nil {
+		return err
+	}
+	if _, ok := s.sharedDirExecutor(*d); !ok {
+		return markAttention("删除目录前小号凭据已变化")
+	}
+	if err := s.drive.DeleteDirectory(ctx, d.DirCID, account.Cookie); err != nil {
+		return markAttention("删除共享临时目录未确认，将重新核对")
+	}
+	s.invalidateSharedDirCache(d.UID, d.DirCID)
+	return markDone()
 }

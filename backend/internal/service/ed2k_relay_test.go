@@ -37,18 +37,25 @@ type relayStub struct {
 	failAt                                                                         string
 	beforeRange                                                                    func()
 	beforeSubmit                                                                   func()
-	*p115.CloudClient
-	t                                        *testing.T
-	dirs                                     map[string]p115.DriveDirectory
-	files                                    map[string][]p115.ShareFile
-	tasks                                    map[string]p115.ED2KTaskObservation
-	reject                                   map[string]error
-	sent                                     []string
-	removed, deleted, creates, posts, ranges int
-	deleteErr, createErr                     error
-	actual                                   p115.DrivePlaybackFile
-	unsupported, hide                        bool
-	client                                   *p115.ShareClient
+	CloudClient                                                                    *p115.CloudClient
+	t                                                                              *testing.T
+	dirs                                                                           map[string]p115.DriveDirectory
+	files                                                                          map[string][]p115.ShareFile
+	tasks                                                                          map[string]p115.ED2KTaskObservation
+	reject                                                                         map[string]error
+	sent                                                                           []string
+	removed, deleted, creates, posts, ranges                                       int
+	deleteErr, createErr                                                           error
+	actual                                                                         p115.DrivePlaybackFile
+	unsupported, hide                                                              bool
+	client                                                                         *p115.ShareClient
+}
+
+func (r *relayStub) WithRequestGate(ctx context.Context) context.Context {
+	return r.CloudClient.WithRequestGate(ctx)
+}
+func (r *relayStub) RequestCooldown(uid string) time.Time {
+	return r.CloudClient.RequestCooldown(uid)
 }
 
 func (r *relayStub) OfflineQuota(context.Context, string) (p115.CloudOfflineQuota, error) {

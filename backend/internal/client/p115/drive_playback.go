@@ -61,8 +61,8 @@ func (c *ShareClient) cacheDirectoryFiles(ctx context.Context, cid, cookie strin
 	all := make([]DrivePlaybackFile, 0)
 	seen := make(map[string]bool)
 	expectedCount := int64(-1)
-	for offset := 0; offset < 10000; offset += 100 {
-		q := url.Values{"cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {"100"}, "show_dir": {"1"}, "o": {"file_id"}, "asc": {"1"}}
+	for offset := 0; offset < 10000; offset += driveTreePageSize {
+		q := url.Values{"cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(driveTreePageSize)}, "show_dir": {"1"}, "o": {"file_id"}, "asc": {"1"}}
 		raw, err := c.requestEnvelope(ctx, http.MethodGet, c.WebURL+"/files?"+q.Encode(), cookie, nil)
 		if err != nil {
 			return nil, fmt.Errorf("无法核查缓存目录")
@@ -87,7 +87,7 @@ func (c *ShareClient) cacheDirectoryFiles(ctx context.Context, cid, cookie strin
 			return nil, fmt.Errorf("缓存目录已变化")
 		}
 		count, err := response.Count.Int64()
-		if err != nil || count < 0 || count > 10000 || len(response.Data) > 100 || int64(offset+len(response.Data)) > count || response.Data == nil || (expectedCount >= 0 && expectedCount != count) || (!shared && count != int64(len(response.Data))) {
+		if err != nil || count < 0 || count > 10000 || len(response.Data) > driveTreePageSize || int64(offset+len(response.Data)) > count || response.Data == nil || (expectedCount >= 0 && expectedCount != count) || (!shared && count != int64(len(response.Data))) {
 			return nil, fmt.Errorf("缓存目录内容不完整")
 		}
 		expectedCount = count
@@ -111,7 +111,7 @@ func (c *ShareClient) cacheDirectoryFiles(ctx context.Context, cid, cookie strin
 		if int64(offset+len(response.Data)) == count {
 			return all, nil
 		}
-		if len(response.Data) != 100 {
+		if len(response.Data) != driveTreePageSize {
 			return nil, fmt.Errorf("缓存目录分页不完整")
 		}
 	}

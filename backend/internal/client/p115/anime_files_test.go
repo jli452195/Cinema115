@@ -68,7 +68,7 @@ func TestAnimeFilesScopedPagesRequireCompleteFacts(t *testing.T) {
 			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests++
-				if r.URL.Path != "/files" || r.URL.Query().Get("cid") != "200" || r.URL.Query().Get("limit") != "100" || r.Method != "GET" || r.Header.Get("Cookie") != "UID=123_A" {
+				if r.URL.Path != "/files" || r.URL.Query().Get("cid") != "200" || r.URL.Query().Get("limit") != "1000" || r.Method != "GET" || r.Header.Get("Cookie") != "UID=123_A" {
 					t.Error("unscoped page request")
 				}
 				fmt.Fprint(w, tc.body)

@@ -285,7 +285,14 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 	if err != nil {
 		return err
 	}
-	defer release()
+	released := false
+	unlock := func() {
+		if !released {
+			release()
+			released = true
+		}
+	}
+	defer unlock()
 	dir, files, err := s.readPrimaryTargetFiles(ctx, primary, j.PrimaryTargetCID, false)
 	if err != nil {
 		return s.advance(ctx, j, j.Stage, "等待核对主目录", 10*time.Second)
@@ -353,6 +360,24 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 		}
 		return nil
 	}
+	if info.ResolveRangeSHA1 != nil {
+		resolve := info.ResolveRangeSHA1
+		info.ResolveRangeSHA1 = func(rctx context.Context, start, end int64) (string, error) {
+			// 小号取链与 CDN 片段读取不写入主账号，释放主账号写锁让另一路流水线推进。
+			unlock()
+			hash, rerr := resolve(rctx, start, end)
+			if rerr != nil {
+				return "", rerr
+			}
+			// 二次 initupload 写入主账号前重新获取写锁，严格保持主账号目标写入按 UID 串行。
+			reacquire, aerr := s.cache.acquirePlayback(rctx, primary.UID)
+			if aerr != nil {
+				return "", p115.ErrPlaybackRangeUnavailable
+			}
+			release, released = reacquire, false
+			return hash, nil
+		}
+	}
 	if info.CheckInstantAuthorization() != nil {
 		return s.attention(ctx, j, "中转凭据或授权已变化，未秒传")
 	}
@@ -392,6 +417,8 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 		if organizeID(result.FileID) && result.FileID != "0" {
 			j.Attempt.ReceiptID = result.FileID
 			j.Stage, j.Message = "primary_verify", "正在核验主账号落盘"
+			// 写入回执已返回，只读精查前释放主账号写锁。
+			unlock()
 			// verifyPrimary 在精查前将回执与检查次数一并落盘。
 			return s.verifyPrimary(ctx, j, primary, &relayListing{dir: dir})
 		}

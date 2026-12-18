@@ -196,6 +196,7 @@ func (s *ED2KShareService) prepareED2KShare(parent, ctx context.Context, batch *
 			dir, parentCID, name = &state.Staging, state.StagingParentCID, ed2kShareStagingName(batch.ID)
 		}
 		var snapshot *p115.SharePage
+		var relayTargetDir *p115.DriveDirectory
 		advance = func(claim strm.ED2K, file *ed2kShareFileState, checkpoint func() error) error {
 			if file.Directory.CID != "" && file.Directory.CID != dir.CID {
 				return generationInputError("保存的离线目录与批次目标不一致")
@@ -215,7 +216,7 @@ func (s *ED2KShareService) prepareED2KShare(parent, ctx context.Context, batch *
 				if err != nil {
 					return err
 				}
-				return s.advanceShareRelay(ctx, batch, account, claim, file, cid, name, beforeWrite, checkpoint)
+				return s.advanceShareRelay(ctx, batch, account, claim, file, cid, name, &relayTargetDir, beforeWrite, checkpoint)
 			}
 			return s.advanceFlatED2KShareFile(ctx, batch, account, parentCID, name, claim, file, &snapshot, ensureTarget, beforeWrite, checkpoint)
 		}

@@ -10,7 +10,7 @@ import (
 	"strm115/backend/internal/strm"
 )
 
-func (s *ED2KShareService) advanceShareRelay(ctx context.Context, batch *model.ED2KShareBatch, a P115Account, claim strm.ED2K, file *ed2kShareFileState, cid, name string, beforeWrite, save func() error) error {
+func (s *ED2KShareService) advanceShareRelay(ctx context.Context, batch *model.ED2KShareBatch, a P115Account, claim strm.ED2K, file *ed2kShareFileState, cid, name string, cachedDir **p115.DriveDirectory, beforeWrite, save func() error) error {
 	if s.Relay == nil {
 		return generationInputError("中转服务尚未就绪，请核对原任务")
 	}
@@ -25,20 +25,30 @@ func (s *ED2KShareService) advanceShareRelay(ctx context.Context, batch *model.E
 		if index < 0 {
 			return generationInputError("分享文件不属于当前批次")
 		}
-		dir, err := s.drive.ReadDirectory(ctx, cid, a.Cookie)
-		if err != nil {
-			return errED2KShareFilePending
-		}
-		var state ed2kShareBatchState
-		if err := readED2KSharePrivate(batch.Private, &state); err != nil {
-			return err
-		}
-		parent := state.StagingParentCID
-		if parent == "" {
-			parent = "0"
-		}
-		if err := verifyED2KShareDirectory(dir, cid, parent, name); err != nil {
-			return err
+		var dir p115.DriveDirectory
+		if cachedDir != nil && *cachedDir != nil && (*cachedDir).CID == cid {
+			dir = **cachedDir
+		} else {
+			var err error
+			dir, err = s.drive.ReadDirectory(ctx, cid, a.Cookie)
+			if err != nil {
+				return errED2KShareFilePending
+			}
+			var state ed2kShareBatchState
+			if err := readED2KSharePrivate(batch.Private, &state); err != nil {
+				return err
+			}
+			parent := state.StagingParentCID
+			if parent == "" {
+				parent = "0"
+			}
+			if err := verifyED2KShareDirectory(dir, cid, parent, name); err != nil {
+				return err
+			}
+			if cachedDir != nil {
+				copied := dir
+				*cachedDir = &copied
+			}
 		}
 		file.Directory = ed2kShareDirectoryState{CID: cid, Name: name}
 		file.Stage = "relay_wait"

@@ -150,7 +150,7 @@ func (c *ShareClient) ReadAnimeDrivePage(ctx context.Context, cid string, offset
 	if !validDriveID(cid, true) || offset < 0 || offset > 4096 {
 		return out, ErrCloudInput
 	}
-	q := url.Values{"cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {"100"}, "show_dir": {"1"}, "o": {"file_name"}, "asc": {"1"}}
+	q := url.Values{"cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(driveTreePageSize)}, "show_dir": {"1"}, "o": {"file_name"}, "asc": {"1"}}
 	raw, err := c.requestEnvelope(ctx, http.MethodGet, c.WebURL+"/files?"+q.Encode(), cookie, nil)
 	if err != nil {
 		return out, err
@@ -186,7 +186,7 @@ func (c *ShareClient) ReadAnimeDrivePage(ctx context.Context, cid string, offset
 		}
 	}
 	var rows []json.RawMessage
-	if string(m["data"]) == "null" || json.Unmarshal(m["data"], &rows) != nil || len(rows) > 100 || offset+len(rows) > int(count) || len(rows) == 0 && offset < int(count) {
+	if string(m["data"]) == "null" || json.Unmarshal(m["data"], &rows) != nil || len(rows) > driveTreePageSize || offset+len(rows) > int(count) || len(rows) == 0 && offset < int(count) {
 		return out, ErrAnimeDriveResponse
 	}
 	out = AnimeDrivePage{CID: cid, Offset: offset, Count: int(count), Entries: make([]model.AnimeDriveEntry, 0, len(rows))}

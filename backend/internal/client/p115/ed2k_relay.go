@@ -133,6 +133,24 @@ func CloudSubmissionCause(err error) error {
 	return ErrCloudSubmissionUncertain
 }
 
+// 不保存上游原文。不同接口的错误码可能复用，切号必须有明确的白名单语义。
+func cloudRejectionCause(m map[string]json.RawMessage) error {
+	state := string(m["state"])
+	if state != "false" && state != "0" || cloudRejectionCode(m) == 10008 || upstreamOK(m["success"]) ||
+		m["file_id"] != nil || m["data"] != nil && string(m["data"]) != "null" {
+		return nil
+	}
+	switch strings.TrimSpace(firstString(m, "error", "message", "msg", "errmsg")) {
+	case "离线配额已耗尽", "离线额度不足", "离线配额不足", "离线下载配额不足", "离线下载次数已用完", "离线下载配额已用完", "离线额度已用完", "配额不足":
+		return ErrCloudQuotaExhausted
+	case "任务列表已满", "离线任务列表已满", "任务列表已达上限":
+		return ErrCloudListFull
+	case "任务已存在", "该任务已存在", "任务已添加":
+		return ErrCloudTaskExists
+	}
+	return nil
+}
+
 func classifyED2KReceipt(raw []byte, link, cid string) error {
 	m, ok, code, err := animeEnvelope(raw)
 	if err != nil {
@@ -150,17 +168,7 @@ func classifyED2KReceipt(raw []byte, link, cid string) error {
 		if v := m["data"]; v != nil && string(v) != "null" || m["info_hash"] != nil || m["hash"] != nil || m["infoHash"] != nil || m["file_id"] != nil || upstreamOK(m["success"]) {
 			return ErrCloudSubmissionUncertain
 		}
-		rejected := &CloudSubmissionRejection{Code: code}
-		// 不保存上游原文。不同接口的错误码可能复用，切号必须有明确的白名单语义。
-		switch strings.TrimSpace(firstString(m, "error", "message", "msg", "errmsg")) {
-		case "离线配额已耗尽", "离线额度不足", "离线配额不足", "离线下载配额不足", "离线下载次数已用完", "离线下载配额已用完", "离线额度已用完", "配额不足":
-			return errors.Join(rejected, ErrCloudQuotaExhausted)
-		case "任务列表已满", "离线任务列表已满", "任务列表已达上限":
-			return errors.Join(rejected, ErrCloudListFull)
-		case "任务已存在", "该任务已存在", "任务已添加":
-			return errors.Join(rejected, ErrCloudTaskExists)
-		}
-		return rejected
+		return cloudSubmissionRejection(m)
 	}
 	payload, err := animePayload(m)
 	if err != nil {

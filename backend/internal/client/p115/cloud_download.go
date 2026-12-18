@@ -131,10 +131,12 @@ func (e *CloudSubmissionRejection) Unwrap() error { return ErrCloudSubmissionRej
 
 // CloudURLAddResult 保存 Cookie 批量接口返回的链接和任务标识，调用方按内容匹配。
 type CloudURLAddResult struct {
-	URL       string
-	InfoHash  string
-	Rejected  bool
-	Confirmed bool
+	URL            string
+	InfoHash       string
+	Code           int64
+	Rejected       bool
+	Confirmed      bool
+	RejectionCause error `json:"-"` // 仅保存已识别的本地错误类型。
 }
 
 type CloudResource struct {
@@ -275,7 +277,12 @@ func (c *CloudClient) sendCloudURL(ctx context.Context, cookie, rawURL, targetCI
 
 // AddURLs 在同一个目标目录直接提交一组链接，只读取提交请求本身的回执。
 func (c *CloudClient) AddURLs(ctx context.Context, cookie string, urls []string, targetCID string) ([]CloudURLAddResult, error) {
-	if len(urls) == 0 {
+	return c.AddURLsWithCheck(ctx, cookie, urls, targetCID, nil)
+}
+
+// AddURLsWithCheck 在同一目标目录批量提交最多一组链接（ac=add_task_urls），发包前执行授权复核。
+func (c *CloudClient) AddURLsWithCheck(ctx context.Context, cookie string, urls []string, targetCID string, beforeSend func() error) ([]CloudURLAddResult, error) {
+	if len(urls) == 0 || len(urls) > 100 {
 		return nil, ErrCloudInput
 	}
 	form := make(url.Values, len(urls)+1)
@@ -289,7 +296,7 @@ func (c *CloudClient) AddURLs(ctx context.Context, cookie string, urls []string,
 		}
 		form.Set("url["+strconv.Itoa(i)+"]", link)
 	}
-	raw, err := c.sspRequest(ctx, cookie, "add_task_urls", form)
+	raw, err := c.sspRequestChecked(ctx, cookie, "add_task_urls", form, beforeSend)
 	if err != nil {
 		return nil, cloudSubmissionResponseError(err)
 	}
@@ -762,21 +769,24 @@ func parseCloudURLAddResults(raw json.RawMessage) ([]CloudURLAddResult, error) {
 		}
 		return nil, ErrCloudSubmissionUncertain
 	}
-	results := make([]CloudURLAddResult, 0, len(rows))
-	for _, row := range rows {
+	// 保留原始下标和缺失项，防止省略一条损坏回执后错配后续任务。
+	results := make([]CloudURLAddResult, len(rows))
+	usable := false
+	for i, row := range rows {
 		var item map[string]json.RawMessage
 		if err := json.Unmarshal(row, &item); err != nil {
 			continue
 		}
-		result := CloudURLAddResult{URL: firstString(item, "url"), InfoHash: firstString(item, "info_hash")}
-		if result.URL == "" && result.InfoHash == "" {
-			continue
-		}
-		result.Rejected = cloudExplicitlyRejected(item) || (result.InfoHash == "" && firstInt64(item, "code") != 0)
+		result := CloudURLAddResult{URL: firstString(item, "url"), InfoHash: firstString(item, "info_hash"), Code: cloudRejectionCode(item)}
+		result.Rejected = cloudExplicitlyRejected(item) || (result.InfoHash == "" && result.Code != 0)
 		result.Confirmed = upstreamOK(item["state"])
-		results = append(results, result)
+		if result.Rejected && !result.Confirmed {
+			result.RejectionCause = cloudRejectionCause(item)
+		}
+		results[i] = result
+		usable = usable || result.InfoHash != "" || result.URL != "" || result.Rejected || result.Confirmed
 	}
-	if len(results) == 0 {
+	if !usable {
 		return nil, ErrCloudSubmissionUncertain
 	}
 	return results, nil
@@ -799,12 +809,22 @@ func decodeCloudSubmissionObject(data json.RawMessage) (map[string]json.RawMessa
 }
 
 func cloudSubmissionRejection(fields map[string]json.RawMessage) error {
-	for _, key := range []string{"errno", "errcode", "code"} {
-		if code := firstInt64(fields, key); code != 0 {
-			return &CloudSubmissionRejection{Code: code}
+	rejected := &CloudSubmissionRejection{Code: cloudRejectionCode(fields)}
+	if fields["info_hash"] == nil && fields["hash"] == nil && fields["infoHash"] == nil {
+		if cause := cloudRejectionCause(fields); cause != nil {
+			return errors.Join(rejected, cause)
 		}
 	}
-	return &CloudSubmissionRejection{}
+	return rejected
+}
+
+func cloudRejectionCode(fields map[string]json.RawMessage) int64 {
+	for _, key := range []string{"errno", "errcode", "code"} {
+		if code := firstInt64(fields, key); code != 0 {
+			return code
+		}
+	}
+	return 0
 }
 
 func cloudExplicitlyRejected(fields map[string]json.RawMessage) bool {

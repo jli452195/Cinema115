@@ -155,7 +155,7 @@ func (s *AnimeAdminService) readAnimeDirectory(ctx context.Context, session *Ani
 		if err != nil {
 			return nil, err
 		}
-		if page.CID != cid || page.Offset != offset || page.Count < 0 || page.Count > limit || len(page.Entries) > 100 {
+		if page.CID != cid || page.Offset != offset || page.Count < 0 || page.Count > limit || len(page.Entries) > 1000 {
 			return nil, ErrAnimeFilesIncomplete
 		}
 		if count != -1 && page.Count != count || offset+len(page.Entries) > page.Count || len(page.Entries) == 0 && offset < page.Count {

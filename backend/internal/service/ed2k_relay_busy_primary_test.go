@@ -26,20 +26,22 @@ func TestED2KRelayBusyPoolQueuesWithoutPrimaryFallback(t *testing.T) {
 			s, r := newRelayTest(t)
 			oneRelayPool(t, s)
 			relayMode(t, s, mode)
-			total := relayMaxConcurrentPerUID + 1
+			s.maxConcurrentPerUID = 4
+			limit := s.uidConcurrencyLimit()
+			total := limit + 1
 			jobs := make([]model.ED2KRelayJob, total)
 			for i := range jobs {
 				name := fmt.Sprintf("video-%d.mkv", i)
 				jobs[i] = submitRelayNamedHash(t, s, name, fmt.Sprintf("%032x", i+1), fmt.Sprintf("busy-%d", i))
 			}
-			// 前 relayMaxConcurrentPerUID 个任务允许并发进入小号，超出并发上限的任务必须排队而不回退主账号。
-			for i := 0; i < relayMaxConcurrentPerUID; i++ {
+			// 前 limit 个任务允许并发进入小号，超出并发上限的任务必须排队而不回退主账号。
+			for i := 0; i < limit; i++ {
 				relayUntil(t, s, &jobs[i], "relay_ready")
 				if jobs[i].Attempt.ExecutorKind != "pool" || jobs[i].Attempt.ExecutorUID != "2" {
 					t.Fatalf("并发窗口内应分配小号：%+v", jobs[i].Attempt)
 				}
 			}
-			overflow := &jobs[relayMaxConcurrentPerUID]
+			overflow := &jobs[limit]
 			if err := s.step(context.Background(), overflow); err != nil {
 				t.Fatal(err)
 			}
@@ -49,7 +51,7 @@ func TestED2KRelayBusyPoolQueuesWithoutPrimaryFallback(t *testing.T) {
 			if len(r.sent) != 0 {
 				t.Fatal("小号满并发时已回退主号", r.sent)
 			}
-			for i := 0; i < relayMaxConcurrentPerUID; i++ {
+			for i := 0; i < limit; i++ {
 				r.actual.Name = jobs[i].Name
 				relayUntil(t, s, &jobs[i], "completed")
 			}
