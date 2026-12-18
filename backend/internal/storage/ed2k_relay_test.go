@@ -238,3 +238,56 @@ func TestED2KRelayMigrationAndExpectedHash(t *testing.T) {
 		t.Fatal(sha, err)
 	}
 }
+
+func TestED2KRelayCleanupQueueAndAtomicDirectoryState(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	d, err := db.CreateED2KRelayDir(ctx, model.ED2KRelayDir{ID: "group", AccountID: "pool", UID: "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"shared", "empty", "legacy"} {
+		j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: id, RequestKey: id, ResourceKey: id, Size: 1, PrimaryAccountID: "main", PrimaryUID: "1", PrimaryCredentialScope: "scope", PrimaryTargetCID: "55"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.CleanupState, j.Status = "pending", "completed"
+		j.TempDirGroupID = d.ID
+		switch id {
+		case "shared":
+			j.Cleanup = nil
+		case "legacy":
+			j.Cleanup = []model.ED2KRelayAttempt{{TempDirCID: "99"}}
+		}
+		if _, err := db.SaveED2KRelayJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due, err := db.DueED2KRelayCleanups(ctx, time.Now(), 1)
+	if err != nil || len(due) != 1 || due[0].ID != "legacy" {
+		t.Fatal("空队列挤占了旧目录清理槽位", due, err)
+	}
+	if _, err := db.db.Exec(`CREATE TRIGGER reject_cleanup BEFORE UPDATE OF cleanup_state ON ed2k_relay_jobs BEGIN SELECT RAISE(ABORT,'sync failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	d.State, d.CleanupState = "closed", "done"
+	if _, err := db.SaveED2KRelayDir(ctx, d); err == nil {
+		t.Fatal("任务同步失败时应回滚目录状态")
+	}
+	if got, err := db.GetED2KRelayDir(ctx, d.ID); err != nil || got.State != "open" || got.Version != d.Version {
+		t.Fatal("目录提前关闭", got, err)
+	}
+	if _, err := db.db.Exec("DROP TRIGGER reject_cleanup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveED2KRelayDir(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.GetED2KRelayJob(ctx, "legacy"); err != nil || got.CleanupState != "pending" {
+		t.Fatal("覆盖了旧清理队列", got, err)
+	}
+}

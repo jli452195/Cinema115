@@ -26,27 +26,39 @@ func TestED2KRelayBusyPoolQueuesWithoutPrimaryFallback(t *testing.T) {
 			s, r := newRelayTest(t)
 			oneRelayPool(t, s)
 			relayMode(t, s, mode)
-			jobs := make([]model.ED2KRelayJob, 3)
+			total := relayMaxConcurrentPerUID + 1
+			jobs := make([]model.ED2KRelayJob, total)
 			for i := range jobs {
-				jobs[i] = submitRelayHash(t, s, fmt.Sprintf("%032x", i+1), fmt.Sprintf("busy-%d", i))
+				name := fmt.Sprintf("video-%d.mkv", i)
+				jobs[i] = submitRelayNamedHash(t, s, name, fmt.Sprintf("%032x", i+1), fmt.Sprintf("busy-%d", i))
 			}
-			relayUntil(t, s, &jobs[0], "relay_ready")
-			for i := 1; i < len(jobs); i++ {
-				if err := s.step(context.Background(), &jobs[i]); err != nil || jobs[i].Status != "running" || jobs[i].Stage != "select_account" || jobs[i].Attempt.ExecutorKind != "" {
-					t.Fatalf("忙碌小号应使任务等待：%+v %v", jobs[i], err)
-				}
-			}
-			if len(r.sent) != 0 {
-				t.Fatal("小号繁忙时已回退主号", r.sent)
-			}
-			relayUntil(t, s, &jobs[0], "completed")
-			for i := 1; i < len(jobs); i++ {
+			// 前 relayMaxConcurrentPerUID 个任务允许并发进入小号，超出并发上限的任务必须排队而不回退主账号。
+			for i := 0; i < relayMaxConcurrentPerUID; i++ {
 				relayUntil(t, s, &jobs[i], "relay_ready")
 				if jobs[i].Attempt.ExecutorKind != "pool" || jobs[i].Attempt.ExecutorUID != "2" {
-					t.Fatal("任务未接力到原小号", jobs[i].Attempt)
+					t.Fatalf("并发窗口内应分配小号：%+v", jobs[i].Attempt)
 				}
+			}
+			overflow := &jobs[relayMaxConcurrentPerUID]
+			if err := s.step(context.Background(), overflow); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.step(context.Background(), overflow); err != nil || overflow.Status != "running" || overflow.Stage != "select_account" || overflow.Attempt.ExecutorKind != "" {
+				t.Fatalf("满并发小号应使超额任务等待而不回退：%+v %v", *overflow, err)
+			}
+			if len(r.sent) != 0 {
+				t.Fatal("小号满并发时已回退主号", r.sent)
+			}
+			for i := 0; i < relayMaxConcurrentPerUID; i++ {
+				r.actual.Name = jobs[i].Name
 				relayUntil(t, s, &jobs[i], "completed")
 			}
+			r.actual.Name = overflow.Name
+			relayUntil(t, s, overflow, "relay_ready")
+			if overflow.Attempt.ExecutorKind != "pool" || overflow.Attempt.ExecutorUID != "2" {
+				t.Fatal("任务未接力到原小号", overflow.Attempt)
+			}
+			relayUntil(t, s, overflow, "completed")
 			for _, uid := range r.sent {
 				if uid != "2" {
 					t.Fatal("提交给了主账号", r.sent)
@@ -102,7 +114,12 @@ func TestED2KRelayCoolingPoolQueuesWithoutFallback(t *testing.T) {
 
 func submitRelayHash(t *testing.T, s *ED2KRelayService, hash, key string) model.ED2KRelayJob {
 	t.Helper()
-	j, err := s.Submit(context.Background(), ED2KRelayInput{SourceModule: "cloud_download", RequestKey: key, PrimaryAccountID: "main", PrimaryTargetCID: "55", PrimaryTargetPath: "/target", RawURL: ed2kSTRMTestLink("video.mkv", hash, 100)})
+	return submitRelayNamedHash(t, s, "video.mkv", hash, key)
+}
+
+func submitRelayNamedHash(t *testing.T, s *ED2KRelayService, name, hash, key string) model.ED2KRelayJob {
+	t.Helper()
+	j, err := s.Submit(context.Background(), ED2KRelayInput{SourceModule: "cloud_download", RequestKey: key, PrimaryAccountID: "main", PrimaryTargetCID: "55", PrimaryTargetPath: "/target", RawURL: ed2kSTRMTestLink(name, hash, 100)})
 	if err != nil {
 		t.Fatal(err)
 	}

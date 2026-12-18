@@ -96,7 +96,7 @@ func (r *relayStub) ReadDirectoryFiles(_ context.Context, cid, cookie string) (p
 }
 func (r *relayStub) CreateDirectory(_ context.Context, parent, name, cookie string) (string, error) {
 	r.creates++
-	if parent != "0" || !strings.HasPrefix(name, "Cinema115-ed2k-relay-") || cookie == "UID=1_A" {
+	if parent != "0" || (!validShortRelayDirName(name) && !strings.HasPrefix(name, "Cinema115-ed2k-relay-")) || cookie == "UID=1_A" {
 		r.t.Fatal("中转目录归属错误")
 	}
 	id := fmt.Sprint(100 + r.creates)
@@ -154,6 +154,18 @@ func (r *relayStub) DeleteTaskKeepFiles(_ context.Context, cookie, hash string) 
 	r.removed++
 	if r.afterTaskRemoved != nil {
 		r.afterTaskRemoved()
+	}
+	return nil
+}
+func (r *relayStub) ListED2KTasks(_ context.Context, _ string, _ int) (map[string]p115.ED2KTaskObservation, bool, error) {
+	// 既有单任务测试通过单条 InspectED2KTask 校验精确计数，这里返回未完整页以走单条回退路径。
+	return nil, false, nil
+}
+func (r *relayStub) DeleteTasksKeepFiles(ctx context.Context, cookie string, hashes []string) error {
+	for _, h := range hashes {
+		if err := r.DeleteTaskKeepFiles(ctx, cookie, h); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -388,7 +400,17 @@ func TestED2KRelayDeliveryAndCleanup(t *testing.T) {
 	}
 	ctx := context.Background()
 	r.files["101"] = append(r.files["101"], p115.ShareFile{ID: "foreign"})
-	if err := s.cleanup(ctx, &j); err != nil || j.Status != "completed" || j.CleanupState != "attention" || r.deleted != 0 {
+	// 同资源的后续任务仍在排队，模拟五秒复用窗口已过再进入终审。
+	group, err := s.store.GetED2KRelayDir(ctx, j.TempDirGroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group.UpdatedAt = time.Now().Add(-6 * time.Second).UnixMilli()
+	if err := s.cleanupSharedDir(ctx, &group); err != nil {
+		t.Fatal(err)
+	}
+	j, err = s.Get(ctx, j.ID)
+	if err != nil || j.Status != "completed" || j.CleanupState != "attention" || r.deleted != 0 {
 		t.Fatal("误删其他文件或影响交付", err)
 	}
 	r.files["101"] = r.files["101"][:1]

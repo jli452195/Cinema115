@@ -3,12 +3,14 @@ package model
 // 只持久化身份及凭据指纹，绝不保存凭据、取链地址或上游原始响应。
 type ED2KRelayAttempt struct {
 	VerifyChecks            int      `json:"verifyChecks,omitempty"`
+	WaitPolls               int      `json:"waitPolls,omitempty"`
 	AttemptSeq              int      `json:"attemptSeq"`
 	ExecutorKind            string   `json:"executorKind"`
 	ExecutorAccountID       string   `json:"executorAccountId"`
 	ExecutorUID             string   `json:"executorUid"`
 	ExecutorRevision        uint64   `json:"executorRevision"`
 	ExecutorCredentialScope string   `json:"executorCredentialScope"`
+	TempDirGroupID          string   `json:"tempDirGroupId,omitempty"`
 	TempDirName             string   `json:"tempDirName,omitempty"`
 	TempDirCID              string   `json:"tempDirCid,omitempty"`
 	TempFileID              string   `json:"tempFileId,omitempty"`
@@ -61,6 +63,27 @@ type ED2KRelayJob struct {
 	CleanupMessage         string             `json:"cleanupMessage"`
 	CleanupNextAt          int64              `json:"cleanupNextAt"`
 	Cleanup                []ED2KRelayAttempt `json:"-"`
+	TempDirGroupID         string             `json:"-"`
+}
+
+// ED2KRelayDir 表示管理员共享小号根目录 CID 0 下供多条中转任务共用的短名临时目录。
+type ED2KRelayDir struct {
+	ID              string
+	AccountID       string
+	UID             string
+	Revision        uint64
+	CredentialScope string
+	DirCID          string
+	DirName         string
+	State           string // creating / open / closing / closed
+	CleanupState    string // none / pending / attention / done
+	CleanupMessage  string
+	CleanupNextAt   int64
+	TasksRemoved    bool
+	DeletePending   bool
+	Version         int64
+	CreatedAt       int64
+	UpdatedAt       int64
 }
 
 // 已知未发出或明确拒绝的尝试不占用资源锁。写入结果未知时只能核对原任务。

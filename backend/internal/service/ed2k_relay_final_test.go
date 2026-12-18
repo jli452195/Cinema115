@@ -24,6 +24,11 @@ func TestED2KRelayLegacyProofAfterUpload(t *testing.T) {
 			r.tasks["2"] = task
 			if stage == "cleanup" || stage == "empty" {
 				relayUntil(t, s, &j, "completed")
+				// 构造历史单任务清理队列（v82 及以前不关联共享目录）验证旧清理核验护栏。
+				legacy := j.Attempt
+				legacy.TempDirGroupID = ""
+				j.TempDirGroupID = ""
+				j.Cleanup = []model.ED2KRelayAttempt{legacy}
 				a := &j.Cleanup[0]
 				if stage == "empty" {
 					a.TempFileID = ""
@@ -147,7 +152,7 @@ func TestED2KRelayRevokeWhileWaiting(t *testing.T) {
 				}
 			}
 			relayUntil(t, s, &j, "attention")
-			if len(r.sent) != 0 || j.Stage != "select_account" || j.PendingWrite() || len(j.Cleanup) != 1 {
+			if len(r.sent) != 0 || j.Stage != "select_account" || j.PendingWrite() || j.TempDirGroupID == "" {
 				t.Fatal("排队撤权仍提交", j)
 			}
 			if err := s.cleanup(ctx, &j); err != nil || r.deleted != 1 || r.removed != 0 {

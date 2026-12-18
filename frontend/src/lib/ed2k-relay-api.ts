@@ -14,10 +14,10 @@ export async function listRelayJobs(token: string, page: number, signal: AbortSi
   return { jobs: result.jobs.filter(job => job.sourceModule === sourceModule), hasMore: result.hasMore }
 }
 
-export async function retryRelayJob(token: string, id: string, signal: AbortSignal) {
-  const { job } = await p115Request<{ job: ED2KRelayJob }>(token, `${path}/${encodeURIComponent(id)}/retry`, {
+export async function runRelayJobAction(token: string, id: string, action: 'retry' | 'dismiss', signal: AbortSignal) {
+  const { job } = await p115Request<{ job: ED2KRelayJob }>(token, `${path}/${encodeURIComponent(id)}/${action}`, {
     method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
   })
-  if (job?.id !== id || job.sourceModule !== sourceModule) throw new Error('核对回执与原任务不符')
+  if (job?.id !== id || job.sourceModule !== sourceModule) throw new Error('操作回执与原任务不符')
   return job
 }

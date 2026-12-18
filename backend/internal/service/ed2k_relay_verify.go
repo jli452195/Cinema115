@@ -57,13 +57,68 @@ func (s *ED2KRelayService) resultChild(ctx context.Context, parent string, entry
 	return rows[0], true, nil
 }
 
-// 结果编号既可能是文件也可能是结果目录。只接受专属目录内唯一且父链可核验的文件。
+// 结果编号既可能是文件也可能是结果目录。单任务目录仅接受唯一文件；共享批次目录按结果编号或唯一文件名+大小精确匹配。
 func (s *ED2KRelayService) relayFile(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, cookie string) (p115.ShareFile, bool, error) {
+	if a.TempDirGroupID != "" {
+		return s.relayFileInSharedDir(ctx, j, a, cookie)
+	}
 	dir, files, err := s.drive.ReadDirectoryFiles(ctx, a.TempDirCID, cookie)
 	if err != nil || !relayDirectory(dir, a) || len(files) != 1 {
 		return p115.ShareFile{}, false, err
 	}
-	entry, parent := files[0], dir.CID
+	return s.verifyRelayEntry(ctx, j, a, dir, files[0], cookie)
+}
+
+func (s *ED2KRelayService) relayFileInSharedDir(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, cookie string) (p115.ShareFile, bool, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		dir, files, err := s.readSharedDirFiles(ctx, a.ExecutorUID, a.TempDirCID, cookie, attempt > 0)
+		if err != nil {
+			return p115.ShareFile{}, false, err
+		}
+		if !relayDirectory(dir, a) {
+			return p115.ShareFile{}, false, nil
+		}
+		var matches []p115.ShareFile
+		wantName := relayOfflineName(j.Name, a)
+		if a.ResultID != "" && a.ResultID != a.TempDirCID {
+			for _, f := range files {
+				if f.ID == a.ResultID {
+					matches = append(matches, f)
+				}
+			}
+		} else {
+			priorSHA := hasPriorRelaySHA(j, a)
+			for _, f := range files {
+				if f.Directory || !organizeID(f.ID) || f.ID == "0" || f.ID == a.TempDirCID || f.Size != j.Size {
+					continue
+				}
+				if priorSHA {
+					if f.SHA1 != "" && !relaySHAAllowed(j, a, f.SHA1) {
+						continue
+					}
+					if f.SHA1 == "" && f.Name != wantName {
+						continue
+					}
+				} else if f.Name != wantName {
+					continue
+				}
+				matches = append(matches, f)
+			}
+		}
+		if len(matches) == 0 && attempt == 0 {
+			// 短时缓存可能尚未包含刚落盘的新文件，穿透强制重读一次。
+			continue
+		}
+		if len(matches) != 1 {
+			return p115.ShareFile{}, false, nil
+		}
+		return s.verifyRelayEntry(ctx, j, a, dir, matches[0], cookie)
+	}
+	return p115.ShareFile{}, false, nil
+}
+
+func (s *ED2KRelayService) verifyRelayEntry(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, dir p115.DriveDirectory, entry p115.ShareFile, cookie string) (p115.ShareFile, bool, error) {
+	parent := dir.CID
 	if entry.Directory {
 		if a.ResultID != entry.ID || !organizeID(entry.ID) || entry.ID == "0" || entry.ID == a.TempDirCID {
 			return p115.ShareFile{}, false, nil
@@ -231,19 +286,44 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 		return err
 	}
 	defer release()
-	dir, files, err := s.drive.ReadDirectoryFiles(ctx, j.PrimaryTargetCID, primary.Cookie)
+	dir, files, err := s.readPrimaryTargetFiles(ctx, primary, j.PrimaryTargetCID, false)
 	if err != nil {
 		return s.advance(ctx, j, j.Stage, "等待核对主目录", 10*time.Second)
 	}
 	if !relayTarget(dir, j) {
-		return s.attention(ctx, j, "目标目录身份不符")
+		s.invalidatePrimaryTargetCache(primary, j.PrimaryTargetCID)
+		dir, files, err = s.readPrimaryTargetFiles(ctx, primary, j.PrimaryTargetCID, true)
+		if err != nil {
+			return s.advance(ctx, j, j.Stage, "等待核对主目录", 10*time.Second)
+		}
+		if !relayTarget(dir, j) {
+			return s.attention(ctx, j, "目标目录身份不符")
+		}
 	}
 	for _, f := range files {
 		if f.Name == j.Name {
 			if !f.Directory && f.Size == j.Size && strings.EqualFold(f.SHA1, j.Attempt.ExpectedSHA1) {
 				return s.verifyPrimary(ctx, j, primary, &relayListing{dir, files})
 			}
-			return s.attention(ctx, j, "目标目录存在同名冲突")
+			// 若命中同名冲突，强制刷新一次主目录列表以排除过时缓存。
+			s.invalidatePrimaryTargetCache(primary, j.PrimaryTargetCID)
+			freshDir, freshFiles, freshErr := s.readPrimaryTargetFiles(ctx, primary, j.PrimaryTargetCID, true)
+			if freshErr != nil {
+				return s.advance(ctx, j, j.Stage, "等待核对主目录", 10*time.Second)
+			}
+			if !relayTarget(freshDir, j) {
+				return s.attention(ctx, j, "目标目录身份不符")
+			}
+			dir, files = freshDir, freshFiles
+			for _, ff := range files {
+				if ff.Name == j.Name {
+					if !ff.Directory && ff.Size == j.Size && strings.EqualFold(ff.SHA1, j.Attempt.ExpectedSHA1) {
+						return s.verifyPrimary(ctx, j, primary, &relayListing{dir, files})
+					}
+					return s.attention(ctx, j, "目标目录存在同名冲突")
+				}
+			}
+			break
 		}
 	}
 	if info == nil {
@@ -316,6 +396,8 @@ func (s *ED2KRelayService) upload(ctx context.Context, j *model.ED2KRelayJob, pr
 			return s.verifyPrimary(ctx, j, primary, &relayListing{dir: dir})
 		}
 	}
+	// 无确定文件回执时立即使主目录缓存失效，以便下次核对直接读取最新列表。
+	s.invalidatePrimaryTargetCache(primary, j.PrimaryTargetCID)
 	// 结果不明也只精查目标目录。重启恢复不得重复写入。
 	return s.advance(ctx, j, "primary_verify", "正在核验主账号落盘", 0)
 }
@@ -432,6 +514,10 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	}
 	j.DeliveredFileID, j.DeliveredParentCID, j.DeliveredPickCode, j.DeliveredName, j.DeliveredSHA1 = actual.ID, actual.CID, actual.PickCode, actual.Name, strings.ToUpper(actual.SHA1)
 	j.Status = "completed"
+	// 只有 upload 传入本轮列表时才持有主账号写锁，恢复核对不回写缓存。
+	if listed != nil {
+		s.recordPrimaryTargetFile(primary, actual.CID, p115.ShareFile{ID: actual.ID, Name: actual.Name, Size: actual.Size, SHA1: j.DeliveredSHA1, PickCode: actual.PickCode})
+	}
 	queueRelayCleanup(j)
 	return s.advance(ctx, j, "completed", "主账号文件已核验", 0)
 }

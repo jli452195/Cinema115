@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 82
+const schemaVersion = 83
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -649,6 +649,23 @@ UPDATE ed2k_strm_resources SET record=json_remove(record,'$.settings','$.resourc
 					return fmt.Errorf("迁移中转策略与内容约束: %w", err)
 				}
 			}
+		}
+	}
+	if version < 83 {
+		if _, err := tx.ExecContext(ctx, ed2kRelayDirsSchema); err != nil {
+			return fmt.Errorf("创建 ED2K 中转共享目录表: %w", err)
+		}
+		var exists int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('ed2k_relay_jobs') WHERE name='temp_dir_group_id'").Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE ed2k_relay_jobs ADD COLUMN temp_dir_group_id TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("迁移中转共享目录关联列: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS ed2k_relay_group ON ed2k_relay_jobs(temp_dir_group_id)"); err != nil {
+			return fmt.Errorf("创建中转共享目录索引: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

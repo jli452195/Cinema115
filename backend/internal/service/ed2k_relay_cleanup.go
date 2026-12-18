@@ -8,10 +8,15 @@ import (
 	"strm115/backend/internal/model"
 )
 
-// 转移临时目录所有权，不改变主交付状态。空目录来自明确拒绝，不能删除同 Hash 的其他任务。
+// 转移临时目录所有权，不改变主交付状态。共享批次目录由目录级统一清理接管；历史单任务目录沿用原清理队列。
 func queueRelayCleanup(j *model.ED2KRelayJob) {
 	a := j.Attempt
 	if a.ExecutorKind != "pool" || a.TempDirCID == "" {
+		return
+	}
+	if a.TempDirGroupID != "" {
+		j.TempDirGroupID = a.TempDirGroupID
+		j.CleanupState, j.CleanupMessage, j.CleanupNextAt = "pending", "等待共享临时目录统一清理", 0
 		return
 	}
 	a.TriedUIDs = nil
@@ -20,13 +25,26 @@ func queueRelayCleanup(j *model.ED2KRelayJob) {
 	j.Attempt.TempDirCID, j.Attempt.TempFileID, j.Attempt.TempPickCode = "", "", ""
 }
 
+// 脱组后共享目录自行清理，任务只保留历史单目录队列的调度状态。
+func detachRelayDirectory(j *model.ED2KRelayJob) {
+	if j.TempDirGroupID == "" && j.Attempt.TempDirGroupID == "" {
+		queueRelayCleanup(j)
+		return
+	}
+	j.TempDirGroupID = ""
+	if len(j.Cleanup) == 0 {
+		j.CleanupState, j.CleanupMessage, j.CleanupNextAt = "none", "", 0
+	}
+}
+
 func (s *ED2KRelayService) cleanupAccount(j *model.ED2KRelayJob) (P115Account, bool) {
 	if len(j.Cleanup) == 0 {
 		return P115Account{}, false
 	}
 	a := j.Cleanup[0]
 	account, ok := s.executor(a)
-	return account, ok && a.ExecutorKind == "pool" && a.ExecutorUID != j.PrimaryUID && a.AttemptSeq > 0 && a.TempDirName == fmt.Sprintf("Cinema115-ed2k-relay-%s-%d", j.ID, a.AttemptSeq) && organizeID(a.TempDirCID) && a.TempDirCID != "0"
+	validName := a.TempDirName == fmt.Sprintf("Cinema115-ed2k-relay-%s-%d", j.ID, a.AttemptSeq) || validShortRelayDirName(a.TempDirName)
+	return account, ok && a.ExecutorKind == "pool" && a.ExecutorUID != j.PrimaryUID && a.AttemptSeq > 0 && validName && organizeID(a.TempDirCID) && a.TempDirCID != "0"
 }
 
 func scheduleRelayCleanup(j *model.ED2KRelayJob) {
@@ -72,6 +90,11 @@ func (m *MemberPlaybackService) RetryPoolCleanup(ctx context.Context, id string,
 			skipped++
 		}
 	}
+	dirRetried, dirErr := s.store.ScheduleRelayDirCleanup(ctx, account.ID, account.UID, "等待重新核对清理")
+	if dirErr != nil {
+		return retried, skipped, dirErr
+	}
+	retried += dirRetried
 	if retried > 0 {
 		s.notify()
 	}
@@ -79,6 +102,19 @@ func (m *MemberPlaybackService) RetryPoolCleanup(ctx context.Context, id string,
 }
 
 func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob) error {
+	if len(j.Cleanup) == 0 && j.TempDirGroupID != "" {
+		d, err := s.store.GetED2KRelayDir(parent, j.TempDirGroupID)
+		if err != nil {
+			return err
+		}
+		if err := s.cleanupSharedDir(parent, &d); err != nil {
+			return err
+		}
+		if updated, err := s.Get(parent, j.ID); err == nil {
+			*j = updated
+		}
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(s.cloud.WithRequestGate(s.members.RelayBackground(parent)), 45*time.Second)
 	defer cancel()
 	defer s.members.PersistPoolCooling()

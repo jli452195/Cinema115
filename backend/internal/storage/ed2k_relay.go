@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"strm115/backend/internal/model"
 )
 
@@ -70,12 +73,12 @@ func (s *Store) BindSTRMRelaySHA1(ctx context.Context, j *model.ED2KRelayJob) er
 }
 
 const relayIdentity = `id,source_module,request_key,resource_key,ed2k_hash,size,name,raw_url,primary_account_id,primary_uid,primary_credential_scope,primary_target_cid,primary_target_path,initial_policy,expected_sha1`
-const relayColumns = relayIdentity + `,status,stage,message,attempts,next_run_at,revision,attempt_json,delivered_file_id,delivered_pick_code,delivered_sha1,delivered_name,delivered_parent_cid,cleanup_state,cleanup_message,cleanup_next_at,cleanup_json,created_at,updated_at`
+const relayColumns = relayIdentity + `,status,stage,message,attempts,next_run_at,revision,attempt_json,delivered_file_id,delivered_pick_code,delivered_sha1,delivered_name,delivered_parent_cid,cleanup_state,cleanup_message,cleanup_next_at,cleanup_json,created_at,updated_at,temp_dir_group_id`
 const relaySelect = `SELECT ` + relayColumns + ` FROM ed2k_relay_jobs `
 
 func scanRelay(row interface{ Scan(...any) error }) (j model.ED2KRelayJob, err error) {
 	var attempt, cleanup string
-	err = row.Scan(&j.ID, &j.SourceModule, &j.RequestKey, &j.ResourceKey, &j.ED2KHash, &j.Size, &j.Name, &j.RawURL, &j.PrimaryAccountID, &j.PrimaryUID, &j.PrimaryCredentialScope, &j.PrimaryTargetCID, &j.PrimaryTargetPath, &j.InitialPolicy, &j.ExpectedSHA1, &j.Status, &j.Stage, &j.Message, &j.Attempts, &j.NextRunAt, &j.Revision, &attempt, &j.DeliveredFileID, &j.DeliveredPickCode, &j.DeliveredSHA1, &j.DeliveredName, &j.DeliveredParentCID, &j.CleanupState, &j.CleanupMessage, &j.CleanupNextAt, &cleanup, &j.CreatedAt, &j.UpdatedAt)
+	err = row.Scan(&j.ID, &j.SourceModule, &j.RequestKey, &j.ResourceKey, &j.ED2KHash, &j.Size, &j.Name, &j.RawURL, &j.PrimaryAccountID, &j.PrimaryUID, &j.PrimaryCredentialScope, &j.PrimaryTargetCID, &j.PrimaryTargetPath, &j.InitialPolicy, &j.ExpectedSHA1, &j.Status, &j.Stage, &j.Message, &j.Attempts, &j.NextRunAt, &j.Revision, &attempt, &j.DeliveredFileID, &j.DeliveredPickCode, &j.DeliveredSHA1, &j.DeliveredName, &j.DeliveredParentCID, &j.CleanupState, &j.CleanupMessage, &j.CleanupNextAt, &cleanup, &j.CreatedAt, &j.UpdatedAt, &j.TempDirGroupID)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -213,7 +216,26 @@ func (s *Store) RelayCleanupCounts(ctx context.Context) (map[RelayCleanupOwner]i
 			counts[owner] = n
 		}
 	}
-	return counts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 合并统计共享临时目录的清理异常计数。
+	dirRows, err := s.db.QueryContext(ctx, `SELECT account_id,uid,COUNT(*) FROM ed2k_relay_dirs WHERE state!='closed' AND cleanup_state='attention' GROUP BY 1,2`)
+	if err != nil {
+		return nil, err
+	}
+	defer dirRows.Close()
+	for dirRows.Next() {
+		var owner RelayCleanupOwner
+		var n int
+		if err := dirRows.Scan(&owner.AccountID, &owner.UID, &n); err != nil {
+			return nil, err
+		}
+		if owner.AccountID != "" && owner.UID != "" {
+			counts[owner] += n
+		}
+	}
+	return counts, dirRows.Err()
 }
 
 // 仅加载重排所需的归属和版本。整条队列解码成功后才允许重排，不能使用部分解码的队首。
@@ -261,10 +283,11 @@ func (s *Store) DueED2KRelayJobs(ctx context.Context, now time.Time, limit int) 
 	return s.listRelay(ctx, `WHERE status IN ('queued','running') AND next_run_at<=? ORDER BY next_run_at,rowid LIMIT ?`, now.UnixMilli(), limit)
 }
 func (s *Store) DueED2KRelayCleanups(ctx context.Context, now time.Time, limit int) ([]model.ED2KRelayJob, error) {
-	return s.listRelay(ctx, `WHERE cleanup_state IN ('pending','attention') AND cleanup_next_at<=? ORDER BY cleanup_next_at,rowid LIMIT ?`, now.UnixMilli(), limit)
+	return s.listRelay(ctx, `WHERE cleanup_state IN ('pending','attention') AND cleanup_json!='[]' AND cleanup_json!='null' AND cleanup_next_at<=? ORDER BY cleanup_next_at,rowid LIMIT ?`, now.UnixMilli(), limit)
 }
 func (s *Store) ListActiveRelayExclusions(ctx context.Context) ([]model.ED2KRelayJob, error) {
-	return s.listRelay(ctx, `WHERE status IN ('running','attention') OR cleanup_state IN ('pending','attention')`)
+	return s.listRelay(ctx, `WHERE status IN ('running','attention') OR cleanup_state IN ('pending','attention')
+		OR (status='cancelled' AND cleanup_state!='done' AND json_extract(attempt_json,'$.tempDirCid')!='')`)
 }
 
 // 只复用经落盘核验的资源映射；同一内容键出现不同 SHA1 时不猜测。
@@ -290,15 +313,24 @@ func (s *Store) SaveED2KRelayJob(ctx context.Context, j model.ED2KRelayJob) (int
 	// 管理员重排不改变交付版本。旧交付快照带回的异常状态不能覆盖已唤醒的队列；
 	// 新入队时状态必为 pending，和交付一起原子提交。清理器另走专用保存入口。
 	const keep = `cleanup_state='pending' AND cleanup_next_at=0 AND :incoming='attention'`
+	groupID := j.TempDirGroupID
+	if groupID == "" {
+		groupID = j.Attempt.TempDirGroupID
+	}
 	result, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET updated_at=?,status=?,stage=?,message=?,attempts=?,next_run_at=?,revision=revision+1,
 		attempt_json=?,delivered_file_id=?,delivered_pick_code=?,delivered_sha1=?,delivered_name=?,delivered_parent_cid=?,
 		cleanup_state=CASE WHEN `+keep+` THEN cleanup_state ELSE :incoming END,
 		cleanup_message=CASE WHEN `+keep+` THEN cleanup_message ELSE ? END,
-		cleanup_next_at=CASE WHEN `+keep+` THEN cleanup_next_at ELSE ? END,cleanup_json=?
+		cleanup_next_at=CASE WHEN `+keep+` THEN cleanup_next_at ELSE ? END,cleanup_json=?,temp_dir_group_id=?
 		WHERE id=? AND revision=? AND (?!='completed' OR expected_sha1='' OR upper(expected_sha1)=upper(?))`,
 		time.Now().UnixMilli(), j.Status, j.Stage, j.Message, j.Attempts, j.NextRunAt, string(attempt), j.DeliveredFileID, j.DeliveredPickCode,
 		j.DeliveredSHA1, j.DeliveredName, j.DeliveredParentCID, sql.Named("incoming", j.CleanupState), j.CleanupMessage, j.CleanupNextAt,
-		string(cleanup), j.ID, j.Revision, j.Status, j.DeliveredSHA1)
+		string(cleanup), groupID, j.ID, j.Revision, j.Status, j.DeliveredSHA1)
+	// 本更新不写请求键，唯一键冲突仅可能来自同资源的运行占位。
+	var dbErr *sqlite.Error
+	if j.Status == "running" && errors.As(err, &dbErr) && dbErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+		return 0, ErrED2KRelayConflict
+	}
 	return relaySaveRevision(result, err, j.Revision)
 }
 

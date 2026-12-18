@@ -42,29 +42,48 @@ type relayCloud interface {
 }
 
 type ED2KRelayService struct {
-	onDone      []func(model.ED2KRelayJob)
-	store       *storage.Store
-	members     *MemberPlaybackService
-	cache       *PlaybackCache
-	drive       relayDrive
-	cloud       relayCloud
-	coordinator *CloudDownloadCoordinator
-	wake        chan struct{}
-	mu          sync.RWMutex
-	exclusions  map[string][]model.ED2KRelayAttempt
+	onDone            []func(model.ED2KRelayJob)
+	store             *storage.Store
+	members           *MemberPlaybackService
+	cache             *PlaybackCache
+	drive             relayDrive
+	cloud             relayCloud
+	coordinator       *CloudDownloadCoordinator
+	wake              chan struct{}
+	mu                sync.RWMutex
+	exclusions        map[string][]model.ED2KRelayAttempt
+	dirExclusions     map[string]model.ED2KRelayDir
+	selectionMu       sync.Mutex
+	cacheMu           sync.Mutex
+	uidLocks          map[string]*sync.Mutex
+	taskCache         map[string]relayTaskSnapshot
+	taskGen           map[string]uint64
+	sharedDirCache    map[string]relayDirListingCache
+	primaryDirCache   map[string]relayDirListingCache
+	primaryLightCache map[string]relayDirListingCache
 }
 
 func NewED2KRelayService(ctx context.Context, db *storage.Store, members *MemberPlaybackService, cache *PlaybackCache, drive *p115.ShareClient, cloud *p115.CloudClient, coord *CloudDownloadCoordinator) (*ED2KRelayService, error) {
 	if db == nil || members == nil || members.Pool == nil || members.accounts == nil || cache == nil || drive == nil || cloud == nil || coord == nil {
 		return nil, errors.New("中转依赖不完整")
 	}
-	s := &ED2KRelayService{store: db, members: members, cache: cache, drive: drive, cloud: cloud, coordinator: coord, wake: make(chan struct{}, 1), exclusions: make(map[string][]model.ED2KRelayAttempt)}
+	s := &ED2KRelayService{
+		store: db, members: members, cache: cache, drive: drive, cloud: cloud, coordinator: coord,
+		wake: make(chan struct{}, 1), exclusions: make(map[string][]model.ED2KRelayAttempt), dirExclusions: make(map[string]model.ED2KRelayDir),
+	}
 	jobs, err := db.ListActiveRelayExclusions(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, j := range jobs {
 		s.track(j)
+	}
+	dirs, err := db.ListActiveED2KRelayDirs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range dirs {
+		s.trackDir(d)
 	}
 	drive.ExcludeRelayFile = s.Excluded
 	cache.excludeRelay = s.Excluded
@@ -76,7 +95,7 @@ func NewED2KRelayService(ctx context.Context, db *storage.Store, members *Member
 // 排除集按真实 UID 隔离。复制快照，避免后台修改清理队列时与播放读并发。
 func (s *ED2KRelayService) track(j model.ED2KRelayJob) {
 	entries := append([]model.ED2KRelayAttempt(nil), j.Cleanup...)
-	if j.Attempt.TempDirCID != "" {
+	if j.Attempt.TempDirCID != "" && !(j.CleanupState == "done" && len(j.Cleanup) == 0) {
 		entries = append(entries, j.Attempt)
 	}
 	s.mu.Lock()
@@ -90,6 +109,11 @@ func (s *ED2KRelayService) track(j model.ED2KRelayJob) {
 func (s *ED2KRelayService) Excluded(uid, id, cid string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	for _, d := range s.dirExclusions {
+		if d.UID == uid && d.DirCID != "" && (cid == d.DirCID || id == d.DirCID) {
+			return true
+		}
+	}
 	for _, group := range s.exclusions {
 		for _, a := range group {
 			if a.ExecutorUID == uid && (cid != "" && (cid == a.TempDirCID || cid == a.ResultID) || id != "" && id == a.TempFileID) {
@@ -199,17 +223,17 @@ func (s *ED2KRelayService) savedRelay(j *model.ED2KRelayJob, revision int64, err
 	return err
 }
 
-// 单进程单调度器。每轮交替推进交付和清理，单个慢请求有期限，退出由主进程等待。
+// 有界并发推进交付与清理，单个慢请求有期限，退出由主进程等待。
 func (s *ED2KRelayService) Run(ctx context.Context) error {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		jobs, err := s.store.DueED2KRelayJobs(ctx, time.Now(), 8)
+		jobs, err := s.store.DueED2KRelayJobs(ctx, time.Now(), 16)
 		if err != nil {
 			return err
 		}
-		for i := range jobs {
-			if err := s.step(ctx, &jobs[i]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+		if len(jobs) > 0 {
+			if err := s.runJobBatch(ctx, jobs); err != nil {
 				return err
 			}
 		}
@@ -218,7 +242,19 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 			return err
 		}
 		for i := range cleanups {
+			if len(cleanups[i].Cleanup) == 0 {
+				continue
+			}
 			if err := s.cleanup(ctx, &cleanups[i]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+				return err
+			}
+		}
+		dirs, err := s.store.DueED2KRelayDirCleanups(ctx, time.Now(), 8)
+		if err != nil {
+			return err
+		}
+		for i := range dirs {
+			if err := s.cleanupSharedDir(ctx, &dirs[i]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
 				return err
 			}
 		}
@@ -230,4 +266,38 @@ func (s *ED2KRelayService) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *ED2KRelayService) runJobBatch(ctx context.Context, jobs []model.ED2KRelayJob) error {
+	if len(jobs) == 1 {
+		if err := s.step(ctx, &jobs[0]); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+			return err
+		}
+		return nil
+	}
+	sem := make(chan struct{}, relayWorkerConcurrency)
+	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
+	for i := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
+		job := jobs[i]
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(j model.ED2KRelayJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := s.step(ctx, &j); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, storage.ErrED2KRelayConflict) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}(job)
+	}
+	wg.Wait()
+	return firstErr
 }

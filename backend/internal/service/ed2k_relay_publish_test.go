@@ -240,9 +240,13 @@ func TestED2KShareRelayMixedPublishAndRecycle(t *testing.T) {
 				if children[i].Attempt.ExecutorKind != []string{"pool", "primary"}[i] {
 					t.Fatal("未触发混合回退", children[i])
 				}
-				if err := s.cleanup(ctx, &children[i]); err != nil || children[i].CleanupState != "done" {
-					t.Fatal("未回收中转目录", err, children[i])
-				}
+			}
+			// 第二项复用首项目录后被拒绝，目录统一清理，回退主号的任务不再持有清理状态。
+			if children[1].CleanupState != "none" || children[1].TempDirGroupID != "" {
+				t.Fatal("回退主号后仍挂在共享目录", children[1])
+			}
+			if err := s.cleanup(ctx, &children[0]); err != nil || children[0].CleanupState != "done" || r.creates != 1 {
+				t.Fatal("未统一回收中转目录", err, children[0])
 			}
 			b = step()
 			if n == 3 {
@@ -262,7 +266,7 @@ func TestED2KShareRelayMixedPublishAndRecycle(t *testing.T) {
 				relayUntil(t, s, &children[2], "completed")
 				b = step()
 			}
-			if b.Status != "completed" || !b.Finished || owner.sent != 1 || !slices.Equal(recycled, []string{"13", "12"}) || r.deleted != 2 || r.removed != 1 || r.posts != 1 || !slices.Equal(r.sent, []string{"2", "2", "123", "123"}[:n+1]) {
+			if b.Status != "completed" || !b.Finished || owner.sent != 1 || !slices.Equal(recycled, []string{"13", "12"}) || r.deleted != 1 || r.removed != 1 || r.posts != 1 || !slices.Equal(r.sent, []string{"2", "2", "123", "123"}[:n+1]) {
 				t.Fatal(b.Status, b.Message, recycled, r.sent, r.deleted, r.removed)
 			}
 			files, err := filepath.Glob(filepath.Join(root, "tv", "*.strm"))

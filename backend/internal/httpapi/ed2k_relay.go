@@ -44,4 +44,17 @@ func RegisterED2KRelay(admin *gin.RouterGroup, s *service.ED2KRelayService) {
 			c.JSON(200, gin.H{"job": s.View(j)})
 		}
 	})
+	g.POST("/:id/dismiss", func(c *gin.Context) {
+		j, err := s.Dismiss(c.Request.Context(), c.Param("id"))
+		switch {
+		case errors.Is(err, storage.ErrNotFound):
+			c.JSON(404, gin.H{"error": "中转任务不存在"})
+		case errors.Is(err, storage.ErrED2KRelayConflict):
+			c.JSON(409, gin.H{"error": "仅待核对状态的中转任务支持忽略"})
+		case err != nil:
+			c.JSON(500, gin.H{"error": "忽略中转任务失败"})
+		default:
+			c.JSON(200, gin.H{"job": s.View(j)})
+		}
+	})
 }

@@ -66,9 +66,10 @@ func (t CloudTask) RedoReady() (ready, known bool) {
 // CloudTaskPage is the normalized task-list response. The raw response is
 // retained because task fields differ between web and SSP endpoints.
 type CloudTaskPage struct {
-	Tasks []CloudTask
-	Total int
-	Raw   json.RawMessage
+	Tasks      []CloudTask
+	Total      int
+	TotalKnown bool
+	Raw        json.RawMessage
 }
 
 // CloudSign contains the short-lived values returned by the cloud-download
@@ -385,19 +386,49 @@ func normalizeTaskHash(value, protocol string) (string, bool) {
 // 仅删除精确匹配的任务记录；不传 flag（等价于 0），所有入口始终保留已下载文件。
 func (c *CloudClient) DeleteTaskKeepFiles(ctx context.Context, cookie, infoHash string) error {
 	infoHash = strings.TrimSpace(infoHash)
-	if len(infoHash) != 32 && len(infoHash) != 40 {
+	if infoHash == "" {
 		return fmt.Errorf("%w：云下载任务 Hash 无效", ErrCloudInput)
 	}
-	if _, err := hex.DecodeString(infoHash); err != nil {
-		return fmt.Errorf("%w：云下载任务 Hash 无效", ErrCloudInput)
+	return c.DeleteTasksKeepFiles(ctx, cookie, []string{infoHash})
+}
+
+// DeleteTasksKeepFiles 批量删除精确匹配的离线任务记录，每批最多 40 条，不传 flag 始终保留已下载文件。
+func (c *CloudClient) DeleteTasksKeepFiles(ctx context.Context, cookie string, infoHashes []string) error {
+	if len(infoHashes) == 0 {
+		return nil
 	}
-	form := url.Values{"ac": {"task_del"}, "hash[0]": {infoHash}}
-	raw, err := c.webRequest(ctx, cookie, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/web/", nil, form)
-	if err != nil {
-		return err
+	const chunkSize = 40
+	seen := make(map[string]struct{}, len(infoHashes))
+	cleaned := make([]string, 0, len(infoHashes))
+	for _, rawHash := range infoHashes {
+		h := strings.TrimSpace(rawHash)
+		if len(h) != 32 && len(h) != 40 {
+			return fmt.Errorf("%w：云下载任务 Hash 无效", ErrCloudInput)
+		}
+		if _, err := hex.DecodeString(h); err != nil {
+			return fmt.Errorf("%w：云下载任务 Hash 无效", ErrCloudInput)
+		}
+		key := strings.ToLower(h)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleaned = append(cleaned, h)
 	}
-	if _, err := unwrapCloudData(raw); err != nil {
-		return err
+	endpoint := strings.TrimRight(c.BaseURL, "/") + "/web/"
+	for start := 0; start < len(cleaned); start += chunkSize {
+		end := min(start+chunkSize, len(cleaned))
+		form := url.Values{"ac": {"task_del"}}
+		for i, h := range cleaned[start:end] {
+			form.Set(fmt.Sprintf("hash[%d]", i), h)
+		}
+		raw, err := c.webRequest(ctx, cookie, http.MethodPost, endpoint, nil, form)
+		if err != nil {
+			return err
+		}
+		if _, err := unwrapCloudData(raw); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -639,7 +670,8 @@ func parseCloudTaskPage(raw json.RawMessage) (CloudTaskPage, error) {
 	var page struct {
 		Tasks []json.RawMessage `json:"tasks"`
 		List  []json.RawMessage `json:"list"`
-		Total int               `json:"count"`
+		Count *int              `json:"count"`
+		Total *int              `json:"total"`
 	}
 	if err := json.Unmarshal(value, &page); err != nil {
 		return CloudTaskPage{}, fmt.Errorf("解析 115 云下载任务列表: %w", err)
@@ -656,7 +688,17 @@ func parseCloudTaskPage(raw json.RawMessage) (CloudTaskPage, error) {
 		}
 		tasks = append(tasks, task)
 	}
-	return CloudTaskPage{Tasks: tasks, Total: page.Total, Raw: raw}, nil
+	result := CloudTaskPage{Tasks: tasks, Raw: raw}
+	// 缺失或互相矛盾的总数不能用来证明列表完整。
+	total := page.Count
+	if total == nil {
+		total = page.Total
+	}
+	if total != nil {
+		result.Total = *total
+		result.TotalKnown = *total >= 0 && (page.Total == nil || *page.Total == *total)
+	}
+	return result, nil
 }
 
 func parseCloudTask(raw json.RawMessage) (CloudTask, error) {

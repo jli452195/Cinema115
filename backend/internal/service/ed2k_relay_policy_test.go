@@ -35,12 +35,16 @@ func TestED2KRelayPoolPolicy(t *testing.T) {
 			r.reject["3"] = p115.ErrCloudListFull
 			j := relayJob(t, s, "test")
 			relayUntil(t, s, &j, tc.status)
-			if !slices.Equal(r.sent, tc.want) || len(j.Cleanup) != len(j.Attempt.TriedUIDs) {
-				t.Fatal("回退或同 UID 重复", r.sent, j)
+			activeDirs, err := s.store.ListActiveED2KRelayDirs(context.Background())
+			if err != nil {
+				t.Fatal(err)
 			}
-			for len(j.Cleanup) > 0 {
-				if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState == "attention" {
-					t.Fatal("拒绝后未清空独立空目录", err)
+			if !slices.Equal(r.sent, tc.want) || len(activeDirs) != len(j.Attempt.TriedUIDs) {
+				t.Fatal("回退或同 UID 重复", r.sent, j, len(activeDirs))
+			}
+			for i := range activeDirs {
+				if err := s.cleanupSharedDir(context.Background(), &activeDirs[i]); err != nil || activeDirs[i].CleanupState == "attention" {
+					t.Fatal("拒绝后未清空独立空目录", err, activeDirs[i])
 				}
 			}
 			if r.removed != 0 || r.deleted != r.creates {
@@ -78,7 +82,11 @@ func TestED2KRelayPolicyChangeBeforeSubmit(t *testing.T) {
 			t.Fatal(err)
 		}
 		relayUntil(t, s, &j, "attention")
-		if len(r.sent) > 0 || len(j.Cleanup) != r.creates {
+		activeDirs, err := s.store.ListActiveED2KRelayDirs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.sent) > 0 || len(activeDirs) != r.creates {
 			t.Fatal("策略变更后仍提交或遗漏空目录")
 		}
 	}

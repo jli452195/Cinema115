@@ -55,11 +55,12 @@ func TestED2KRelayRequestCounts(t *testing.T) {
 			if r.relayDetails != 0 {
 				t.Fatal("交付前重复精查")
 			}
-			if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState != "done" || r.temps != 3 || r.inspections != 3 || r.removed != 1 || r.deleted != 1 {
-				t.Fatal("清理存在重复或缺失请求", err)
+			// 共享目录统一清理：1 次终审读目录 + 1 次批量删任务 + 1 次删目录（省去清理前重复查任务与删任务后重读）。
+			if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState != "done" || r.temps != 2 || r.inspections != 2 || r.removed != 1 || r.deleted != 1 {
+				t.Fatalf("清理存在重复或缺失请求 err=%v state=%s temps=%d insp=%d removed=%d deleted=%d", err, j.CleanupState, r.temps, r.inspections, r.removed, r.deleted)
 			}
-			if tc.missingSHA && r.relayDetails != 2 || !tc.missingSHA && r.relayDetails != 0 {
-				t.Fatal("缺哈希时两次核对均应独立精查", r.relayDetails)
+			if r.relayDetails != 0 {
+				t.Fatal("共享目录核验后不应在清理重复精查", r.relayDetails)
 			}
 		})
 	}
@@ -70,7 +71,7 @@ func TestED2KRelayCachedRequestTotals(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		main, pool int
-	}{{"冷缓存", 7, 12}, {"热缓存", 6, 11}} {
+	}{{"冷缓存", 7, 10}, {"热缓存", 6, 9}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, r := newRelayTest(t)
 			r.pickOnly = true
@@ -111,12 +112,16 @@ func TestED2KRelayPoolRetryDuringDelivery(t *testing.T) {
 	r.reject["2"] = p115.ErrCloudQuotaExhausted
 	j := relayJob(t, s, "concurrent")
 	relayUntil(t, s, &j, "select_account")
-	if err := s.step(ctx, &j); err != nil || len(j.Cleanup) != 1 || j.Status != "running" {
+	if err := s.step(ctx, &j); err != nil || j.Status != "running" {
 		t.Fatal("未保留上一轮目录", err)
 	}
+	dirs, err := s.store.ListActiveED2KRelayDirs(ctx)
+	if err != nil || len(dirs) != 1 {
+		t.Fatal("未保留上一轮共享目录", len(dirs), err)
+	}
 	r.deleteErr = context.DeadlineExceeded
-	if err := s.cleanup(ctx, &j); err != nil || j.CleanupState != "attention" {
-		t.Fatal("未保留异常清理", err)
+	if err := s.cleanupSharedDir(ctx, &dirs[0]); err != nil || dirs[0].CleanupState != "attention" {
+		t.Fatal("未保留异常清理", err, dirs[0])
 	}
 	if n, k, err := s.members.RetryPoolCleanup(ctx, "a", nil); err != nil || n != 1 || k != 0 {
 		t.Fatal("未重排清理", n, k, err)
@@ -124,9 +129,9 @@ func TestED2KRelayPoolRetryDuringDelivery(t *testing.T) {
 	if err := s.advance(ctx, &j, "select_account", "继续交付", 0); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.Get(ctx, j.ID)
-	if err != nil || got.Status != "running" || got.Message != "继续交付" || got.CleanupState != "pending" || got.CleanupNextAt != 0 || got.CleanupMessage != "等待重新核对清理" {
-		t.Fatal("旧交付快照覆盖清理", err)
+	gotDir, err := s.store.GetED2KRelayDir(ctx, dirs[0].ID)
+	if err != nil || gotDir.CleanupState != "pending" || gotDir.CleanupNextAt != 0 || gotDir.CleanupMessage != "等待重新核对清理" {
+		t.Fatal("交付推进覆盖了共享目录清理重排", err, gotDir)
 	}
 }
 
@@ -370,11 +375,14 @@ func TestED2KRelayCleanupRetryScope(t *testing.T) {
 	j := relayJob(t, s, "owner")
 	relayUntil(t, s, &j, "completed")
 	r.deleteErr = errors.New("删除失败")
-	if err := s.cleanup(ctx, &j); err != nil || j.CleanupState != "attention" || !j.Cleanup[0].TaskRemoved {
-		t.Fatal(err)
+	if err := s.cleanup(ctx, &j); err != nil || j.CleanupState != "attention" {
+		t.Fatal(err, j.CleanupState)
 	}
-	a := j.Cleanup[0]
-	old := a.ExecutorRevision + 1
+	d, err := s.store.GetED2KRelayDir(ctx, j.TempDirGroupID)
+	if err != nil || !d.TasksRemoved || d.CleanupState != "attention" {
+		t.Fatal("共享目录异常状态不符", err, d)
+	}
+	old := d.Revision + 1
 	m := s.members
 	if _, _, err := m.RetryPoolCleanup(ctx, "a", &old); !errors.Is(err, ErrAccountChanged) {
 		t.Fatal("版本过期")
@@ -390,17 +398,22 @@ func TestED2KRelayCleanupRetryScope(t *testing.T) {
 		t.Fatal("异常归属错误", err)
 	}
 	before := r.temps
-	if n, k, err := m.RetryPoolCleanup(ctx, "a", &a.ExecutorRevision); err != nil || n != 1 || k != 0 || r.temps != before || r.deleted != 1 {
+	if n, k, err := m.RetryPoolCleanup(ctx, "a", &d.Revision); err != nil || n != 1 || k != 0 || r.temps != before || r.deleted != 1 {
 		t.Fatal("重试应只调度", err)
 	}
+	gotDir, err := s.store.GetED2KRelayDir(ctx, d.ID)
+	if err != nil || gotDir.CleanupState != "pending" || gotDir.CleanupNextAt != 0 {
+		t.Fatal("共享目录未重新排期", err, gotDir)
+	}
 	got, err := s.Get(ctx, j.ID)
-	if err != nil || got.Revision != j.Revision || got.CleanupState != "pending" || got.Status != "completed" || got.DeliveredFileID != j.DeliveredFileID || got.Stage != j.Stage || got.Message != j.Message || got.CleanupNextAt != 0 {
+	if err != nil || got.Revision != j.Revision || got.Status != "completed" || got.DeliveredFileID != j.DeliveredFileID || got.Stage != j.Stage || got.Message != j.Message {
 		t.Fatal("重试改变主交付", err)
 	}
 	r.deleteErr = nil
 	if err := s.cleanup(ctx, &got); err != nil || got.CleanupState != "done" || r.temps != before+1 || r.removed != 1 {
 		t.Fatal("重试未复核或重复删除任务", err)
 	}
+	a := j.Attempt
 	got.Cleanup = []model.ED2KRelayAttempt{a}
 	got.CleanupState = "attention"
 	got.Cleanup[0].ExecutorRevision++
@@ -419,6 +432,14 @@ func TestED2KRelayCleanupSkipsInvalidTail(t *testing.T) {
 	s, r := newRelayTestAt(t, path)
 	good := relayJob(t, s, "good")
 	relayUntil(t, s, &good, "completed")
+	// 构造历史单任务清理队列以验证损坏尾项 JSON 的隔离保护。
+	legacy := good.Attempt
+	legacy.TempDirGroupID = ""
+	good.TempDirGroupID = ""
+	good.Cleanup = []model.ED2KRelayAttempt{legacy}
+	if err := s.save(ctx, &good); err != nil {
+		t.Fatal(err)
+	}
 	r.deleteErr = context.DeadlineExceeded
 	if err := s.cleanup(ctx, &good); err != nil || good.CleanupState != "attention" {
 		t.Fatal(err)
@@ -488,8 +509,8 @@ func TestED2KRelayMissingSHAExactLeaf(t *testing.T) {
 				r.relayDetail.SHA1 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 			default:
 				relayUntil(t, s, &j, "completed")
-				if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState != "done" || r.relayDetails != 3 || r.picks != 0 || r.deleted != 1 {
-					t.Fatal("缺失哈希精查或清理失败", err)
+				if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState != "done" || r.relayDetails != 1 || r.picks != 0 || r.deleted != 1 {
+					t.Fatalf("缺失哈希精查或清理失败 err=%v state=%s relayDetails=%d picks=%d deleted=%d", err, j.CleanupState, r.relayDetails, r.picks, r.deleted)
 				}
 				return
 			}
@@ -508,6 +529,14 @@ func TestED2KRelayRecheckAfterTaskRemoval(t *testing.T) {
 			s, r := newRelayTest(t)
 			j := relayJob(t, s, "external")
 			relayUntil(t, s, &j, "completed")
+			// 验证历史单任务清理在删除任务后复核目录变更的护栏。
+			legacy := j.Attempt
+			legacy.TempDirGroupID = ""
+			j.TempDirGroupID = ""
+			j.Cleanup = []model.ED2KRelayAttempt{legacy}
+			if err := s.save(ctx, &j); err != nil {
+				t.Fatal(err)
+			}
 			cid := j.Cleanup[0].TempDirCID
 			r.afterTaskRemoved = func() {
 				switch tc {

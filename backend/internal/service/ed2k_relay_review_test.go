@@ -66,13 +66,18 @@ func TestED2KRelayDirectoryStrippedSpaces(t *testing.T) {
 				return
 			}
 			relayUntil(t, s, &j, "completed")
-			if j.DeliveredName != name || len(j.Cleanup) != 1 || !j.Cleanup[0].TaskStrippedSpaces || len(r.sent) != 1 {
+			if j.DeliveredName != name || j.TempDirGroupID == "" || !j.Attempt.TaskStrippedSpaces || len(r.sent) != 1 {
 				t.Fatal("未保留原名或目录核验依据")
 			}
 			if tc == "清理前替换" {
 				r.files[cid][0].Name = "other.mkv"
 			}
 			if tc == "清理前任务变更" {
+				// 构造历史单任务清理队列以验证删任务前的任务名核对。
+				legacy := j.Attempt
+				legacy.TempDirGroupID = ""
+				j.TempDirGroupID = ""
+				j.Cleanup = []model.ED2KRelayAttempt{legacy}
 				task.Name = "other.mkv"
 				r.tasks["2"] = task
 			}

@@ -167,6 +167,13 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 	}
 	switch {
 	case j.CleanupState == "attention" && j.Status != "attention" && j.Status != "failed":
+		if j.TempDirGroupID != "" && len(j.Cleanup) == 0 {
+			if err := s.store.ScheduleRelayDirCleanupByID(ctx, j.TempDirGroupID, "等待重新核对清理"); err != nil {
+				return j, err
+			}
+			s.notify()
+			return s.Get(ctx, id)
+		}
 		scheduleRelayCleanup(&j)
 	case j.Status == "attention":
 		if missingRelayDirectory(j) {
@@ -190,7 +197,7 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 			return j, ErrAccountChanged
 		}
 		if relayCanRestart(j) {
-			queueRelayCleanup(&j)
+			detachRelayDirectory(&j)
 			j.Stage, j.Attempt = "instant_check", model.ED2KRelayAttempt{}
 			j.Status = "queued"
 		} else {
@@ -218,6 +225,26 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 	}
 	s.notify()
 	return s.Get(ctx, id)
+}
+
+// Dismiss 允许管理员显式忽略停滞的待核对任务以解除同资源阻塞，绝不自动删除未核验的网盘文件。
+func (s *ED2KRelayService) Dismiss(ctx context.Context, id string) (model.ED2KRelayJob, error) {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return j, err
+	}
+	if j.Status != "attention" {
+		return j, storage.ErrED2KRelayConflict
+	}
+	j.Status = "cancelled"
+	if j.Attempt.TempDirGroupID == "" && j.Attempt.ExecutorKind == "pool" && j.Attempt.TempDirCID != "" &&
+		j.Attempt.TempFileID == "" && j.Attempt.FreshDirectory && j.Attempt.ResultID == "" {
+		queueRelayCleanup(&j)
+	}
+	if err := s.advance(ctx, &j, j.Stage, "已手动忽略待核对任务", 0); err != nil {
+		return j, err
+	}
+	return j, nil
 }
 
 func verifiedRelayDelivery(j model.ED2KRelayJob, source, hash string, size int64, accountID, uid, cid string) bool {

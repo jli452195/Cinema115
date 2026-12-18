@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { IconAlertTriangle, IconChevronLeft, IconChevronRight, IconFolder, IconRefresh, IconRepeat, IconTransfer } from '@tabler/icons-vue'
+import { IconAlertTriangle, IconChevronLeft, IconChevronRight, IconFolder, IconRefresh, IconRepeat, IconTransfer, IconX } from '@tabler/icons-vue'
 import { canRetryRelay, useED2KRelayJobs } from '../composables/useED2KRelayJobs'
 import type { ED2KRelayJob, RelayStatus } from '../types/ed2kRelay'
 import { ed2kSize } from '../utils/ed2kSTRM'
 
 const props = defineProps<{ token: string; latestId?: string; pendingCheckCount: number }>()
 const emit = defineEmits<{ restoreFocus: []; checked: [] }>()
-const { page, hasMore, jobs, loading, loadError, retryErrors, retrying, show, retry } = useED2KRelayJobs(props.token)
+const { page, hasMore, jobs, loading, loadError, actionErrors, busyJobId, activeAction, show, runAction } = useED2KRelayJobs(props.token)
 const latestOnPage = computed(() => jobs.value.some(job => job.id === props.latestId))
 const visible = computed(() => page.value > 1 || jobs.value.length > 0 || loading.value || !!loadError.value || !!props.latestId || props.pendingCheckCount > 0)
 const panel = ref<HTMLElement>()
@@ -18,7 +18,7 @@ const panelHeading = ref<HTMLHeadingElement>()
 const refreshButton = ref<HTMLButtonElement>()
 const previousButton = ref<HTMLButtonElement>()
 const nextButton = ref<HTMLButtonElement>()
-const controlsBusy = computed(() => loading.value || !!retrying.value)
+const controlsBusy = computed(() => loading.value || !!busyJobId.value)
 const previousDisabled = computed(() => controlsBusy.value || page.value === 1)
 const nextDisabled = computed(() => controlsBusy.value || !hasMore.value)
 // 更新前判断焦点归属，避免浏览器将禁用按钮的焦点重置到页面开头。
@@ -37,12 +37,12 @@ function markChecked() {
   panelHeading.value?.focus({ preventScroll: true })
   emit('checked')
 }
-async function retryJob(job: ED2KRelayJob, event: MouseEvent) {
-  if (retrying.value) return
+async function runRowAction(job: ED2KRelayJob, event: MouseEvent, action: 'retry' | 'dismiss') {
+  if (busyJobId.value) return
   const button = event.currentTarget as HTMLButtonElement
   const heading = button.closest('li')?.querySelector('h3')
   const focused = document.activeElement === button
-  await retry(job)
+  await runAction(job, action)
   await nextTick()
   // 仅在操作按钮消失且用户未主动移走焦点时恢复。
   if (focused && !button.isConnected && document.activeElement === document.body) {
@@ -69,8 +69,8 @@ defineExpose({ refreshLatest: () => show() })
       本次提交未显示在当前页，可翻页或刷新核对。
     </p>
     <p v-if="loadError" role="alert" class="mt-3 text-sm">{{ loadError }}</p>
-    <p v-for="[id, issue] in retryErrors" :key="id" role="alert" class="mt-3 text-sm">
-      {{ issue.name }} 核对失败，<span>{{ issue.message }}</span>
+    <p v-for="[id, issue] in actionErrors" :key="id" role="alert" class="mt-3 text-sm">
+      {{ issue.name }} {{ issue.label }}失败，<span>{{ issue.message }}</span>
     </p>
     <ul v-if="jobs.length" class="mt-2" :aria-busy="loading">
       <li v-for="job in jobs" :key="job.id" :aria-current="latestId === job.id ? 'true' : undefined" class="relay-job grid items-center gap-2 py-2.5 text-sm">
@@ -84,17 +84,21 @@ defineExpose({ refreshLatest: () => show() })
           <p class="secondary mt-1 flex items-start gap-1.5 text-xs leading-5">
             <IconFolder class="mt-0.5 shrink-0" :size="15" aria-hidden="true" /><span><span class="sr-only">主账号目标目录</span>{{ job.primaryTargetPath || '目录未记录' }}</span>
           </p>
-          <p v-if="job.status === 'failed' || job.status === 'attention'" :data-status="job.status" class="mt-1 text-xs leading-5">
+          <p v-if="job.status === 'failed' || job.status === 'attention' || (job.status === 'queued' && job.message)" :data-status="job.status" class="mt-1 text-xs leading-5">
             {{ job.message || '请核对原任务后再重试。' }}
           </p>
           <p v-if="job.cleanupState === 'attention'" class="warning mt-1 flex items-start gap-1 text-xs leading-5">
             <IconAlertTriangle class="mt-0.5 shrink-0" :size="15" aria-hidden="true" /><span>临时目录清理需核对{{ job.cleanupMessage ? '，' + job.cleanupMessage : '' }}</span>
           </p>
         </div>
-        <button v-if="canRetryRelay(job)" class="justify-self-end" type="button"
-          :aria-disabled="!!retrying" :aria-busy="retrying === job.id" @click="retryJob(job, $event)">
-          <IconRepeat :size="16" aria-hidden="true" />{{ retrying === job.id ? '核对中…' : '重试 / 核对' }}
-        </button>
+        <div v-if="canRetryRelay(job)" class="flex flex-wrap items-center justify-end gap-2 justify-self-end">
+          <button type="button" :aria-disabled="!!busyJobId" :aria-busy="busyJobId === job.id && activeAction === 'retry'" @click="runRowAction(job, $event, 'retry')">
+            <IconRepeat :size="16" aria-hidden="true" />{{ busyJobId === job.id && activeAction === 'retry' ? '核对中…' : '重试 / 核对' }}
+          </button>
+          <button v-if="job.status === 'attention'" type="button" :aria-disabled="!!busyJobId" :aria-busy="busyJobId === job.id && activeAction === 'dismiss'" @click="runRowAction(job, $event, 'dismiss')">
+            <IconX :size="16" aria-hidden="true" />{{ busyJobId === job.id && activeAction === 'dismiss' ? '忽略中…' : '忽略' }}
+          </button>
+        </div>
       </li>
     </ul>
     <p v-else-if="loading" role="status" class="secondary mt-3 text-sm">正在读取转存记录…</p>
