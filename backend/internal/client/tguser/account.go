@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,7 @@ var ErrBusy = errors.New("Telegram 正在处理另一项操作，请稍后再试
 var ErrConfig = errors.New("请先配置 Telegram API ID 和 API Hash")
 var ErrBotConfig = errors.New("请先在 Telegram 搜索配置中填写资源 Bot")
 var ErrLogin = errors.New("请先在 Telegram 用户账号页面登录并检查连接")
+var ErrLoginExpired = errors.New("登录流程已过期，请重新获取验证码")
 var ErrInput = errors.New("输入格式无效")
 
 type Store interface {
@@ -38,16 +41,21 @@ type Config struct {
 	Bot     string `json:"bot"`
 }
 type View struct {
-	APIID         int    `json:"apiId"`
-	Configured    bool   `json:"configured"`
-	BotConfigured bool   `json:"botConfigured"`
-	HasSession    bool   `json:"hasSession"`
-	Authorized    bool   `json:"authorized"`
-	Name          string `json:"name"`
-	Username      string `json:"username"`
-	AvatarID      string `json:"avatarId,omitempty"`
-	Stage         string `json:"stage"`
-	Bot           string `json:"bot"`
+	APIID          int    `json:"apiId"`
+	Configured     bool   `json:"configured"`
+	BotConfigured  bool   `json:"botConfigured"`
+	HasSession     bool   `json:"hasSession"`
+	Authorized     bool   `json:"authorized"`
+	Name           string `json:"name"`
+	Username       string `json:"username"`
+	AvatarID       string `json:"avatarId,omitempty"`
+	Stage          string `json:"stage"`
+	Bot            string `json:"bot"`
+	MaskedPhone    string `json:"maskedPhone,omitempty"`
+	CodeLength     int    `json:"codeLength,omitempty"`
+	CodeDelivery   string `json:"codeDelivery,omitempty"`
+	ResendAfterSec int    `json:"resendAfterSec,omitempty"`
+	PasswordHint   string `json:"passwordHint,omitempty"`
 }
 type Client struct {
 	configStore, sessionStore       Store
@@ -56,6 +64,7 @@ type Client struct {
 	channelSearchGate               *semaphore.Weighted
 	telegraphGate                   *semaphore.Weighted
 	mu                              sync.Mutex
+	qrStartMu                       sync.Mutex
 	config                          Config
 	channels                        channelSettings
 	channelCatalog                  *channelCatalog
@@ -72,6 +81,10 @@ type Client struct {
 	userID                          int64 // Last verified identity; authorized gates online operations.
 	authorized                      bool
 	name, username, phone, codeHash string
+	codeLength                      int
+	codeDelivery                    string
+	resendAt                        time.Time
+	passwordHint                    string
 	avatar                          avatarPhoto
 	avatarCache                     map[avatarKey]avatarEntry
 	avatarFlights                   map[avatarKey]*avatarFlight
@@ -89,6 +102,11 @@ type Client struct {
 	workerContext                   context.Context
 	stopWorker                      context.CancelFunc
 	workers                         sync.WaitGroup
+	qrID, qrStatus, qrURL, qrError  string
+	qrExpires                       int64
+	qrCancel                        context.CancelFunc
+	qrDone                          chan struct{}
+	qrRunner                        func(context.Context, Config, func(string, time.Time)) error
 	searchTiming                    searchTiming
 	runOperation                    func(context.Context, func(context.Context, *telegram.Client) error) error
 	// ObserveSearch receives summaries only; never credentials or raw Bot messages.
@@ -155,7 +173,77 @@ func (c *Client) viewLocked() View {
 		}
 	}
 	configured := c.config.APIID > 0 && c.config.APIHash != ""
-	return View{APIID: c.config.APIID, Configured: configured, BotConfigured: configured && validBotUsername(c.config.Bot), HasSession: c.sessionStore.Value() != "", Authorized: c.authorized, Name: c.name, Username: c.username, AvatarID: c.avatar.id(), Stage: stage, Bot: c.config.Bot}
+	view := View{APIID: c.config.APIID, Configured: configured, BotConfigured: configured && validBotUsername(c.config.Bot), HasSession: c.sessionStore.Value() != "", Authorized: c.authorized, Name: c.name, Username: c.username, AvatarID: c.avatar.id(), Stage: stage, Bot: c.config.Bot}
+	if (stage == "code" || stage == "password") && c.phone != "" {
+		view.MaskedPhone = maskPhone(c.phone)
+	}
+	if stage == "code" {
+		view.CodeLength = c.codeLength
+		view.CodeDelivery = c.codeDelivery
+		if seconds := int(time.Until(c.resendAt).Seconds() + 0.999); seconds > 0 {
+			view.ResendAfterSec = seconds
+		}
+	}
+	if stage == "password" {
+		view.PasswordHint = c.passwordHint
+	}
+	return view
+}
+
+func maskPhone(phone string) string {
+	if len(phone) <= 6 {
+		return phone[:min(2, len(phone))] + "****" + phone[max(0, len(phone)-2):]
+	}
+	return phone[:3] + "****" + phone[len(phone)-4:]
+}
+
+func codeMetadata(code tg.AuthSentCodeTypeClass) (int, string) {
+	length, delivery := 0, "other"
+	switch value := code.(type) {
+	case *tg.AuthSentCodeTypeApp:
+		length, delivery = value.Length, "app"
+	case *tg.AuthSentCodeTypeSMS:
+		length, delivery = value.Length, "sms"
+	case *tg.AuthSentCodeTypeCall:
+		length, delivery = value.Length, "call"
+	case *tg.AuthSentCodeTypeEmailCode:
+		length, delivery = value.Length, "email"
+	case *tg.AuthSentCodeTypeFragmentSMS:
+		length, delivery = value.Length, "sms"
+	case *tg.AuthSentCodeTypeFirebaseSMS:
+		length, delivery = value.Length, "sms"
+	}
+	if length <= 0 || length > 32 {
+		length = 5
+	}
+	return length, delivery
+}
+
+func resendTimeout(code *tg.AuthSentCode) time.Duration {
+	seconds, ok := code.GetTimeout()
+	if !ok || seconds <= 0 {
+		seconds = 60
+	}
+	if seconds > 300 {
+		seconds = 300
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func cleanPhone(phone string) string {
+	return strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", "\t", "", "\n", "", "\r", "").Replace(phone)
+}
+
+func passwordHint(ctx context.Context, client *telegram.Client) string {
+	info, err := client.API().AccountGetPassword(ctx)
+	if err != nil || info == nil {
+		return ""
+	}
+	runes := []rune(info.Hint)
+	if len(runes) > 120 {
+		runes = runes[:120]
+	}
+	return string(runes)
 }
 
 var hashPattern = regexp.MustCompile(`^[a-fA-F0-9]{32}$`)
@@ -171,6 +259,7 @@ func validBotUsername(value string) bool {
 }
 
 func (c *Client) Save(ctx context.Context, input Config) error {
+	c.stopQRLogin()
 	release, err := c.exclusive(ctx)
 	if err != nil {
 		return err
@@ -271,10 +360,15 @@ func (c *Client) status(ctx context.Context, client *telegram.Client) error {
 	c.codeHash = ""
 	c.phone = ""
 	c.passwordNeeded = false
+	c.codeLength = 0
+	c.codeDelivery = ""
+	c.resendAt = time.Time{}
+	c.passwordHint = ""
 	c.expires = time.Time{}
 	return nil
 }
 func (c *Client) Check(ctx context.Context) error {
+	c.stopQRLogin()
 	release, err := c.read(ctx)
 	if err != nil {
 		return err
@@ -283,6 +377,8 @@ func (c *Client) Check(ctx context.Context) error {
 	return publicError(c.run(ctx, c.status))
 }
 func (c *Client) SendCode(ctx context.Context, phone string) error {
+	c.stopQRLogin()
+	phone = cleanPhone(phone)
 	if !phonePattern.MatchString(phone) {
 		return ErrInput
 	}
@@ -305,11 +401,56 @@ func (c *Client) SendCode(ctx context.Context, phone string) error {
 		}
 		switch code := sent.(type) {
 		case *tg.AuthSentCode:
+			length, delivery := codeMetadata(code.Type)
 			c.mu.Lock()
 			c.phone = phone
 			c.codeHash = code.PhoneCodeHash
 			c.expires = time.Now().Add(10 * time.Minute)
 			c.passwordNeeded = false
+			c.passwordHint = ""
+			c.codeLength = length
+			c.codeDelivery = delivery
+			c.resendAt = time.Now().Add(resendTimeout(code))
+			c.mu.Unlock()
+			return nil
+		case *tg.AuthSentCodeSuccess:
+			return c.status(ctx, client)
+		default:
+			return errors.New("Telegram 要求使用其他登录方式，请在官方客户端确认账号状态")
+		}
+	}))
+}
+func (c *Client) ResendCode(ctx context.Context) error {
+	c.stopQRLogin()
+	release, err := c.exclusive(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	c.stopRelay()
+	c.mu.Lock()
+	phone, hash, expires, resendAt := c.phone, c.codeHash, c.expires, c.resendAt
+	c.mu.Unlock()
+	if phone == "" || hash == "" || time.Now().After(expires) {
+		return ErrLoginExpired
+	}
+	if time.Now().Before(resendAt) {
+		seconds := int(time.Until(resendAt).Seconds()) + 1
+		return errors.New("请 " + strconv.Itoa(seconds) + " 秒后再重新发送验证码")
+	}
+	return publicError(c.run(ctx, func(ctx context.Context, client *telegram.Client) error {
+		result, err := client.API().AuthResendCode(ctx, &tg.AuthResendCodeRequest{PhoneNumber: phone, PhoneCodeHash: hash})
+		if err != nil {
+			return err
+		}
+		switch code := result.(type) {
+		case *tg.AuthSentCode:
+			length, delivery := codeMetadata(code.Type)
+			c.mu.Lock()
+			c.codeHash = code.PhoneCodeHash
+			c.codeLength, c.codeDelivery = length, delivery
+			c.resendAt = time.Now().Add(resendTimeout(code))
+			c.expires = time.Now().Add(10 * time.Minute)
 			c.mu.Unlock()
 			return nil
 		case *tg.AuthSentCodeSuccess:
@@ -320,6 +461,7 @@ func (c *Client) SendCode(ctx context.Context, phone string) error {
 	}))
 }
 func (c *Client) SignIn(ctx context.Context, code, password string) error {
+	c.stopQRLogin()
 	release, err := c.exclusive(ctx)
 	if err != nil {
 		return err
@@ -329,8 +471,8 @@ func (c *Client) SignIn(ctx context.Context, code, password string) error {
 	c.mu.Lock()
 	phone, hash, need, expires := c.phone, c.codeHash, c.passwordNeeded, c.expires
 	c.mu.Unlock()
-	if time.Now().After(expires) || phone == "" {
-		return errors.New("登录流程已过期，请重新获取验证码")
+	if time.Now().After(expires) || (!need && phone == "") {
+		return ErrLoginExpired
 	}
 	return publicError(c.run(ctx, func(ctx context.Context, client *telegram.Client) error {
 		var err error
@@ -345,9 +487,12 @@ func (c *Client) SignIn(ctx context.Context, code, password string) error {
 			}
 			_, err = client.Auth().SignIn(ctx, phone, code, hash)
 		}
-		if errors.Is(err, auth.ErrPasswordAuthNeeded) {
+		if errors.Is(err, auth.ErrPasswordAuthNeeded) || tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+			hint := passwordHint(ctx, client)
 			c.mu.Lock()
 			c.passwordNeeded = true
+			c.passwordHint = hint
+			c.expires = time.Now().Add(10 * time.Minute)
 			c.mu.Unlock()
 			return nil
 		}
@@ -358,6 +503,7 @@ func (c *Client) SignIn(ctx context.Context, code, password string) error {
 	}))
 }
 func (c *Client) Disconnect(ctx context.Context) error {
+	c.stopQRLogin()
 	release, err := c.exclusive(ctx)
 	if err != nil {
 		return err
@@ -388,6 +534,10 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	c.phone = ""
 	c.codeHash = ""
 	c.passwordNeeded = false
+	c.codeLength = 0
+	c.codeDelivery = ""
+	c.resendAt = time.Time{}
+	c.passwordHint = ""
 	c.expires = time.Time{}
 	c.clearSearchLocked()
 	sessionErr := c.sessionStore.Save("")
@@ -414,7 +564,10 @@ func publicError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return errors.New("Telegram 请求超时，请检查网络后重试；搜索请勿立即重复发送")
 	}
-	for code, message := range map[string]string{"PHONE_CODE_INVALID": "验证码不正确", "PHONE_CODE_EXPIRED": "验证码已过期，请重新发送", "PHONE_NUMBER_INVALID": "手机号无效，请使用带国家区号的号码", "API_ID_INVALID": "API ID 或 API Hash 无效", "PHONE_NUMBER_BANNED": "该 Telegram 号码当前不可用", "SESSION_REVOKED": "Telegram 会话已撤销，请重新登录", "AUTH_KEY_UNREGISTERED": "Telegram 会话失效，请重新登录", "FLOOD_WAIT": "Telegram 请求频率受限，请稍后再试"} {
+	if wait, ok := tgerr.AsFloodWait(err); ok && wait > 0 {
+		return fmt.Errorf("Telegram 请求频率受限，请 %d 秒后再试", int(wait.Seconds()+0.999))
+	}
+	for code, message := range map[string]string{"PHONE_CODE_INVALID": "验证码不正确", "PHONE_CODE_EXPIRED": "验证码已过期，请重新发送", "PHONE_NUMBER_INVALID": "手机号无效，请使用带国家区号的号码", "API_ID_INVALID": "API ID 或 API Hash 无效", "PHONE_NUMBER_BANNED": "该 Telegram 号码当前不可用", "SESSION_REVOKED": "Telegram 会话已撤销，请重新登录", "AUTH_KEY_UNREGISTERED": "Telegram 会话失效，请重新登录"} {
 		if tgerr.Is(err, code) {
 			return errors.New(message)
 		}

@@ -58,7 +58,7 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 	group := admin.Group("/telegram-user")
 	if len(sinks) > 0 {
 		actions := make(map[string]string)
-		for path, label := range map[string]string{"config": "保存用户与资源 Bot 配置", "check": "检查用户账号连接", "send-code": "请求登录验证码", "sign-in": "验证用户登录", "disconnect": "退出用户账号"} {
+		for path, label := range map[string]string{"config": "保存用户与资源 Bot 配置", "check": "检查用户账号连接", "send-code": "请求登录验证码", "resend-code": "重新发送登录验证码", "sign-in": "验证用户登录", "disconnect": "退出用户账号", "qr-start": "生成扫码登录二维码"} {
 			actions[group.BasePath()+"/"+path] = label
 		}
 		group.Use(operationLogs(sinks[0], "Telegram", "用户账号", actions))
@@ -100,12 +100,43 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		if errors.Is(err, tguser.ErrInput) {
 			status = 400
 		}
-		if errors.Is(err, tguser.ErrLogin) || errors.Is(err, tguser.ErrConfig) || errors.Is(err, tguser.ErrBotConfig) {
+		if errors.Is(err, tguser.ErrLogin) || errors.Is(err, tguser.ErrLoginExpired) || errors.Is(err, tguser.ErrConfig) || errors.Is(err, tguser.ErrBotConfig) {
 			status = 409
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
 	}
 	group.GET("/config", func(c *gin.Context) { c.JSON(200, account.View()) })
+	group.GET("/qr-status", func(c *gin.Context) { c.JSON(http.StatusOK, account.QRLoginStatus(c.Query("qrId"))) })
+	group.POST("/qr-start", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 40*time.Second)
+		defer cancel()
+		view, err := account.StartQRLogin(ctx)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, view)
+	})
+	group.POST("/qr-cancel", func(c *gin.Context) {
+		var input struct {
+			ID string `json:"qrId"`
+		}
+		if c.ShouldBindJSON(&input) != nil || len(input.ID) > 64 {
+			fail(c, tguser.ErrInput)
+			return
+		}
+		account.CancelQRLogin(input.ID)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	group.POST("/resend-code", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 40*time.Second)
+		defer cancel()
+		if err := account.ResendCode(ctx); err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, account.View())
+	})
 	group.GET("/channels", func(c *gin.Context) { c.JSON(200, account.ChannelConfig()) })
 	group.POST("/channels/list", func(c *gin.Context) {
 		var input struct {

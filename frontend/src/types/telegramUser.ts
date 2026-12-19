@@ -1,4 +1,28 @@
-export interface TelegramUserStatus { apiId: number; configured: boolean; botConfigured: boolean; hasSession: boolean; authorized: boolean; name: string; username: string; avatarId?: string; stage: 'idle' | 'code' | 'password'; bot: string }
+export interface TelegramUserStatus {
+  apiId: number
+  configured: boolean
+  botConfigured: boolean
+  hasSession: boolean
+  authorized: boolean
+  name: string
+  username: string
+  avatarId?: string
+  stage: 'idle' | 'code' | 'password'
+  bot: string
+  maskedPhone?: string
+  codeLength?: number
+  codeDelivery?: 'app' | 'sms' | 'call' | 'email' | 'other'
+  resendAfterSec?: number
+  passwordHint?: string
+}
+export interface TelegramQRLoginStatus {
+  qrId: string
+  status: 'pending' | 'authorized' | 'password' | 'failed' | 'cancelled'
+  url?: string
+  expiresAt?: number
+  error?: string
+  account: TelegramUserStatus
+}
 export interface TelegramChannel { id: string; title: string; username?: string; avatarId?: string }
 export interface TelegramChannelConfig { account: TelegramUserStatus; channels: TelegramChannel[] }
 export interface TelegramChannelPage { channels: TelegramChannel[]; selectionToken: string; nextCursor: string; config?: TelegramChannelConfig }

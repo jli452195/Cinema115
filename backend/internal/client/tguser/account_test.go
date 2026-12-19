@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -91,6 +92,130 @@ func TestAccountConfigAndSession(t *testing.T) {
 	}
 	if publicError(&tgerr.Error{Type: "PHONE_CODE_INVALID"}).Error() != "验证码不正确" {
 		t.Fatal("验证码错误映射失败")
+	}
+}
+
+func TestTelegramLoginMetadataAndResendGuards(t *testing.T) {
+	c := testClient(t)
+	if got := cleanPhone(" +86 (138)-0013 8000 "); got != "+8613800138000" || !phonePattern.MatchString(got) {
+		t.Fatalf("手机号清洗错误：%q", got)
+	}
+	c.phone, c.codeHash, c.expires = "+8613800138000", "secret-hash", time.Now().Add(time.Minute)
+	c.codeLength, c.codeDelivery = 6, "sms"
+	c.resendAt = time.Now().Add(2 * time.Second)
+	c.passwordHint = "家庭宠物名字"
+	c.passwordNeeded = true
+	view := c.View()
+	if view.Stage != "password" || view.MaskedPhone != "+86****8000" || view.PasswordHint != "家庭宠物名字" {
+		t.Fatalf("登录视图元数据缺失：%+v", view)
+	}
+	data, _ := json.Marshal(view)
+	if strings.Contains(string(data), c.phone) || strings.Contains(string(data), c.codeHash) {
+		t.Fatal("登录响应泄漏了明文手机号或验证码哈希")
+	}
+	c.passwordNeeded = false
+	view = c.View()
+	if view.Stage != "code" || view.CodeLength != 6 || view.CodeDelivery != "sms" || view.ResendAfterSec <= 0 {
+		t.Fatalf("验证码元数据缺失：%+v", view)
+	}
+	if err := c.ResendCode(context.Background()); err == nil || !strings.Contains(err.Error(), "秒后") {
+		t.Fatal("未拦截验证码重发冷却", err)
+	}
+	c.resendAt = time.Time{}
+	c.expires = time.Now().Add(-time.Second)
+	if err := c.ResendCode(context.Background()); err == nil || !strings.Contains(err.Error(), "已过期") {
+		t.Fatal("未拒绝过期验证码流程", err)
+	}
+	if _, delivery := codeMetadata(&tg.AuthSentCodeTypeFragmentSMS{Length: 7}); delivery != "sms" {
+		t.Fatal("Fragment SMS 渠道未识别")
+	}
+}
+
+func TestQRLoginLifecycleAndFloodWait(t *testing.T) {
+	c := testClient(t)
+	c.config = Config{APIID: 123, APIHash: strings.Repeat("a", 32)}
+	shown := make(chan string, 2)
+	continueQR := make(chan struct{})
+	c.qrRunner = func(ctx context.Context, _ Config, show func(string, time.Time)) error {
+		show("tg://login?token=first", time.Now().Add(time.Minute))
+		shown <- "first"
+		select {
+		case <-continueQR:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		show("tg://login?token=refreshed", time.Now().Add(time.Minute))
+		shown <- "refreshed"
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-continueQR:
+			c.mu.Lock()
+			c.authorized = true
+			c.mu.Unlock()
+			return nil
+		}
+	}
+	started, err := c.StartQRLogin(context.Background())
+	if err != nil || started.Status != "pending" || !strings.Contains(started.URL, "first") {
+		t.Fatalf("扫码未返回首个二维码：%+v %v", started, err)
+	}
+	<-shown
+	close(continueQR)
+	<-shown
+	deadline := time.Now().Add(time.Second)
+	for c.QRLoginStatus(started.ID).Status == "pending" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := c.QRLoginStatus(started.ID); got.Status != "authorized" || got.URL != "" {
+		t.Fatalf("扫码登录没有完成：%+v", got)
+	}
+	if got := c.QRLoginStatus("unknown"); got.Status != "cancelled" {
+		t.Fatalf("未知扫码编号状态错误：%+v", got)
+	}
+	c.passwordNeeded, c.phone, c.expires = true, "", time.Now().Add(time.Minute)
+	c.runOperation = func(context.Context, func(context.Context, *telegram.Client) error) error {
+		return errors.New("simulated password attempt")
+	}
+	if err := c.SignIn(context.Background(), "", "password"); errors.Is(err, ErrLoginExpired) {
+		t.Fatal("扫码触发的二步验证被手机号检查拒绝")
+	}
+	if got := publicError(tgerr.New(420, "FLOOD_WAIT_17")).Error(); got != "Telegram 请求频率受限，请 17 秒后再试" {
+		t.Fatalf("FLOOD_WAIT 秒数提示错误：%s", got)
+	}
+}
+
+func TestQRLoginCancel(t *testing.T) {
+	c := testClient(t)
+	c.config = Config{APIID: 123, APIHash: strings.Repeat("a", 32)}
+	c.qrRunner = func(ctx context.Context, _ Config, show func(string, time.Time)) error {
+		show("tg://login?token=temporary", time.Now().Add(time.Minute))
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	started, err := c.StartQRLogin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.CancelQRLogin(started.ID)
+	if got := c.QRLoginStatus(started.ID); got.Status != "cancelled" || got.URL != "" {
+		t.Fatalf("扫码取消未清理 token：%+v", got)
+	}
+}
+
+func TestQRLoginPasswordStageCarriesHint(t *testing.T) {
+	c := testClient(t)
+	c.config = Config{APIID: 123, APIHash: strings.Repeat("a", 32)}
+	c.qrRunner = func(context.Context, Config, func(string, time.Time)) error {
+		c.mu.Lock()
+		c.passwordNeeded, c.passwordHint = true, "hint from Telegram"
+		c.expires = time.Now().Add(10 * time.Minute)
+		c.mu.Unlock()
+		return errQRPasswordNeeded
+	}
+	started, err := c.StartQRLogin(context.Background())
+	if err != nil || started.Status != "password" || started.Account.Stage != "password" || started.Account.PasswordHint != "hint from Telegram" {
+		t.Fatalf("扫码二步验证阶段缺少官方 Hint：%+v %v", started, err)
 	}
 }
 

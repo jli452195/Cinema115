@@ -57,6 +57,7 @@ func (c *Client) Close() {
 	c.closed = true
 	c.stopWorker()
 	c.mu.Unlock()
+	c.stopQRLogin()
 	c.stopRelay()
 	c.workers.Wait()
 }

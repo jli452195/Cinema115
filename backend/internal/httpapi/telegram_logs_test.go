@@ -25,6 +25,7 @@ func TestTelegramOperationLogsExcludeCredentialsAndReads(t *testing.T) {
 		{"POST", "send-code", `{"phone":"private-phone"}`},
 		{"POST", "sign-in", `{"code":"private-code","password":"private-password"}`},
 		{"GET", "config", ""},
+		{"GET", "qr-status?qrId=private-qr", ""},
 	} {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(request.method, "/api/admin/telegram-user/"+request.path, strings.NewReader(request.body))
@@ -45,7 +46,7 @@ func TestTelegramOperationLogsExcludeCredentialsAndReads(t *testing.T) {
 			t.Fatal("日志来源不正确")
 		}
 	}
-	if len(logs.Snapshot("INFO", "Telegram")) != 1 || len(logs.Snapshot("WARNING", "Telegram")) != 1 || len(logs.Snapshot("ERROR", "Telegram")) != 1 {
+	if len(logs.Snapshot("INFO", "Telegram")) != 1 || len(logs.Snapshot("WARNING", "Telegram")) != 2 || len(logs.Snapshot("ERROR", "Telegram")) != 0 {
 		t.Fatal("等级划分不正确")
 	}
 }

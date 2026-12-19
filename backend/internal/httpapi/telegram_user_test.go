@@ -88,6 +88,35 @@ func TestTelegramUserAdminAndConfig(t *testing.T) {
 	}
 }
 
+func TestTelegramUserQRAndResendRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	account, err := tguser.New(&userTestStore{}, &userTestStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	RegisterTelegramUser(r.Group("/api/admin"), account, &telegramSearchReader{})
+	cases := []struct {
+		method, path, body string
+		status             int
+		contains           string
+	}{
+		{"POST", "/api/admin/telegram-user/resend-code", `{}`, 409, "登录流程已过期"},
+		{"POST", "/api/admin/telegram-user/qr-start", `{}`, 409, "API ID"},
+		{"GET", "/api/admin/telegram-user/qr-status?qrId=missing", "", 200, `"status":"cancelled"`},
+		{"POST", "/api/admin/telegram-user/qr-cancel", `{"qrId":"missing"}`, 200, `"ok":true`},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.contains) {
+			t.Fatalf("%s %s: status=%d body=%s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestTelegramUserSearchStreamReturnsEventErrors(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
