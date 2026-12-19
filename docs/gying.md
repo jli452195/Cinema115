@@ -28,7 +28,7 @@
 
 影视条目筛选使用海报卡片，标题及年份叠放在底部，默认选择全部条目；点击卡片仅筛选已加载资源，不重新请求搜索或详情。无封面、封面失败时使用占位卡片，不影响分类与转存。
 
-封面根据搜索已有的类型及编号生成 `/api/gying/image/{type}/{id}.webp`，无需额外读取详情页。浏览器只请求 NAS 同源地址，NAS 从固定源 `https://s.tutu.pm/img/{type}/{id}/256.webp` 按需下载，不携带观影 Cookie、Authorization 或 Referer，不允许任意 URL 或重定向。图片使用独立的 `DATA_DIR/gying-images` 缓存，目标容量 200 MiB、下载并发 2，沿用公共缓存的 7 天新鲜期、过期后台更新、90 天保留清理及浏览器 1 天缓存；容量通过后台清理控制，并非瞬时硬上限。图片内容和大小经过检查，失败短期缓存，不触发观影重新登录。NAS 必须能访问图片源，网络代理遵循后端 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量。
+封面根据搜索已有的类型及编号生成 `/api/gying/image/{type}/{id}.webp`，无需额外读取详情页。浏览器只请求 NAS 同源地址，NAS 从固定源 `https://img.1234cdn.com/img/{type}/{id}/256.webp` 按需下载，不携带观影 Cookie、Authorization 或 Referer，不允许任意 URL 或重定向。图片使用独立的 `DATA_DIR/gying-images` 缓存，目标容量 200 MiB、下载并发 2，沿用公共缓存的 7 天新鲜期、过期后台更新、90 天保留清理及浏览器 1 天缓存；容量通过后台清理控制，并非瞬时硬上限。图片内容和大小经过检查，失败短期缓存，不触发观影重新登录。NAS 必须能访问图片源，网络代理遵循后端 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量。
 
 TMDB 详情缓存键包含结构版本。IMDb 字段加入后，旧详情缓存不会继续向观影搜索返回空编号；首次读取对应页面时会重新取得详情并写入新版本缓存。
 

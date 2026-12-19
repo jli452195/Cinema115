@@ -58,7 +58,7 @@ func TestGyingCachePersistsWithoutCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cache.baseURL != "https://s.tutu.pm" || cache.maxBytes != 200<<20 || cap(cache.downloads) != 2 {
+		if cache.baseURL != "https://img.1234cdn.com" || cache.maxBytes != 200<<20 || cap(cache.downloads) != 2 {
 			t.Fatal("观影缓存配置错误")
 		}
 		cache.baseURL = server.URL

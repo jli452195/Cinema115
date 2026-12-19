@@ -15,7 +15,7 @@ func NewGying(root string) (*Cache, error) {
 		return nil, err
 	}
 	cache.gying = true
-	cache.baseURL = "https://s.tutu.pm"
+	cache.baseURL = "https://img.1234cdn.com"
 	cache.http.Transport = netproxy.Transport("gying")
 	cache.downloads = make(chan struct{}, 2)
 	return cache, nil
