@@ -6,13 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
 
 func TestAlternativeNamesAndClassificationFacts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("append_to_response") == "alternative_titles,translations" {
-			w.Write([]byte(`{"id":42,"alternative_titles":{"titles":[{"title":"别名一"}],"results":[{"title":"别名二"}]},"translations":{"translations":[{"data":{"name":"Translated name","title":"Translated title"}}]}}`))
+			w.Write([]byte(`{"id":42,"alternative_titles":{"titles":[{"title":" 别名一 "},{"title":" "}],"results":[{"title":"别名一"},{"title":"别名二"}]},"translations":{"translations":[` +
+				strings.Repeat(`{"data":{"name":"别名二","title":" "}},`, 55) +
+				`{"data":{"name":"Translated name","title":"Translated title"}},{"iso_3166_1":"TW","data":{"name":" 賈斯汀 "}}]}}`))
 			return
 		}
 		w.Write([]byte(`{"id":42,"name":"作品","original_language":"ja","origin_country":["JP"],"genres":[{"id":16,"name":"Animation"}]}`))
@@ -24,10 +27,8 @@ func TestAlternativeNamesAndClassificationFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"别名一", "别名二", "Translated name", "Translated title"} {
-		if !slices.Contains(names, want) {
-			t.Fatal("missing alias", want, names)
-		}
+	if !slices.Equal(names, []string{"别名一", "别名二", "Translated name", "Translated title", "賈斯汀"}) {
+		t.Fatalf("别名和译名应去空、去重并保留顺序: %q", names)
 	}
 	detail, err := c.Details(context.Background(), "tv", 42)
 	if err != nil || detail.OriginalLanguage != "ja" || !slices.Equal(detail.OriginCountryCodes, []string{"JP"}) {

@@ -91,6 +91,9 @@ func identityChineseTitle(title string) bool {
 }
 
 func identityEnglishTitle(title string, bracketed bool) bool {
+	if len(title) > 200 {
+		return false
+	}
 	letters, words := 0, 0
 	inWord := false
 	for _, r := range title {
@@ -109,6 +112,17 @@ func identityEnglishTitle(title string, bracketed bool) bool {
 			return false
 		}
 	}
-	// 仅中文名有独立括号时允许单个纯英文词，普通混排仍需两个词。
-	return (words >= 2 || bracketed && letters == len(title)) && letters >= 5 && len(title) <= 200
+	if words >= 2 || bracketed && letters == len(title) {
+		return letters >= 5
+	}
+	// 点号或下划线后的单词必须是纯英文片名，排除缩写和发布修饰词。
+	if words != 1 || letters != len(title) || letters < 4 || title == strings.ToUpper(title) {
+		return false
+	}
+	switch strings.ToLower(title) {
+	case "complete", "special", "specials", "uncut", "extended", "unrated", "remastered", "proper",
+		"repack", "final", "edition", "version", "bonus", "extras", "sample", "preview":
+		return false
+	}
+	return true
 }

@@ -115,6 +115,9 @@ func TestParseIdentityBilingualCompleteTitles(t *testing.T) {
 		file, chinese, english, year string
 		season                       int
 	}{
+		{"霹雳火.Thunderbolt (1995).strm", "霹雳火", "Thunderbolt", "1995", 1},
+		{"星际穿越.Interstellar (2014).mkv", "星际穿越", "Interstellar", "2014", 1},
+		{"沙丘_Dune (2021).mkv", "沙丘", "Dune", "2021", 1},
 		{"U探泰拉.U.Takes.Terra.2025.S01E07.strm", "U探泰拉", "U Takes Terra", "2025", 1},
 		{"AI奇遇记.An.AI.Adventure.S01E02.mkv", "AI奇遇记", "An AI Adventure", "", 1},
 		{"你好，星期六.Hello.Saturday.2022.S05E24.2160p.WEB-DL.SDR.HEVC.AAC2.0.strm", "你好，星期六", "Hello Saturday", "2022", 5},
@@ -157,7 +160,8 @@ func TestParseIdentityBilingualDoesNotInventFragments(t *testing.T) {
 		"GROUP作品.Some.Title.S01E01.strm",
 		"新世纪 EVA Final.S01E01.mkv",
 		"中国式.AI.S01E01.mkv",
-		"你好.Hello.S01E01.mkv",
+		"你好.Complete.S01E01.mkv",
+		"你好.IMAX.S01E01.mkv",
 		"你好.Didn't.S01E01.mkv",
 		"你好，星期六.Hello.Saturday.特别篇.S00E01.mkv",
 		"[你的名字我的姓氏].Once.Given/Never.Forgotten.2021.S01E40.strm",
@@ -171,7 +175,7 @@ func TestParseIdentityBilingualDoesNotInventFragments(t *testing.T) {
 			}
 		})
 	}
-	got := ParseIdentity("你好.Hello.S01E01.mkv")
+	got := ParseIdentity("你好.Complete.S01E01.mkv")
 	body, err := json.Marshal(got)
 	if err != nil {
 		t.Fatal(err)

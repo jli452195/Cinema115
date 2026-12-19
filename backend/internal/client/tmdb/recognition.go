@@ -4,9 +4,10 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
-// AlternativeNames is only used when recognition needs alias verification.
+// AlternativeNames 仅在识别需要核对别名时查询。
 func (c *Client) AlternativeNames(ctx context.Context, kind string, id int) ([]string, error) {
 	if !validKind(kind) || id < 1 {
 		return nil, ErrInput
@@ -37,14 +38,23 @@ func (c *Client) AlternativeNames(ctx context.Context, kind string, id int) ([]s
 		return nil, ErrInput
 	}
 	names := make([]string, 0, len(raw.Alternative.Titles)+len(raw.Alternative.Results)+len(raw.Translations.Items))
+	seen := make(map[string]bool, cap(names))
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
 	for _, item := range raw.Alternative.Titles {
-		names = append(names, item.Title)
+		add(item.Title)
 	}
 	for _, item := range raw.Alternative.Results {
-		names = append(names, item.Title)
+		add(item.Title)
 	}
 	for _, item := range raw.Translations.Items {
-		names = append(names, item.Data.Name, item.Data.Title)
+		add(item.Data.Name)
+		add(item.Data.Title)
 	}
 	return names, nil
 }

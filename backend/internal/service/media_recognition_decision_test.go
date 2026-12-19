@@ -301,7 +301,7 @@ func TestMediaRecognitionUntypedIDFallback(t *testing.T) {
 	other := tv
 	other.Title = "另一部作品"
 	wrongYear := movie
-	wrongYear.Date = "2025-01-01"
+	wrongYear.Date = "2024-01-01"
 	for _, tc := range []struct {
 		name           string
 		details        []tmdb.Item

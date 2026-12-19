@@ -140,6 +140,59 @@ func TestMediaRecognitionSeasonYearBudget(t *testing.T) {
 	}
 }
 
+func TestMediaRecognitionUntypedMovieYear(t *testing.T) {
+	for _, tc := range []struct {
+		source     string
+		match      bool
+		aliasCalls int
+	}{
+		{"霹雳火 (1985) {tmdb-10348}/霹雳火 (1985).strm", false, 0},
+		{"火烧岛 (1989) {tmdb-18767}/火烧岛 (1989).strm", false, 1},
+		{"火烧岛 (1990) {tmdb-18767}/火烧岛 (1990).strm", true, 1},
+		{"火烧岛 (1992) {tmdb-18767}/火烧岛 (1992).strm", true, 1},
+		{"火烧岛 (1990).strm", false, 0},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			identity := mediaRegressionRun(tc.source).Groups[0].Identity
+			f := newMediaRegressionMetadata()
+			got, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+			if err != nil || (got != nil) != tc.match || got != nil && (got.Detail.Kind != "movie" || got.Detail.ID != 18767 || decision.ResultCode != "TMDB_ID") {
+				t.Fatalf("只有未定型电影标识允许相邻年份: %+v %+v %v", got, decision, err)
+			}
+			if f.aliasCalls != tc.aliasCalls {
+				t.Fatalf("仅同标识异名剧集需要补查别名: got=%d want=%d", f.aliasCalls, tc.aliasCalls)
+			}
+		})
+	}
+}
+
+func TestMediaRecognitionUntypedMovieAlias(t *testing.T) {
+	f := newMediaDecisionMetadata(tmdb.Item{ID: 18767, Kind: "movie", Title: "Island of Fire", Date: "1991-03-28"})
+	f.items = nil
+	f.aliases["movie:18767"] = []string{"火燒島"}
+	identity := mediafacts.Identity{Name: "火烧岛", Year: "1990", TMDBID: 18767}
+	got, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+	if err != nil || got == nil || got.Detail.ID != 18767 || decision.ResultCode != "TMDB_ID" || f.aliasCalls != 1 {
+		t.Fatalf("未定型标识应按别名核对片名: %+v %+v %v aliases=%d", got, decision, err, f.aliasCalls)
+	}
+}
+
+func TestMediaRecognitionYearMatchedAliasBeyondTopThree(t *testing.T) {
+	f := newMediaRegressionMetadata()
+	for i := range f.works {
+		work := &f.works[i]
+		if work.detail.ID == 343253 {
+			// 模拟旧缓存中有效译名前的大量空白和重复项。
+			work.aliases = append(strings.Split(strings.Repeat("TIMBERLAKE, ,", 30), ","), work.aliases...)
+		}
+	}
+	identity := mediafacts.ParseIdentity("贾斯汀 (2026) - S01E03.strm")
+	got, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+	if err != nil || got == nil || got.Detail.ID != 343253 || decision.ResultCode != "ALIAS_EXACT" || f.aliasCalls != 1 {
+		t.Fatalf("应优先核对第 4 位同年剧集的繁中译名: %+v %+v %v aliases=%d", got, decision, err, f.aliasCalls)
+	}
+}
+
 func TestMediaRecognitionYearRejectsWrongFirstCandidate(t *testing.T) {
 	wrong := tmdb.Item{ID: 48936, Kind: "tv", Title: "Wonderland", Date: "2013-08-21"}
 	right := tmdb.Item{ID: 126398, Kind: "tv", Title: "五十公里桃花坞", OriginalTitle: "Wonderland", Date: "2021-05-23"}

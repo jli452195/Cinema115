@@ -85,6 +85,13 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 	champ.EpisodeCount, champ.Seasons[0].EpisodeCount = 38, 38
 	return &mediaRegressionMetadata{works: []mediaRegressionWork{
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 18707, Kind: "movie", Title: "夏日福星", OriginalTitle: "夏日福星", Date: "1985-08-15"}}, aliases: []string{"Twinkle, Twinkle, Lucky Stars"}},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 10348, Kind: "movie", Title: "霹雳火", OriginalTitle: "霹靂火", Date: "1995-08-05"}}, aliases: []string{"Thunderbolt"}},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 18767, Kind: "movie", Title: "火烧岛", OriginalTitle: "火燒島", Date: "1991-03-28"}}},
+		{detail: tv(18767, "John's Not Mad", "John's Not Mad", "1989-03-15", 1)},
+		{detail: tv(1, "贾斯汀的冒险", "", "2012-01-01", 1), queries: []string{"贾斯汀"}},
+		{detail: tv(2, "贾斯汀的世界", "", "2016-01-01", 1), queries: []string{"贾斯汀"}},
+		{detail: tv(3, "贾斯汀秀", "", "2020-01-01", 1), queries: []string{"贾斯汀"}},
+		{detail: tv(343253, "TIMBERLAKE", "TIMBERLAKE", "2026-12-10", 1), aliases: []string{"賈斯汀"}},
 		{detail: weaver, aliases: []string{"A Weaver on the Horizon"}},
 		{detail: champ, aliases: []string{"Horizon True Heart", "爸爸再爱我一次"}},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 30547, Kind: "movie", Title: "舐犊情深", OriginalTitle: "The Champ", Date: "1979-04-04"}}},

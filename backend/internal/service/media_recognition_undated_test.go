@@ -155,6 +155,9 @@ func TestMediaRecognitionUndatedWeakHintsAndTruncation(t *testing.T) {
 			f := newMediaDecisionMetadata(tmdb.Item{ID: 1, Kind: "movie", Title: "Original A"}, tmdb.Item{ID: 2, Kind: "movie", Title: "Original B"})
 			if truncated == "别名数量" {
 				f.aliases["movie:2"] = make([]string, 51)
+				for i := 0; i < 50; i++ {
+					f.aliases["movie:2"][i] = "Alias " + strconv.Itoa(i)
+				}
 				f.aliases["movie:2"][50] = "Shared Alias"
 			} else {
 				f.aliases["movie:2"] = []string{"Shared Alias" + strings.Repeat("!", 201)}

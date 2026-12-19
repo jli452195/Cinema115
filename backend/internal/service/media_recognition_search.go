@@ -15,6 +15,7 @@ import (
 // 搜索索引未命中时，电影和剧集的 ID 可能重号。仅在一侧详情精确印证片名和声明时回退。
 func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity mediafacts.Identity) (*mediaRecognition, MediaRecognitionDecision, error) {
 	var match *mediaRecognition
+	title := mediaRecognitionTitle(identity)
 	decision := MediaRecognitionDecision{ResultCode: "NO_CANDIDATE", Message: "明确的 TMDB ID 未找到对应作品"}
 	for _, kind := range []string{"movie", "tv"} {
 		detail, err := s.detail(ctx, kind, identity.TMDBID)
@@ -31,12 +32,23 @@ func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity me
 		if code, _ := mediaRecognitionContentType(identity.ContentType, detail); code != "" {
 			continue
 		}
-		names := []string{detail.Title, detail.OriginalTitle}
-		if !mediaExactName(mediaRecognitionTitle(identity), names) {
-			continue
+		if kind == "movie" && identity.Year != "" {
+			declared, err := strconv.Atoi(identity.Year)
+			released, dateErr := strconv.Atoi(mediaRecognitionYear(detail.Date))
+			if err != nil || dateErr != nil || released < declared-1 || released > declared+1 {
+				continue
+			}
 		}
-		if kind == "movie" && identity.Year != "" && mediaRecognitionYear(detail.Date) != identity.Year {
-			continue
+		names := []string{detail.Title, detail.OriginalTitle}
+		if !mediaExactName(title, names) {
+			aliases, err := s.alternativeNames(ctx, &mediaRecognitionObservation{item: detail.Item})
+			if err != nil {
+				return nil, decision, fmt.Errorf("核对未指定类型的 TMDB ID 别名: %w", err)
+			}
+			if !mediaExactName(title, aliases) {
+				continue
+			}
+			names = append(names, aliases...)
 		}
 		season, ok, err := s.season(ctx, identity, detail, names, identity.Year)
 		if err != nil {
@@ -56,7 +68,24 @@ func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity me
 	return match, decision, nil
 }
 
+func (o *mediaRecognitionObservation) matchesYear() bool {
+	year := o.query.identity.Year
+	return year != "" && strings.HasPrefix(o.item.Date, year)
+}
+
 func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*mediaRecognitionObservation, mode string) (*mediaRecognition, error) {
+	if mode == "alias" {
+		// 先把别名查询额度留给同年候选，保持同组顺序和后续模糊匹配的原始顺序。
+		ordered := make([]*mediaRecognitionObservation, 0, len(observations))
+		for _, sameYear := range []bool{true, false} {
+			for _, observation := range observations {
+				if observation.matchesYear() == sameYear {
+					ordered = append(ordered, observation)
+				}
+			}
+		}
+		observations = ordered
+	}
 	for _, observation := range observations {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -70,6 +99,9 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		}
 		names := []string{item.Title, item.OriginalTitle}
 		if mode == "alias" {
+			if year := mediaRecognitionYear(item.Date); item.Kind == "movie" && identity.Year != "" && year != "" && year != identity.Year {
+				continue
+			}
 			aliases, err := s.alternativeNames(ctx, observation)
 			if err != nil {
 				s.queryError = fmt.Errorf("查询作品别名: %w", err)
@@ -233,7 +265,7 @@ func (s *mediaRecognitionSearch) alternativeNames(ctx context.Context, observati
 	source, ok := s.source.(interface {
 		AlternativeNames(context.Context, string, int) ([]string, error)
 	})
-	if !ok || observation.rank > 3 {
+	if !ok || observation.rank > 3 && !observation.matchesYear() {
 		return nil, nil
 	}
 	if s.aliasCalls >= mediaRecognitionAliasLimit {
@@ -242,19 +274,21 @@ func (s *mediaRecognitionSearch) alternativeNames(ctx context.Context, observati
 	s.aliasCalls++
 	names, err := source.AlternativeNames(ctx, observation.item.Kind, observation.item.ID)
 	// 别名只保留本次比较所需的有界文本，外部返回不能使任务快照无限增长。
-	if len(names) > 50 {
-		names = names[:50]
-	}
-	bounded := make([]string, 0, len(names))
+	bounded := make([]string, 0, min(len(names), 50))
+	seen := make(map[string]bool, cap(bounded))
 	for _, name := range names {
-		if len([]rune(name)) > 200 {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] || len([]rune(name)) > 200 {
 			continue
 		}
+		seen[name] = true
 		bounded = append(bounded, name)
+		if len(bounded) == 50 {
+			break
+		}
 	}
-	names = bounded
-	s.aliases[key], s.aliasErrors[key] = names, err
-	return names, err
+	s.aliases[key], s.aliasErrors[key] = bounded, err
+	return bounded, err
 }
 
 func mediaRecognitionSimilarity(name string, names []string) float64 {
