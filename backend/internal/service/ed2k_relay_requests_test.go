@@ -307,7 +307,7 @@ func TestED2KRelayReceiptRecovery(t *testing.T) {
 
 func TestED2KRelayFreshDirectoryAndQuota(t *testing.T) {
 	ctx := context.Background()
-	for _, tc := range []string{"恢复目录被占用", "同名拒绝", "响应不明", "余额耗尽", "缓存过期", "清空再登录"} {
+	for _, tc := range []string{"恢复目录被占用", "同名拒绝", "响应不明", "余额耗尽", "正余额常驻", "清空再登录"} {
 		t.Run(tc, func(t *testing.T) {
 			s, r := newRelayTest(t)
 			p := s.members.Pool
@@ -317,14 +317,14 @@ func TestED2KRelayFreshDirectoryAndQuota(t *testing.T) {
 			p.recordRelayQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 2}, time.Time{})
 			j := relayJob(t, s, "cache")
 			switch tc {
-			case "缓存过期":
+			case "正余额常驻":
 				now = now.Add(29 * time.Minute)
 				if !s.members.AccountOptions()[0].ED2KRelayQuota.Known {
 					t.Fatal("缓存提前失效")
 				}
-				now = now.Add(time.Minute)
-				if s.members.AccountOptions()[0].ED2KRelayQuota.Known {
-					t.Fatal("过期配额仍有效")
+				now = now.Add(48 * time.Hour)
+				if q := s.members.AccountOptions()[0].ED2KRelayQuota; !q.Known || q.Surplus != 2 {
+					t.Fatal("正余额随时间失效")
 				}
 				return
 			case "清空再登录":
@@ -366,6 +366,183 @@ func TestED2KRelayFreshDirectoryAndQuota(t *testing.T) {
 				t.Fatal("配额缓存异常", q.Surplus)
 			}
 		})
+	}
+}
+
+func TestED2KRelayQuotaRestart(t *testing.T) {
+	ctx := context.Background()
+	s, r := newRelayTest(t)
+	dir := t.TempDir()
+	accounts, err := OpenP115AccountsSQLite(ctx, s.store, dir, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := s.members.accounts.copy()
+	for i := range doc.Accounts {
+		doc.Accounts[i].Name = doc.Accounts[i].ID
+		doc.Accounts[i].Ownership = "admin"
+	}
+	if err := accounts.commit(doc); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour).UnixMilli()
+	for _, a := range doc.Accounts[:2] {
+		if err := accounts.SaveOfflineQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 8, Total: 10}, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopen := func() {
+		t.Helper()
+		reloaded, err := OpenP115AccountsSQLite(ctx, s.store, dir, "test-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool, err := NewDynamicPool(ctx, s.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.members.Pool, s.members.accounts, s.cache.accounts = pool, reloaded, reloaded
+	}
+	reopen()
+	main, _ := s.members.accounts.Primary("main")
+	q := s.members.AccountOptions()[0].ED2KRelayQuota
+	if !main.Summary.OfflineQuotaKnown || main.Summary.OfflineQuotaSurplus != 8 || !q.Known || q.Surplus != 8 || q.Total != 10 || q.CheckedAt != old {
+		t.Fatal("重启后丢失正余额", main.Summary, q)
+	}
+	j := relayJob(t, s, "restart-quota")
+	relayUntil(t, s, &j, "relay_wait")
+	reopen()
+	if q := s.members.AccountOptions()[0].ED2KRelayQuota; r.quotaReads != 0 || !q.Known || q.Surplus != 7 || q.CheckedAt != old {
+		t.Fatal("重启后重复查询或扣减未落盘", q, r.quotaReads)
+	}
+}
+
+func TestED2KRelayQuotaZeroRecheck(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	for _, tc := range []struct {
+		name    string
+		now     time.Time
+		age     time.Duration
+		surplus int64
+		reads   int
+	}{
+		{"同日不足六小时", now, 6*time.Hour - time.Millisecond, 5, 0},
+		{"满六小时", now, 6 * time.Hour, 5, 1},
+		{"跨日", now.Add(-12 * time.Hour), time.Minute, 5, 1},
+		{"仍然为零", now, 7 * time.Hour, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, r := newRelayTest(t)
+			oneRelayPool(t, s)
+			s.members.Pool.now = func() time.Time { return tc.now }
+			a, _ := s.members.accounts.Get("a")
+			checked := tc.now.Add(-tc.age).UnixMilli()
+			if err := s.members.accounts.MarkOfflineQuotaExhausted(a, checked); err != nil {
+				t.Fatal(err)
+			}
+			r.quota = p115.CloudOfflineQuota{Known: true, Surplus: tc.surplus, Total: 10}
+			j := relayJob(t, s, "zero-recheck")
+			want := int64(0)
+			if tc.reads > 0 && tc.surplus > 0 {
+				relayUntil(t, s, &j, "relay_wait")
+				want = tc.surplus - 1
+			} else {
+				relayUntil(t, s, &j, "primary_ready")
+			}
+			if tc.reads > 0 {
+				checked = tc.now.UnixMilli()
+			}
+			q := s.members.AccountOptions()[0].ED2KRelayQuota
+			saved, _ := s.members.accounts.Get(a.ID)
+			if r.quotaReads != tc.reads || !q.Known || q.Surplus != want || q.CheckedAt != checked || saved.Summary.OfflineQuotaCheckedAt != checked || relayQuotaNeedsRecheck(q, tc.now) {
+				t.Fatal("零余额复核时机或校准结果错误", q, r.quotaReads)
+			}
+		})
+	}
+}
+
+func TestED2KRelayQuotaProbeFailureAndRejection(t *testing.T) {
+	s, r := newRelayTest(t)
+	a, _ := s.members.accounts.Get("a")
+	if err := s.members.accounts.SaveOfflineQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 4, Total: 9}, 1); err != nil {
+		t.Fatal(err)
+	}
+	a, _ = s.members.accounts.Get("a")
+	r.quotaErr = context.DeadlineExceeded
+	if _, err := s.members.refreshRelayQuota(context.Background(), a); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	view := s.members.AccountOptions()[0]
+	if q := view.ED2KRelayQuota; !q.Known || q.Surplus != 4 || q.CheckedAt != 1 || view.Summary != a.Summary {
+		t.Fatal("查询失败覆盖已有余额", q)
+	}
+	r.reject["2"] = p115.ErrCloudQuotaExhausted
+	j := relayJob(t, s, "quota-reject")
+	relayUntil(t, s, &j, "select_account")
+	if err := s.step(context.Background(), &j); err != nil {
+		t.Fatal(err)
+	}
+	view = s.members.AccountOptions()[0]
+	q := view.ED2KRelayQuota
+	if r.quotaReads != 1 || !q.Known || q.Surplus != 0 || q.CheckedAt <= 1 || !view.Summary.OfflineQuotaKnown || view.Summary.OfflineQuotaSurplus != 0 || view.Summary.OfflineQuotaTotal != 9 || view.Summary.OfflineQuotaCheckedAt != q.CheckedAt {
+		t.Fatal("拒绝后未按原总量归零或额外读配额", q, view.Summary, r.quotaReads)
+	}
+}
+
+type relayQuotaStore struct {
+	failingAccountStore
+	writes int
+}
+
+func (s *relayQuotaStore) Save(data string) error {
+	s.writes++
+	return s.failingAccountStore.Save(data)
+}
+
+func TestED2KRelayBatchQuota(t *testing.T) {
+	for _, exhausted := range []bool{false, true} {
+		s, b, jobs := setupRelaySubmitBatch(t, 3, 8)
+		disk := &relayQuotaStore{}
+		s.members.accounts.store = disk
+		a, _ := s.members.accounts.Get("a")
+		if err := s.members.accounts.MarkOfflineQuotaExhausted(a, time.Now().Add(-7*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		want := int64(5)
+		if exhausted {
+			want = 0
+			b.response = func(links []string) ([]p115.CloudURLAddResult, error) {
+				return []p115.CloudURLAddResult{{URL: links[0], Confirmed: true}, {URL: links[1], Rejected: true, RejectionCause: p115.ErrCloudQuotaExhausted}, {URL: links[2], Confirmed: true}}, nil
+			}
+		}
+		disk.writes = 0
+		runRelaySubmitRound(t, s, jobs)
+		view := s.members.AccountOptions()[0]
+		if b.quotaReads != 1 || disk.writes != 2 || view.ED2KRelayQuota.Surplus != want || view.Summary.OfflineQuotaSurplus != want || view.Summary.OfflineQuotaTotal != 8 {
+			t.Fatal("批次应只校准、记账各一次", b.quotaReads, disk.writes, view.Summary)
+		}
+	}
+}
+
+func TestED2KRelayPrimaryQuota(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		s, r := newRelayTest(t)
+		relayMode(t, s, "primary_only")
+		a, _ := s.members.accounts.Primary("main")
+		if err := s.members.accounts.SaveOfflineQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 4, Total: 9}, 1); err != nil {
+			t.Fatal(err)
+		}
+		stage, want := "primary_wait", int64(3)
+		if reject {
+			r.reject["1"] = p115.ErrCloudQuotaExhausted
+			stage, want = "attention", 0
+		}
+		j := relayJob(t, s, "main-quota")
+		relayUntil(t, s, &j, stage)
+		got, _ := s.members.accounts.Primary("main")
+		if r.quotaReads != 0 || len(r.sent) != 1 || got.Summary.OfflineQuotaSurplus != want || got.Summary.OfflineQuotaTotal != 9 || reject && got.Summary.OfflineQuotaCheckedAt <= 1 {
+			t.Fatal("主账号中转记账异常", got.Summary, r.quotaReads)
+		}
 	}
 }
 

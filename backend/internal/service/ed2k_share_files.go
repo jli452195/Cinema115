@@ -266,7 +266,7 @@ func submitED2KShareFile(ctx context.Context, drive ed2kShareFileDrive, cloud ED
 		return restoreED2KShareFileStage(state, previous, save, err)
 	}
 	link := ed2kLink(model.ED2KSTRMResource{Hash: claim.Hash, Size: claim.Size, Name: claim.Name})
-	if err := downloads.addDirectURL(ctx, account.Cookie, link, state.Directory.CID); err != nil {
+	if err := downloads.addDirectURL(ctx, account, link, state.Directory.CID); err != nil {
 		var deferred *p115.CloudRequestDeferredError
 		if errors.As(err, &deferred) {
 			// 限速门在请求发送前明确拒绝，可恢复待提交阶段。

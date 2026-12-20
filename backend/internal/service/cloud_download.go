@@ -124,7 +124,7 @@ func (s *CloudDownloadService) submitDirect(ctx context.Context, config CloudDow
 	if err := s.checkDirectRelay(ctx, account, strings.TrimSpace(config.TargetCID), rawURL, resource); err != nil {
 		return err
 	}
-	return s.addDirectURL(ctx, account.Cookie, rawURL, strings.TrimSpace(config.TargetCID))
+	return s.addDirectURL(ctx, account, rawURL, strings.TrimSpace(config.TargetCID))
 }
 
 func (s *CloudDownloadService) acquireDirectResources(ctx context.Context, account P115Account, resources []p115.CloudResource) (func(), error) {
@@ -143,8 +143,10 @@ func (s *CloudDownloadService) acquireDirectResources(ctx context.Context, accou
 }
 
 // 调用方已预留同 UID 和资源名额。旧任务核对只留在 submitSnapshot。
-func (s *CloudDownloadService) addDirectURL(ctx context.Context, cookie, rawURL, cid string) error {
-	if err := s.Client.SubmitURL(ctx, cookie, rawURL, cid); err != nil {
+func (s *CloudDownloadService) addDirectURL(ctx context.Context, account P115Account, rawURL, cid string) error {
+	err := s.Client.SubmitURL(ctx, account.Cookie, rawURL, cid)
+	s.Accounts.recordPrimarySubmission(account, 1, err)
+	if err != nil {
 		return directCloudSubmitError(err)
 	}
 	return nil
@@ -168,7 +170,7 @@ func (s *CloudDownloadService) submitSnapshot(ctx context.Context, config CloudD
 		return receipt, err
 	}
 	defer release()
-	result, err := submitCloudResource(ctx, s.Client, account.Cookie, resource, rawURL, strings.TrimSpace(config.TargetCID), func() error {
+	result, err := submitCloudResource(ctx, s.Client, s.Accounts, account, resource, rawURL, strings.TrimSpace(config.TargetCID), func() error {
 		return s.Accounts.ValidatePrimary(account.ID)
 	})
 	result.AccountName, result.TargetPath = receipt.AccountName, receipt.TargetPath
@@ -178,7 +180,8 @@ func (s *CloudDownloadService) submitSnapshot(ctx context.Context, config CloudD
 // Callers hold the UID/resource gate and pin credentials. RSS also commits its
 // durable submit intent before the first write; uncertain writes are reconciled
 // by its existing runner, never replayed through this helper.
-func submitCloudResource(ctx context.Context, client CloudURLAdder, cookie string, resource p115.CloudResource, rawURL, cid string, beforeWrite func() error) (CloudDownloadReceipt, error) {
+func submitCloudResource(ctx context.Context, client CloudURLAdder, accounts *P115Accounts, account P115Account, resource p115.CloudResource, rawURL, cid string, beforeWrite func() error) (CloudDownloadReceipt, error) {
+	cookie := account.Cookie
 	var receipt CloudDownloadReceipt
 	if err := ctx.Err(); err != nil {
 		return receipt, err
@@ -222,6 +225,7 @@ func submitCloudResource(ctx context.Context, client CloudURLAdder, cookie strin
 		}
 	}
 	raw, err := client.AddURL(ctx, cookie, rawURL, cid)
+	accounts.recordPrimarySubmission(account, 1, err)
 	if err != nil {
 		return receipt, fmt.Errorf("提交 115 云下载: %w", err)
 	}

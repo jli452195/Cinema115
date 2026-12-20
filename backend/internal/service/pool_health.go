@@ -44,7 +44,7 @@ func (s *MemberPlaybackService) CheckPoolAccount(ctx context.Context, id string)
 		return nil
 	}
 	// 先刷新配额，资料查询单独限时，失败不改变探针结果。后台探针不走此入口。
-	if s.RelayQuotaClient != nil {
+	if s.RelayQuotaClient != nil && ctx.Err() == nil {
 		s.refreshRelayQuota(ctx, a)
 	}
 	if s.PoolSummaryClient != nil && ctx.Err() == nil && s.Pool.AccountStatus(a).State == "ready" {

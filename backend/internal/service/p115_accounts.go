@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"strm115/backend/internal/model"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
+	"strm115/backend/internal/model"
 )
 
 var ErrAccountMissing = errors.New("账号配置不存在，请刷新页面")
@@ -55,6 +57,7 @@ type accountSecretStore interface {
 	Save(string) error
 }
 type P115Accounts struct {
+	quotaReads   singleflight.Group
 	mu           sync.RWMutex
 	store        accountSecretStore
 	value        accountDocument
@@ -257,11 +260,15 @@ func (s *P115Accounts) updateWithSummary(id string, revision uint64, name string
 		a.Name = name
 		a.Revision++
 		if cookie != nil {
+			previous := a.Summary
 			a.Summary = model.P115Summary{}
 			if summary != nil && *cookie != "" {
 				a.Summary = *summary
 			}
 			uid := accountUID(*cookie)
+			if uid != "" && uid == a.UID && a.Cookie != "" {
+				preserveOfflineQuota(&a.Summary, previous)
+			}
 			changed := a.UID != "" && uid != "" && a.UID != uid
 			if changed && !a.Primary && preparedCID == "" {
 				return fmt.Errorf("%w：更换小号请填写并验证新网盘的播放目录", ErrAccountInput)
@@ -277,9 +284,7 @@ func (s *P115Accounts) updateWithSummary(id string, revision uint64, name string
 			}
 			if *cookie == "" || changed {
 				a.PlaybackParentCID = ""
-				if !a.Primary {
-					a.RelayEpoch = a.Revision
-				}
+				a.RelayEpoch = a.Revision
 			}
 			if changed && !a.Primary {
 				a.PlaybackParentCID = preparedCID

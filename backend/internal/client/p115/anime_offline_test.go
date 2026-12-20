@@ -93,6 +93,10 @@ func TestAnimeOfflineGatewayHasNoDeleteAndChecksEnvelopes(t *testing.T) {
 		{"receipt", `{"state":true,"data":{"info_hash":"` + hash + `","wp_path_id":"200"}}`, nil},
 		{"missing state", `{}`, ErrAnimeOfflineResponse},
 		{"rejected", `{"state":false,"errcode":403,"error":"private cookie"}`, ErrAnimeSubmitRejected},
+		{"配额耗尽", `{"state":false,"error":"离线配额不足"}`, ErrCloudQuotaExhausted},
+		{"内层配额耗尽", `{"state":true,"data":{"state":0,"error":"离线配额不足"}}`, ErrCloudQuotaExhausted},
+		{"内层仅有错误码和配额提示", `{"state":true,"data":{"errcode":99,"error":"离线配额不足"}}`, ErrCloudQuotaExhausted},
+		{"内层非零错误码", `{"state":true,"data":{"errno":99}}`, ErrAnimeOfflineResponse},
 		{"exists unclear", `{"state":false,"errcode":10008}`, ErrAnimeOfflineResponse},
 		{"hash mismatch", `{"state":true,"data":{"info_hash":"` + strings.Repeat("b", 40) + `"}}`, ErrAnimeOfflineResponse},
 		{"alias mismatch", `{"state":true,"data":{"hash":"` + strings.Repeat("b", 40) + `"}}`, ErrAnimeOfflineResponse},
@@ -113,6 +117,9 @@ func TestAnimeOfflineGatewayHasNoDeleteAndChecksEnvelopes(t *testing.T) {
 			client.HTTP = server.Client()
 			client.BaseURL = server.URL
 			err := client.SubmitAnimeTask(context.Background(), "UID=123_A; SEID=fixed", hash, "200")
+			if tc.want == ErrCloudQuotaExhausted && !errors.Is(err, ErrAnimeSubmitRejected) {
+				t.Fatal("配额耗尽应保留番剧明确拒绝语义", err)
+			}
 			if !errors.Is(err, tc.want) || requests != 1 {
 				t.Fatal("gateway retried or misclassified", requests, err)
 			}

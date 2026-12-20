@@ -29,6 +29,7 @@ func newBatchRelayStub(t *testing.T) (*ED2KRelayService, *batchRelayStub) {
 	t.Helper()
 	s, r := newRelayTest(t)
 	oneRelayPool(t, s)
+	r.quota = p115.CloudOfflineQuota{Known: true, Surplus: 100}
 	b := &batchRelayStub{
 		relayStub: r,
 		taskMap:   map[string]map[string]p115.ED2KTaskObservation{"2": {}, "1": {}},

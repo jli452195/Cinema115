@@ -78,6 +78,8 @@ func TestED2KRelaySubmissionClassification(t *testing.T) {
 		{`{}`, ErrCloudSubmissionUncertain},
 		{`{"state":false,"errcode":10008,"error":"离线配额不足"}`, ErrCloudSubmissionUncertain},
 		{`{"state":false,"errcode":99,"error":"离线配额不足"}`, ErrCloudQuotaExhausted},
+		{`{"state":true,"data":{"errcode":99,"error":"离线配额不足"}}`, ErrCloudQuotaExhausted},
+		{`{"state":true,"file_id":"88","data":{"errcode":99,"error":"离线配额不足"}}`, ErrCloudSubmissionUncertain},
 		{`{"state":false,"error":"任务列表已满"}`, ErrCloudListFull},
 		{`{"state":false,"error":"任务已存在"}`, ErrCloudTaskExists},
 		{`{"state":true,"errcode":99,"error":"离线配额不足"}`, ErrCloudSubmissionUncertain},

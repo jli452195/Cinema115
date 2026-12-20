@@ -17,6 +17,7 @@ import (
 type AnimeDownloadSession struct {
 	work        *storage.AnimeDownloadWork
 	target      model.AnimeDownloadTarget
+	account     P115Account
 	cookie      string
 	store       *storage.Store
 	accounts    animePrimaryAccounts
@@ -94,7 +95,7 @@ func (s *AnimeAdminService) ResumeDownloadTarget(ctx context.Context, target mod
 	if err != nil || !animeDownloadAccountMatches(a, target) {
 		return nil, storage.ErrAnimeAccountChanged
 	}
-	session := &AnimeDownloadSession{target: target, cookie: a.Cookie, store: s.Store, accounts: s.Accounts, directories: s.Directories}
+	session := &AnimeDownloadSession{target: target, account: a, cookie: a.Cookie, store: s.Store, accounts: s.Accounts, directories: s.Directories}
 	if err := session.Validate(ctx); err != nil {
 		return nil, err
 	}

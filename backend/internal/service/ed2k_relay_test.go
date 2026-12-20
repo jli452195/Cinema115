@@ -29,6 +29,7 @@ type relayStub struct {
 	pause                                                                          string
 	direct, noReceipt, pickOnly                                                    bool
 	quota                                                                          p115.CloudOfflineQuota
+	quotaErr                                                                       error
 	beforeChallenge                                                                func()
 	pickOverride                                                                   *p115.DownloadInfo
 	afterTaskRemoved                                                               func()
@@ -60,7 +61,7 @@ func (r *relayStub) RequestCooldown(uid string) time.Time {
 
 func (r *relayStub) OfflineQuota(context.Context, string) (p115.CloudOfflineQuota, error) {
 	r.quotaReads++
-	return r.quota, nil
+	return r.quota, r.quotaErr
 }
 func (r *relayStub) ReadDirectory(_ context.Context, cid, cookie string) (p115.DriveDirectory, error) {
 	r.light++
@@ -322,7 +323,7 @@ func newRelayTestAt(t *testing.T, path string) (*ED2KRelayService, *relayStub) {
 	t.Cleanup(func() { db.Close() })
 	primary := poolTestAccount("main", "1")
 	primary.Primary = true
-	accounts := &P115Accounts{value: accountDocument{Accounts: []P115Account{primary, poolTestAccount("a", "2"), poolTestAccount("b", "3")}}}
+	accounts := &P115Accounts{store: &failingAccountStore{}, value: accountDocument{Version: 1, Accounts: []P115Account{primary, poolTestAccount("a", "2"), poolTestAccount("b", "3")}}}
 	pool, err := NewDynamicPool(ctx, db)
 	if err != nil {
 		t.Fatal(err)

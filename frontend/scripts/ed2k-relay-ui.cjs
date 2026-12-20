@@ -22,7 +22,7 @@ const accounts = [
   { ...account, id: 'third', uid: '103', name: '共享小号 3', ed2kRelayEligible: false, ed2kRelayHint: '小号登录已失效', ed2kRelayEnabled: true, ed2kRelayQuota: { known: true, coolingUntil: Date.now() + 3600000 } },
 ]
 const settings = { maxSessions: 3, maxAttempts: 2, budgetSeconds: 60, leaseMinutes: 10, cooldownSeconds: 60, uidIntervalMs: 250, globalIntervalMs: 50, notificationBotId: 'bot', ed2kRelayMode: '' }
-const job = { id: 'a'.repeat(32), sourceModule: 'cloud_download', name: '测试影片.mkv', size: 1073741824, primaryTargetPath: '/电影', status: 'queued', message: '等待选择账号', executorKind: '' }
+const job = { id: 'a'.repeat(32), sourceModule: 'cloud_download', name: '测试影片.mkv', size: 1073741824, primaryTargetPath: '/电影', status: 'queued', message: '等待可用小号空闲或冷却结束', executorKind: '' }
 const jobs = []
 const writes = [], reads = [], errors = []
 let failRetry = true, failSwitch = false, failList = false
@@ -146,8 +146,10 @@ async function testPool(page) {
     assert.equal(await switches.nth(i).evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), accounts[i].ed2kRelayHint)
   }
   await pool.getByText('与主账号为同一 UID').waitFor()
-  await pool.getByText('余量 1,200').waitFor()
-  await pool.getByText('冷却中').waitFor()
+  const quota = pool.getByText('余量 1,200', { exact: true })
+  assert.equal(await quota.getAttribute('title'), '中转后自动扣减，检测账号可手动校准')
+  assert(!(await quota.evaluate(el => el.classList.contains('drive-caution'))))
+  await pool.locator('.drive-caution').filter({ hasText: '冷却中' }).waitFor()
   const columns = await pool.locator('.account-line').evaluateAll(lines => lines.map(line => [...line.children].map(cell => cell.getBoundingClientRect().left)))
   assert.equal(columns[0].length, 6)
   for (const row of columns.slice(1)) assert.deepEqual(row, columns[0])
@@ -159,6 +161,7 @@ async function testPool(page) {
   const cleanup = row.getByRole('button', { name: '重试清理' })
   assert.equal(await pool.locator('.cleanup-warning').count(), 0)
   account.ed2kRelayCleanupAttention = 3
+  Object.assign(account.ed2kRelayQuota, { surplus: 0, checkedAt: Date.parse('2026-10-01T14:35:00+08:00') })
   accounts[1].ed2kRelayCleanupAttention = 0
   let releaseSwitch
   switchGate = new Promise(resolve => { releaseSwitch = resolve })
@@ -167,6 +170,9 @@ async function testPool(page) {
   await page.keyboard.press('Space')
   releaseSwitch()
   await pool.getByText('已开启 ED2K 离线中转').waitFor()
+  const exhausted = row.getByText('余量 0', { exact: true })
+  assert(await exhausted.evaluate(el => el.classList.contains('drive-caution')))
+  assert.equal(await exhausted.getAttribute('title'), '配额校准于 2026/10/01 14:35（中转后自动扣减，检测账号可手动校准）')
   assert(await switches.first().evaluate(el => el === document.activeElement))
   assert(await switches.first().isChecked())
   await toggle(2)
@@ -305,6 +311,7 @@ async function testCloud(page) {
   await submit('  ' + ed2k + '\n')
   await page.getByText('转存排队中，目标目录「/电影」。').waitFor()
   await panel.getByText('排队中', { exact: true }).waitFor()
+  await panel.getByText(job.message, { exact: true }).waitFor()
   assert.equal(writes.at(-1).body.requestId, original)
   await panel.locator('li[aria-current=true]').getByText(job.name).waitFor()
   assert.equal(await panel.locator('[aria-label="中转来源"]').count(), 0)
@@ -500,7 +507,7 @@ async function testCloud(page) {
 ;(async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })
+    const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block', timezoneId: 'Asia/Shanghai' })
     await context.addInitScript(() => localStorage.setItem('admin_token', 'mock'))
     await context.route('**/api/**', mock)
     const page = await context.newPage()

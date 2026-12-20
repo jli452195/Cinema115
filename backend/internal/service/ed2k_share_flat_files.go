@@ -78,7 +78,7 @@ func (s *ED2KShareService) advanceFlatED2KShareFile(ctx context.Context, batch *
 		return restoreED2KShareFileStage(file, previous.Stage, save, err)
 	}
 	link := ed2kLink(model.ED2KSTRMResource{Hash: claim.Hash, Size: claim.Size, Name: claim.Name})
-	if err := s.downloads.addDirectURL(ctx, account.Cookie, link, cid); err != nil {
+	if err := s.downloads.addDirectURL(ctx, account, link, cid); err != nil {
 		var deferred *p115.CloudRequestDeferredError
 		if errors.As(err, &deferred) {
 			return restoreED2KShareFileStage(file, previous.Stage, save, fmt.Errorf("%w：%w", errED2KShareFilePending, err))

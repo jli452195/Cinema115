@@ -214,7 +214,15 @@ func (c *CloudClient) AddURL(ctx context.Context, cookie, rawURL, targetCID stri
 	if err != nil {
 		return nil, err
 	}
-	return unwrapCloudData(raw)
+	receipt, err := unwrapCloudData(raw)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(receipt, &fields) != nil || len(fields) == 0 {
+		return nil, ErrCloudSubmissionUncertain
+	}
+	return receipt, nil
 }
 
 // SubmitURL 用于普通云下载，只核验提交接口本次返回的结果。
@@ -842,6 +850,9 @@ func unwrapCloudData(raw json.RawMessage) (json.RawMessage, error) {
 		if code == 10021 {
 			return nil, ErrCloudTaskMissing
 		}
+		if errors.Is(cloudSubmissionRejection(object), ErrCloudQuotaExhausted) {
+			return nil, ErrCloudQuotaExhausted
+		}
 		message := firstString(object, "error", "message", "msg", "errmsg")
 		if message == "" {
 			message = "115 拒绝云下载请求"
@@ -855,8 +866,16 @@ func unwrapCloudData(raw json.RawMessage) (json.RawMessage, error) {
 		var encrypted string
 		if json.Unmarshal(data, &encrypted) == nil && encrypted != "" {
 			if decrypted, err := RSADecrypt(encrypted); err == nil {
-				return decrypted, nil
+				data = decrypted
 			}
+		}
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(data, &inner) == nil && cloudExplicitlyRejected(inner) {
+			rejection := cloudSubmissionRejection(inner)
+			if errors.Is(rejection, ErrCloudQuotaExhausted) {
+				return nil, ErrCloudQuotaExhausted
+			}
+			return nil, rejection
 		}
 		return data, nil
 	}

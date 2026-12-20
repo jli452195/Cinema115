@@ -32,6 +32,7 @@ type accountQR struct {
 	busy     bool
 }
 type p115AccountsAPI struct {
+	quota    service.OfflineQuotaReader
 	store    *service.P115Accounts
 	checker  CookieChecker
 	qr       accountQRClient
@@ -40,8 +41,11 @@ type p115AccountsAPI struct {
 	sessions map[string]*accountQR
 }
 
-func RegisterP115Accounts(admin *gin.RouterGroup, store *service.P115Accounts, checker CookieChecker, qr accountQRClient, drive service.AccountDirectoryChecker) {
+func RegisterP115Accounts(admin *gin.RouterGroup, store *service.P115Accounts, checker CookieChecker, qr accountQRClient, drive service.AccountDirectoryChecker, quota ...service.OfflineQuotaReader) {
 	a := &p115AccountsAPI{store: store, checker: checker, qr: qr, sessions: make(map[string]*accountQR)}
+	if len(quota) > 0 {
+		a.quota = quota[0]
+	}
 	a.drive = drive
 	group := admin.Group("/p115")
 	group.Use(func(c *gin.Context) {
@@ -168,10 +172,26 @@ func (a *p115AccountsAPI) status(c *gin.Context) {
 		summary.LoginState = state
 		summary.LoginCheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	// 失败时由 SaveSummary 在写锁内合并最新余额，避免用检测前的快照覆盖并发扣减。
+	summary.OfflineQuotaKnown = false
+	if v.Primary && err == nil && valid && a.quota != nil && c.Request.Context().Err() == nil {
+		qctx, stop := context.WithTimeout(c.Request.Context(), 4*time.Second)
+		q, qErr := a.quota.OfflineQuota(qctx, v.Cookie)
+		stop()
+		if qErr == nil && q.Known {
+			summary.OfflineQuotaKnown = true
+			summary.OfflineQuotaSurplus = max(0, q.Surplus)
+			summary.OfflineQuotaTotal = max(0, q.Total)
+			summary.OfflineQuotaCheckedAt = time.Now().UnixMilli()
+		}
+	}
 	if (err == nil || v.Primary) && c.Request.Context().Err() == nil {
 		if saveErr := a.store.SaveSummary(v, summary); saveErr != nil {
 			a.fail(c, saveErr)
 			return
+		}
+		if current, getErr := a.store.Get(v.ID); getErr == nil && current.Revision == v.Revision {
+			summary = current.Summary
 		}
 	}
 	if err != nil {

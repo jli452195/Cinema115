@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -21,6 +23,148 @@ type cloudWorkflowStub struct {
 	remove  func(context.Context, string, string) error
 	add     func(context.Context, string, string, string) (json.RawMessage, error)
 	addURLs func(context.Context, string, []string, string) ([]p115.CloudURLAddResult, error)
+}
+
+type quotaCloudStub struct {
+	*cloudWorkflowStub
+	reads int
+}
+
+func (s *quotaCloudStub) OfflineQuota(context.Context, string) (p115.CloudOfflineQuota, error) {
+	s.reads++
+	return p115.CloudOfflineQuota{Known: true, Surplus: 10, Total: 12}, nil
+}
+
+func TestCloudDownloadPrimaryQuota(t *testing.T) {
+	ctx := context.Background()
+	accounts, cfg := cloudWorkflowAccounts(t)
+	a, _ := accounts.Primary(cfg.AccountID)
+	magnet := "magnet:?xt=urn:btih:" + strings.Repeat("a", 40)
+	ed2k := "ed2k://|file|film.mkv|100|" + relayHash + "|/"
+	links := []string{magnet, ed2k, "magnet:?xt=urn:btih:" + strings.Repeat("b", 40)}
+	var submitErr error
+	client := &quotaCloudStub{cloudWorkflowStub: &cloudWorkflowStub{
+		lookup: func(context.Context, string, p115.CloudResource) (p115.CloudTask, bool, error) {
+			return p115.CloudTask{}, false, nil
+		},
+		add: func(context.Context, string, string, string) (json.RawMessage, error) {
+			return json.RawMessage(`{"state":true}`), submitErr
+		},
+		addURLs: func(context.Context, string, []string, string) ([]p115.CloudURLAddResult, error) {
+			return []p115.CloudURLAddResult{{URL: ed2k, Confirmed: true}, {URL: magnet, Confirmed: true}, {URL: links[2], Rejected: true}}, submitErr
+		},
+	}}
+	s := &CloudDownloadService{Accounts: accounts, Client: client, Coordinator: &CloudDownloadCoordinator{}}
+	check := func(want int64) {
+		t.Helper()
+		got, _ := accounts.Primary(a.ID)
+		q := got.Summary
+		if !q.OfflineQuotaKnown || q.OfflineQuotaSurplus != want || q.OfflineQuotaTotal != 12 || q.OfflineQuotaCheckedAt <= 0 || got.Revision != a.Revision || client.reads != 0 {
+			t.Fatal("主账号离线记账异常", q, client.reads)
+		}
+	}
+	if err := s.Submit(ctx, cfg, magnet); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := accounts.Primary(a.ID); got.Summary.OfflineQuotaKnown || client.reads != 0 {
+		t.Fatal("未知余额时主动查询了主账号配额")
+	}
+	quota := p115.CloudOfflineQuota{Known: true, Surplus: 10, Total: 12}
+	if err := accounts.SaveOfflineQuota(a, quota, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links[:2] {
+		if err := s.Submit(ctx, cfg, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(8)
+	if _, err := s.submitSnapshot(ctx, cfg, a, magnet); err != nil {
+		t.Fatal(err)
+	}
+	check(7)
+	batch, err := s.PrepareBatch(cfg, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.SubmitChunk(ctx, 0)
+	check(5)
+	submitErr = p115.ErrCloudSubmissionUncertain
+	if err := s.Submit(ctx, cfg, ed2k); !CloudDownloadUncertain(err) {
+		t.Fatal("未保留待核对状态", err)
+	}
+	check(5)
+	submitErr = p115.ErrCloudQuotaExhausted
+	batch.SubmitChunk(ctx, 0)
+	check(0)
+	if err := accounts.MarkOfflineQuotaExhausted(a, time.Now().Add(-6*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	submitErr = nil
+	batch.SubmitChunk(ctx, 0)
+	check(0)
+	if err := accounts.SaveOfflineQuota(a, quota, 2); err != nil {
+		t.Fatal(err)
+	}
+	submitErr = p115.ErrCloudQuotaExhausted
+	if err := s.Submit(ctx, cfg, magnet); !errors.Is(err, p115.ErrCloudQuotaExhausted) {
+		t.Fatal("未保留明确拒绝", err)
+	}
+	check(0)
+}
+
+func TestCloudDownloadInnerQuotaRejection(t *testing.T) {
+	accounts, cfg := cloudWorkflowAccounts(t)
+	a, _ := accounts.Primary(cfg.AccountID)
+	if err := accounts.SaveOfflineQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 5, Total: 10}, 1); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("ac") == "get_user_task" {
+			_, _ = w.Write([]byte(`{"state":false,"errcode":10021}`))
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/lixianssp/" {
+			t.Error("意外请求", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"state":true,"data":{"errcode":99,"error":"离线配额不足"}}`))
+	}))
+	defer server.Close()
+	client := p115.NewCloudClient()
+	client.HTTP, client.BaseURL = server.Client(), server.URL
+	s := &CloudDownloadService{Accounts: accounts, Client: client, Coordinator: &CloudDownloadCoordinator{}}
+	_, err := s.submitSnapshot(context.Background(), cfg, a, "magnet:?xt=urn:btih:"+strings.Repeat("a", 40))
+	got, _ := accounts.Primary(a.ID)
+	if !errors.Is(err, p115.ErrCloudQuotaExhausted) || !got.Summary.OfflineQuotaKnown || got.Summary.OfflineQuotaSurplus != 0 || got.Summary.OfflineQuotaTotal != 10 || got.Summary.OfflineQuotaCheckedAt <= 1 {
+		t.Fatal("内层拒绝应直接归零", err, got.Summary)
+	}
+}
+
+func TestCloudDownloadBatchQuotaRejectionMatchesResource(t *testing.T) {
+	accounts, cfg := cloudWorkflowAccounts(t)
+	a, _ := accounts.Primary(cfg.AccountID)
+	if err := accounts.SaveOfflineQuota(a, p115.CloudOfflineQuota{Known: true, Surplus: 5}, 1); err != nil {
+		t.Fatal(err)
+	}
+	links := []string{"magnet:?xt=urn:btih:" + strings.Repeat("a", 40), "magnet:?xt=urn:btih:" + strings.Repeat("b", 40)}
+	rejected := "magnet:?xt=urn:btih:" + strings.Repeat("c", 40)
+	client := &cloudWorkflowStub{addURLs: func(context.Context, string, []string, string) ([]p115.CloudURLAddResult, error) {
+		return []p115.CloudURLAddResult{{URL: links[0], Confirmed: true}, {URL: rejected, Rejected: true, RejectionCause: p115.ErrCloudQuotaExhausted}}, nil
+	}}
+	s := &CloudDownloadService{Accounts: accounts, Client: client, Coordinator: &CloudDownloadCoordinator{}}
+	batch, err := s.PrepareBatch(cfg, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{4, 0} {
+		batch.SubmitChunk(context.Background(), 0)
+		if got, _ := accounts.Primary(a.ID); got.Summary.OfflineQuotaSurplus != want {
+			t.Fatal("批量拒绝与本批资源未正确匹配", got.Summary)
+		}
+		rejected = links[1]
+	}
 }
 
 func (s *cloudWorkflowStub) LookupTask(ctx context.Context, cookie string, resource p115.CloudResource) (p115.CloudTask, bool, error) {

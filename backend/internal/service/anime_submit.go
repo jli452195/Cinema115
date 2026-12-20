@@ -84,6 +84,8 @@ func (s *AnimeAdminService) EnsureDownload(ctx context.Context, session *AnimeDo
 		// No retries inside the gateway. Permission was committed immediately
 		// above; a later pause may stop the next operation, not undo this one.
 		submitErr := s.SubmitGateway.SubmitAnimeTask(ctx, session.cookie, op.Request.InfoHash, op.Request.DirectoryCID)
+		accounts, _ := session.accounts.(*P115Accounts)
+		accounts.recordPrimarySubmission(session.account, 1, submitErr)
 		// Persist acceptance without a verification GET. The runner can then
 		// check completion once and continue directly into file organization.
 		// Uncertain writes use scheduled read-only recovery, never resubmission.

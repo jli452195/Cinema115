@@ -17,6 +17,8 @@ const health = computed(() => {
 })
 const labels = { offline:'未登录', checking:'正在检测…', ready:'最近检测通过', invalid:'登录失效', unavailable:'暂时无法验证', unknown:'尚未检测' }
 const loginNeeded = computed(() => ['offline', 'invalid'].includes(health.value))
+const showLastRecord = computed(() => health.value === 'invalid' || health.value === 'unavailable')
+const quotaHint = '离线提交后自动扣减，检测登录状态可手动校准'
 const usage = computed(() => {
   const data = profile.value
   if (!data?.spaceKnown || !data.totalBytes || data.totalBytes < data.remainingBytes) return
@@ -46,7 +48,7 @@ const usage = computed(() => {
     <slot />
     <div v-if="account.configured" class="storage">
       <div class="drive-line">
-        <h3 class="font-semibold">存储空间<span v-if="profile?.spaceKnown && (health === 'invalid' || health === 'unavailable')" class="drive-note font-normal">（上次记录）</span></h3>
+        <h3 class="font-semibold">存储空间<span v-if="profile?.spaceKnown && showLastRecord" class="drive-note font-normal">（上次记录）</span></h3>
         <p v-if="profile?.spaceKnown" :title="profile.checkedAt ? '资料更新于 ' + checkTime(profile.checkedAt) : ''">剩余 <strong class="font-medium">{{ spaceText(profile.remainingBytes) }}</strong></p>
         <span v-else class="drive-note">暂未获取</span>
       </div>
@@ -54,6 +56,14 @@ const usage = computed(() => {
         <progress :value="usage.percent" max="100" aria-label="空间使用率" />
         <div class="drive-line drive-note"><span>已用 {{ usage.used }} / 共 {{ usage.total }}</span><span>{{ usage.percent }}%</span></div>
       </template>
+    </div>
+    <div v-if="account.configured" class="storage drive-line">
+      <h3 class="font-semibold">离线配额<span v-if="profile?.offlineQuotaKnown && showLastRecord" class="drive-note font-normal">（上次记录）</span></h3>
+      <p v-if="profile?.offlineQuotaKnown" :title="profile.offlineQuotaCheckedAt ? `配额校准于 ${checkTime(profile.offlineQuotaCheckedAt)}（${quotaHint}）` : quotaHint">
+        剩余 <strong class="font-medium tabular-nums" :class="{ 'drive-caution': (profile.offlineQuotaSurplus ?? 0) <= 0 }">{{ (profile.offlineQuotaSurplus ?? 0).toLocaleString('zh-CN') }}</strong>
+        <span v-if="profile.offlineQuotaTotal && profile.offlineQuotaTotal > 0" class="drive-note tabular-nums"> / {{ profile.offlineQuotaTotal.toLocaleString('zh-CN') }}</span>
+      </p>
+      <span v-else class="drive-note">暂未获取</span>
     </div>
     <div class="primary-actions">
       <button v-if="account.configured" :disabled="disabled" :aria-busy="health === 'checking'" class="drive-btn" :class="{ 'primary-button-accent':health === 'unavailable' }" @click="$emit('detect')">{{ health === 'checking' ? '检测中…' : '检测登录状态' }}</button>

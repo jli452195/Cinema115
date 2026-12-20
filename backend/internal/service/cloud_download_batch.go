@@ -208,7 +208,7 @@ func (b *cloudDownloadBatch) submitDirectChunk(ctx context.Context, start, end i
 		}
 	}
 	if len(resources) == 1 {
-		if err := b.service.addDirectURL(ctx, b.account.Cookie, b.urls[start], b.targetCID); err != nil {
+		if err := b.service.addDirectURL(ctx, b.account, b.urls[start], b.targetCID); err != nil {
 			return reportCloudChunkError(events, err)
 		}
 		events[0].Accepted = true
@@ -216,9 +216,24 @@ func (b *cloudDownloadBatch) submitDirectChunk(ctx context.Context, start, end i
 	}
 	receipts, err := b.service.Client.AddURLs(ctx, b.account.Cookie, b.urls[start:end], b.targetCID)
 	if err != nil {
+		b.service.Accounts.recordPrimarySubmission(b.account, 0, err)
 		return reportCloudChunkError(events, directCloudSubmitError(err))
 	}
-	return events, applyCloudChunkReceipts(events, resources, receipts)
+	stop := applyCloudChunkReceipts(events, resources, receipts)
+	var accepted int64
+	for _, event := range events {
+		if event.Accepted {
+			accepted++
+		}
+	}
+	for _, r := range receipts {
+		if r.Rejected && !r.Confirmed && errors.Is(r.RejectionCause, p115.ErrCloudQuotaExhausted) && cloudChunkReceiptIndex(resources, r) >= 0 {
+			err = p115.ErrCloudQuotaExhausted
+			break
+		}
+	}
+	b.service.Accounts.recordPrimarySubmission(b.account, accepted, err)
+	return events, stop
 }
 
 func reportCloudChunkError(events []CloudDownloadBatchEvent, err error) ([]CloudDownloadBatchEvent, bool) {

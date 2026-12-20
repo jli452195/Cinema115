@@ -32,6 +32,7 @@ const poolHealth = computed(() => {
 const space = computed(() => props.account.configured && props.account.summary?.spaceKnown ? spaceText(props.account.summary.remainingBytes) : '')
 const disabled = computed(() => busy.value || props.poolBusy)
 const quota = computed(() => props.account.ed2kRelayQuota)
+const quotaHint = '中转后自动扣减，检测账号可手动校准'
 const relayHintID = useId()
 const cooling = computed(() => (quota.value?.coolingUntil || 0) > Date.now())
 const overCapacity = computed(() => props.maxSessions !== undefined && (props.account.pool?.sessions || 0) > props.maxSessions)
@@ -229,7 +230,10 @@ onBeforeUnmount(() => {
           :model-value="!!account.ed2kRelayEnabled" :disabled="relayDisabled"
           :busy="poolBusy" :described-by="account.ed2kRelayEligible ? undefined : relayHintID"
           @update:model-value="emit('poolRelay', $event)" />
-        <span v-if="quota?.known" class="drive-note tabular-nums" :class="{ 'drive-caution': cooling }" title="检测账号时更新离线配额">{{ cooling ? '冷却中' : `余量 ${(quota.surplus ?? 0).toLocaleString('zh-CN')}` }}</span>
+        <span v-if="quota?.known" class="drive-note tabular-nums" :class="{ 'drive-caution': cooling || (quota.surplus ?? 0) <= 0 }"
+          :title="quota.checkedAt ? `配额校准于 ${checkTime(quota.checkedAt)}（${quotaHint}）` : quotaHint">
+          {{ cooling ? '冷却中' : `余量 ${(quota.surplus ?? 0).toLocaleString('zh-CN')}` }}
+        </span>
         <span v-if="!account.ed2kRelayEligible" :id="relayHintID" class="drive-note relay-hint">{{ account.ed2kRelayHint || '暂不可用' }}</span>
       </div>
       <div class="account-tools">

@@ -27,6 +27,7 @@ func TestED2KRelayBusyPoolQueuesWithoutPrimaryFallback(t *testing.T) {
 			oneRelayPool(t, s)
 			relayMode(t, s, mode)
 			s.maxConcurrentPerUID = 4
+			r.quota = p115.CloudOfflineQuota{Known: true, Surplus: 20}
 			limit := s.uidConcurrencyLimit()
 			total := limit + 1
 			jobs := make([]model.ED2KRelayJob, total)
@@ -67,6 +68,38 @@ func TestED2KRelayBusyPoolQueuesWithoutPrimaryFallback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestED2KRelayPendingQuotaReservesOneSlot(t *testing.T) {
+	ctx := context.Background()
+	s, r := newRelayTest(t)
+	oneRelayPool(t, s)
+	a, _ := s.members.accounts.Get("a")
+	if err := s.members.accounts.MarkOfflineQuotaExhausted(a, time.Now().Add(-7*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	r.quota = p115.CloudOfflineQuota{Known: true, Surplus: 1, Total: 10}
+	first := submitRelayHash(t, s, fmt.Sprintf("%032x", 1), "first")
+	second := submitRelayHash(t, s, fmt.Sprintf("%032x", 2), "second")
+	relayUntil(t, s, &first, "select_account")
+	relayUntil(t, s, &second, "select_account")
+	// 固定在第一单已占位、配额还未返回的窗口，让同名异哈希的第二单独立选号。
+	primary, _ := s.members.accounts.Primary("main")
+	if account, refresh, err := s.reserveRelayAccount(ctx, &first, primary); err != nil || account.ID != a.ID || !refresh {
+		t.Fatal("第一单未获得复核占位", err)
+	}
+	wait := func() {
+		t.Helper()
+		if err := s.step(ctx, &second); err != nil || second.Stage != "select_account" || second.Attempt.ExecutorUID != "" {
+			t.Fatal("第二单未等待原小号", second.Stage, second.Attempt.ExecutorUID, err)
+		}
+	}
+	wait()
+	relayUntil(t, s, &first, "relay_wait")
+	wait()
+	if r.quotaReads != 1 || len(r.sent) != 1 || r.sent[0] != a.UID || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 0 {
+		t.Fatal("两单超发或重复复核", r.sent, r.quotaReads)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -94,6 +95,32 @@ func TestCloudClientAddURLRejectsUpstreamFailure(t *testing.T) {
 	_, err := client.AddURL(context.Background(), "UID=test", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "0")
 	if err == nil || !strings.Contains(err.Error(), "任务已存在") {
 		t.Fatalf("upstream error=%v", err)
+	}
+}
+
+func TestCloudClientAddURLQuotaRejected(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want error
+	}{
+		{`{"state":false,"error":"离线配额不足"}`, ErrCloudQuotaExhausted},
+		{`{"state":true,"data":{"state":false,"error":"离线配额不足"}}`, ErrCloudQuotaExhausted},
+		{`{"state":true,"data":{"errcode":99,"error":"离线配额不足"}}`, ErrCloudQuotaExhausted},
+		{`{"state":true,"data":{"errno":99,"error":"其他拒绝"}}`, ErrCloudSubmissionRejected},
+		{`{"state":true,"data":{"state":0,"error":"任务已存在"}}`, ErrCloudSubmissionRejected},
+		{`{}`, ErrCloudSubmissionUncertain},
+		{`{"state":true,"data":{}}`, ErrCloudSubmissionUncertain},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, tc.body)
+		}))
+		client := NewCloudClient()
+		client.HTTP, client.BaseURL = server.Client(), server.URL
+		_, err := client.AddURL(context.Background(), "UID=test", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "0")
+		server.Close()
+		if !errors.Is(err, tc.want) {
+			t.Fatal("错误识别提交结果", tc.body, err)
+		}
 	}
 }
 

@@ -32,7 +32,8 @@ func (s *AnimeAdminService) submitAnimeRedownload(ctx context.Context, session *
 		return ErrAnimeOfflineUnavailable
 	}
 	dispatched := false
-	_, submitErr := submitCloudResource(ctx, client, session.cookie, p115.CloudResource{Protocol: "magnet", Hash: op.Request.InfoHash}, "magnet:?xt=urn:btih:"+op.Request.InfoHash, op.Request.DirectoryCID, func() error {
+	accounts, _ := session.accounts.(*P115Accounts)
+	_, submitErr := submitCloudResource(ctx, client, accounts, session.account, p115.CloudResource{Protocol: "magnet", Hash: op.Request.InfoHash}, "magnet:?xt=urn:btih:"+op.Request.InfoHash, op.Request.DirectoryCID, func() error {
 		if err := session.Validate(ctx); err != nil {
 			return err
 		}

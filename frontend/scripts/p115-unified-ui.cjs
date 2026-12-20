@@ -4,7 +4,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
 ;(async () => {
   const browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', timezoneId: 'Asia/Shanghai' })
     await page.addInitScript(() => {
       localStorage.setItem('admin_token', 'mock')
       const schedule = window.setInterval.bind(window), cancel = window.clearInterval.bind(window)
@@ -52,7 +52,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       } else if (p.endsWith('/replacement') && method === 'DELETE') { status = 204 }
       else if (p.endsWith('/status')) {
         if (statusResult === 'unavailable') { status = 502; data = { error: '暂时无法验证 Cookie，请重试' } }
-        else data = { connected: statusResult === 'ready', configured: true, loginClient: primary.loginClient }
+        else {
+          if (statusResult === 'ready') Object.assign(primary.summary, {
+            offlineQuotaKnown: true, offlineQuotaSurplus: 2450, offlineQuotaTotal: 3500,
+            offlineQuotaCheckedAt: Date.parse('2026-10-01T14:35:00+08:00'),
+          })
+          data = { connected: statusResult === 'ready', configured: true, loginClient: primary.loginClient, summary: primary.summary }
+        }
       }
       else if (method === 'PUT') {
         if (rejectCookie) { status = 422; data = { error: 'Cookie 无效，原配置未修改' } }
@@ -74,6 +80,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const tab = name => navigation.getByRole('link', { name, exact: true })
     const refresh = page.getByRole('button', { name: '刷新状态', exact: true })
     const profile = main.getByRole('region', { name: '账号资料' })
+    const quota = profile.locator('.storage').filter({ hasText: '离线配额' })
+    const quotaValue = quota.locator('p')
     const connection = main.getByRole('status').filter({ has: page.locator('.primary-status') })
     const checkButton = main.getByRole('button', { name: '检测登录状态', exact: true })
     const loginButton = main.getByRole('button', { name: '重新登录', exact: true })
@@ -96,11 +104,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await refreshOnly(accountsPath)
     await connection.getByText('尚未检测', {exact:true}).waitFor()
     assert.equal(await profile.locator('progress').count(), 0)
+    await quota.getByText('暂未获取', { exact: true }).waitFor()
+    Object.assign(primary.summary, { offlineQuotaKnown: true, offlineQuotaSurplus: 0, offlineQuotaTotal: 0 })
     primary.summary.totalBytes = 2199023255552
     await refreshOnly(accountsPath)
     await profile.getByText('50%', {exact:true}).waitFor()
     await profile.getByText('VIP', {exact:true}).waitFor()
     await profile.getByText('1 TB', { exact: true }).waitFor()
+    assert.equal(await quotaValue.innerText(), '剩余 0')
+    assert.equal(await quotaValue.locator('strong.drive-caution').innerText(), '0')
+    assert.equal(await quotaValue.getAttribute('title'), '离线提交后自动扣减，检测登录状态可手动校准')
     assert.equal(await profile.locator('time').count(), 0)
     assert.equal(reads.filter(p=>p.endsWith('/status')).length,0)
     assert.equal(await shared.count(), 0)
@@ -110,16 +123,21 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await main.getByRole('button', { name: /人使用/ }).count(), 0)
     await checkButton.click()
     await connection.getByText('本次检测通过', { exact: true }).waitFor()
+    await quota.getByText('剩余 2,450 / 3,500', { exact: true }).waitFor()
+    assert.equal(await quotaValue.locator('.drive-caution').count(), 0)
+    assert.equal(await quotaValue.getAttribute('title'), '配额校准于 2026/10/01 14:35（离线提交后自动扣减，检测登录状态可手动校准）')
     assert.equal(await connection.locator('time').count(), 1)
     statusResult = 'unavailable'
     await checkButton.click()
     await main.getByRole('alert').getByText('暂时无法验证 Cookie，请重试').waitFor()
     await connection.getByText('暂时无法验证', { exact: true }).waitFor()
+    await quota.getByText('（上次记录）').waitFor()
     assert.equal(await connection.locator('time').count(), 1)
     assert(await checkButton.evaluate(el => el.classList.contains('primary-button-accent')))
     statusResult = 'invalid'
     await checkButton.click()
     await connection.getByText('登录失效', { exact: true }).waitFor()
+    await quota.getByText('（上次记录）').waitFor()
     assert(await loginButton.evaluate(el => el.classList.contains('primary-button-accent')))
     statusResult = 'ready'
     await checkButton.click()
@@ -134,6 +152,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     primary.summary.loginCheckedAt = new Date().toISOString()
     await refreshOnly(accountsPath)
     await connection.getByText('最近检测通过', { exact: true }).waitFor()
+    assert.equal(await quota.getByText('（上次记录）').count(), 0)
     assert.equal(await profile.locator('time').getAttribute('datetime'), primary.summary.loginCheckedAt)
     passed.push('probe-results-control-recovery-action-and-timestamp')
     for (const width of [1440, 390, 320]) {
@@ -141,6 +160,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       for (const dark of [false, true]) {
         await page.evaluate(d => document.documentElement.classList.toggle('dark', d), dark)
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+        assert(await quota.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '离线配额溢出 ' + width)
+        assert(await quota.getByText('剩余 2,450 / 3,500', { exact: true }).isVisible())
         assert(await navigation.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '三个标签应同时可见')
         assert.equal(await navigation.getByRole('link').count(), 3)
         await page.waitForFunction(() => Array.from(document.querySelectorAll('[aria-label="刷新状态"]')).filter(el => el.getClientRects().length).length === 1)
@@ -241,7 +262,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await main.getByRole('button', { name: '清除登录信息' }).click()
     await page.getByRole('button', { name: '确认清除' }).click()
     await connection.getByText('未登录', { exact: true }).waitFor()
-    assert.equal(await profile.getByText(/999|存储空间/).count(), 0)
+    assert.equal(await profile.getByText(/999|存储空间|离线配额/).count(), 0)
+    passed.push('offline-quota-refresh-warning-layout-and-logout')
     assert.equal(await checkButton.count(), 0)
     assert(pool.every(a => a.configured))
     await more.click()

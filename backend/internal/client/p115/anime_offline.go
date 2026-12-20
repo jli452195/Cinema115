@@ -110,6 +110,12 @@ func animePayload(m map[string]json.RawMessage) (map[string]json.RawMessage, err
 	if err != nil {
 		return nil, err
 	}
+	if cloudExplicitlyRejected(payload) {
+		if errors.Is(cloudSubmissionRejection(payload), ErrCloudQuotaExhausted) {
+			return nil, errors.Join(ErrAnimeSubmitRejected, ErrCloudQuotaExhausted)
+		}
+		return nil, ErrAnimeOfflineResponse
+	}
 	if _, exists := payload["state"]; exists {
 		_, ok, _, err := animeEnvelope(data)
 		if err != nil || !ok {
@@ -256,6 +262,9 @@ func (c *CloudClient) SubmitAnimeTask(ctx context.Context, cookie, hash, cid str
 		return err
 	}
 	if !ok {
+		if errors.Is(cloudSubmissionRejection(m), ErrCloudQuotaExhausted) {
+			return errors.Join(ErrAnimeSubmitRejected, ErrCloudQuotaExhausted)
+		}
 		if code > 0 && code != 10008 && (m["data"] == nil || string(m["data"]) == "null") {
 			return ErrAnimeSubmitRejected
 		}

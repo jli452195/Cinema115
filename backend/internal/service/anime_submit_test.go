@@ -64,6 +64,9 @@ func TestAnimeEnsureSubmitAcceptsUpstreamMissingTaskDefaults(t *testing.T) {
 			t.Error("unfixed credential")
 		}
 		switch {
+		case r.URL.Path == "/lixian/":
+			t.Error("番剧提交前不应请求离线配额")
+			w.WriteHeader(http.StatusTooManyRequests)
 		case r.Method == http.MethodGet && r.URL.Path == "/web/" && r.URL.Query().Get("ac") == "get_user_task" && r.URL.Query().Get("info_hash") == job.Snapshot.InfoHash:
 			reads++
 			_, _ = w.Write([]byte(`{"state":false,"errcode":10021,"error_msg":"用户任务不存在","info_hash":"","file_id":"","status":0,"percentDone":0,"display_percent":0,"display_status":""}`))
@@ -87,6 +90,9 @@ func TestAnimeEnsureSubmitAcceptsUpstreamMissingTaskDefaults(t *testing.T) {
 	}
 	if reads != 1 || writes != 1 {
 		t.Fatal("repeated submit or needless read-back", reads, writes)
+	}
+	if a, _ := f.accounts.Primary(""); a.Summary.OfflineQuotaKnown {
+		t.Fatal("未手动检测的主账号应保留未知余额", a.Summary)
 	}
 }
 

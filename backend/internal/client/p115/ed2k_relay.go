@@ -136,7 +136,8 @@ func CloudSubmissionCause(err error) error {
 // 不保存上游原文。不同接口的错误码可能复用，切号必须有明确的白名单语义。
 func cloudRejectionCause(m map[string]json.RawMessage) error {
 	state := string(m["state"])
-	if state != "false" && state != "0" || cloudRejectionCode(m) == 10008 || upstreamOK(m["success"]) ||
+	rejected := state == "false" || state == "0" || state == "" && cloudExplicitlyRejected(m)
+	if !rejected || cloudRejectionCode(m) == 10008 || upstreamOK(m["success"]) ||
 		m["file_id"] != nil || m["data"] != nil && string(m["data"]) != "null" {
 		return nil
 	}
@@ -171,6 +172,9 @@ func classifyED2KReceipt(raw []byte, link, cid string) error {
 		return cloudSubmissionRejection(m)
 	}
 	payload, err := animePayload(m)
+	if errors.Is(err, ErrCloudQuotaExhausted) && m["info_hash"] == nil && m["hash"] == nil && m["infoHash"] == nil && m["file_id"] == nil && !upstreamOK(m["success"]) {
+		return errors.Join(ErrCloudSubmissionRejected, ErrCloudQuotaExhausted)
+	}
 	if err != nil {
 		return ErrCloudSubmissionUncertain
 	}

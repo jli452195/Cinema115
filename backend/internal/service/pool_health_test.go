@@ -91,6 +91,11 @@ func TestPoolManualSummary(t *testing.T) {
 			case "unhealthy":
 				wantState = "invalid_credentials"
 			}
+			if tc != "without-quota" && tc != "unhealthy" && tc != "background" {
+				wantSummary.OfflineQuotaKnown = true
+				wantSummary.OfflineQuotaTotal = 10
+				wantSummary.OfflineQuotaCheckedAt = view.ED2KRelayQuota.CheckedAt
+			}
 			if view.ID != id || view.Pool.State != wantState || view.Revision != wantRevision || view.Summary != wantSummary {
 				t.Fatalf("状态、版本或资料不匹配 %s %d %+v", view.Pool.State, view.Revision, view.Summary)
 			}

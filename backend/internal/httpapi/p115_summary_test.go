@@ -2,10 +2,63 @@ package httpapi
 
 import (
 	"context"
-	"github.com/gin-gonic/gin"
-	"strm115/backend/internal/model"
+	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"strm115/backend/internal/client/p115"
+	"strm115/backend/internal/model"
 )
+
+type statusQuotaReader func(context.Context, string) (p115.CloudOfflineQuota, error)
+
+func (read statusQuotaReader) OfflineQuota(ctx context.Context, cookie string) (p115.CloudOfflineQuota, error) {
+	return read(ctx, cookie)
+}
+
+func TestP115PrimaryStatusCalibratesOfflineQuota(t *testing.T) {
+	_, accounts, id := setupAccountsAPI(t, nil, nil)
+	a, _ := accounts.Get(id)
+	r := gin.New()
+	calls := 0
+	reader := statusQuotaReader(func(ctx context.Context, cookie string) (p115.CloudOfflineQuota, error) {
+		calls++
+		if end, ok := ctx.Deadline(); !ok || time.Until(end) > 4*time.Second || cookie != a.Cookie {
+			t.Fatal("手动校准未固定凭据或未独立限时")
+		}
+		if calls == 2 {
+			if err := accounts.ConsumeOfflineQuota(a, 2); err != nil {
+				t.Fatal(err)
+			}
+			return p115.CloudOfflineQuota{}, context.DeadlineExceeded
+		}
+		return p115.CloudOfflineQuota{Known: true, Surplus: 7, Total: 10}, nil
+	})
+	RegisterP115Accounts(r.Group("/api/admin"), accounts, &summaryChecker{}, nil, nil, reader)
+	accountRequest(t, r, "GET", "/accounts/default/status", "", 200)
+	accountRequest(t, r, "GET", "/accounts", "", 200)
+	if calls != 0 {
+		t.Fatal("列表或小号登录检测触发主账号配额查询")
+	}
+	var checked int64
+	for i, want := range []int64{7, 5} {
+		out := accountRequest(t, r, "GET", "/accounts/"+id+"/status", "", 200)
+		var result struct {
+			Connected bool
+			Summary   model.P115Summary
+		}
+		if err := json.Unmarshal(out.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := accounts.Get(id)
+		q := got.Summary
+		if calls != i+1 || !result.Connected || result.Summary != q || q.LoginState != "ready" || !q.OfflineQuotaKnown || q.OfflineQuotaSurplus != want || q.OfflineQuotaTotal != 10 || q.OfflineQuotaCheckedAt <= 0 || i == 1 && q.OfflineQuotaCheckedAt != checked || got.Revision != a.Revision {
+			t.Fatal("主账号校准或失败后的余额保留异常", calls, q)
+		}
+		checked = q.OfflineQuotaCheckedAt
+	}
+}
 
 type summaryChecker struct {
 	calls, checks int

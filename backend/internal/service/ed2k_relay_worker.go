@@ -172,9 +172,9 @@ func (s *ED2KRelayService) selectAccount(ctx context.Context, j *model.ED2KRelay
 	if err != nil || account.UID == "" {
 		return err
 	}
-	// 只有真正选中且没有新鲜缓存的小号才主动读配额，未知不等于耗尽。
+	// 仅查询实际选中的未知或到期零余额小号。
 	if refreshQuota && s.members.RelayQuotaClient != nil {
-		q, err := s.members.refreshRelayQuota(ctx, account)
+		q, err := s.members.ensureRelayQuota(ctx, account)
 		if err == nil && q.Known && q.Surplus == 0 {
 			return s.reject(ctx, j, p115.ErrCloudQuotaExhausted)
 		}
@@ -204,7 +204,11 @@ func (s *ED2KRelayService) reserveRelayAccount(ctx context.Context, j *model.ED2
 		}
 		var v PoolAccountView
 		s.members.relayView(&v, account, primary)
-		return account, !v.ED2KRelayQuota.Known, nil
+		recheck := relayQuotaNeedsRecheck(v.ED2KRelayQuota, s.members.Pool.now())
+		if !recheck && v.ED2KRelayQuota.Surplus <= 0 {
+			return P115Account{}, false, s.reject(ctx, j, p115.ErrCloudQuotaExhausted)
+		}
+		return account, recheck, nil
 	}
 	busyCount, candidates, hasBusyPool, hasCoolingPool, err := s.relayAccountChoices(ctx, j, primary, mode)
 	if err != nil {
@@ -234,7 +238,7 @@ func (s *ED2KRelayService) reserveRelayAccount(ctx context.Context, j *model.ED2
 	if kind == "primary" {
 		return P115Account{}, false, s.advance(ctx, j, "primary_ready", "等待主账号提交", 0)
 	}
-	return account, !candidates[0].ED2KRelayQuota.Known, s.save(ctx, j)
+	return account, relayQuotaNeedsRecheck(candidates[0].ED2KRelayQuota, s.members.Pool.now()), s.save(ctx, j)
 }
 
 func setRelayExecutor(j *model.ED2KRelayJob, account P115Account, kind string) {
@@ -258,6 +262,7 @@ func (s *ED2KRelayService) relayAccountChoices(ctx context.Context, j *model.ED2
 	var candidates []PoolAccountView
 	hasBusyPool, hasCoolingPool := false, false
 	if mode != "primary_only" {
+		now := s.members.Pool.now()
 		for _, v := range s.members.AccountOptions() {
 			if !v.ED2KRelayEnabled || !v.ED2KRelayEligible || v.UID == primary.UID || slices.Contains(j.Attempt.TriedUIDs, v.UID) {
 				continue
@@ -267,7 +272,13 @@ func (s *ED2KRelayService) relayAccountChoices(ctx context.Context, j *model.ED2
 				continue
 			}
 			activeOnUID := busyCount[v.UID]
-			if v.ED2KRelayQuota.Known && v.ED2KRelayQuota.Surplus <= int64(activeOnUID) {
+			recheck := relayQuotaNeedsRecheck(v.ED2KRelayQuota, now)
+			// 余额待复核时只允许一个任务先占位，避免多条任务共用同一次复核的最后一个名额。
+			if recheck && activeOnUID > 0 {
+				hasBusyPool = true
+				continue
+			}
+			if !recheck && v.ED2KRelayQuota.Surplus <= int64(activeOnUID) {
 				if activeOnUID > 0 {
 					// 仍有在途任务占用该小号余量，等待其完成确认是否真正耗尽，不提前回退主号。
 					hasBusyPool = true
@@ -523,8 +534,10 @@ func (s *ED2KRelayService) submitOfflineChecked(ctx context.Context, j *model.ED
 	if errors.Is(err, ErrAccountChanged) {
 		return s.notSubmitted(ctx, j, "排队期间账号或中转授权已变化，未提交")
 	}
-	if err == nil && !account.Primary {
-		s.members.Pool.consumeRelayQuota(account.UID)
+	if account.Primary {
+		s.members.accounts.recordPrimarySubmission(account, 1, err)
+	} else {
+		s.members.recordRelaySubmission(account, 1, err)
 	}
 	s.invalidateTaskCache(account.UID)
 	if relayCanReject(err) {
@@ -543,13 +556,12 @@ func (s *ED2KRelayService) reject(ctx context.Context, j *model.ED2KRelayJob, er
 
 func (s *ED2KRelayService) rejectPoolGroup(ctx context.Context, group []*model.ED2KRelayJob, err error) error {
 	a := group[0].Attempt
-	quota := p115.CloudOfflineQuota{Known: p115.CloudSubmissionCause(err) == p115.ErrCloudQuotaExhausted}
 	until := p115.CloudRequestRetryAt(err)
 	if until.IsZero() {
-		until = time.Now().Add(time.Minute)
+		until = s.members.Pool.now().Add(time.Minute)
 	}
 	if account, ok := s.executor(a); ok {
-		s.members.Pool.recordRelayQuota(account, quota, until)
+		s.members.Pool.recordRelayQuota(account, p115.CloudOfflineQuota{}, until)
 		if p115.CloudSubmissionCause(err) == p115.ErrCloudCredentials {
 			if err := s.members.Pool.reportChecked(ctx, account, p115.ErrShareLoginRequired, nil); err != nil {
 				return err
@@ -1043,10 +1055,10 @@ func (s *ED2KRelayService) reservePoolBatch(ctx context.Context, jobs []*model.E
 	if len(group) < 2 {
 		return nil, zero, nil
 	}
-	if !v.ED2KRelayQuota.Known && s.members.RelayQuotaClient != nil {
+	if relayQuotaNeedsRecheck(v.ED2KRelayQuota, s.members.Pool.now()) && s.members.RelayQuotaClient != nil {
 		// 网络请求期间不占用选号锁，重新加锁后必须按最新占位及冷却重新计算容量。
 		s.selectionMu.Unlock()
-		q, readErr := s.members.refreshRelayQuota(ctx, account)
+		q, readErr := s.members.ensureRelayQuota(ctx, account)
 		s.selectionMu.Lock()
 		if readErr == nil && q.Known && q.Surplus == 0 {
 			readErr = p115.ErrCloudQuotaExhausted
@@ -1262,15 +1274,25 @@ func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.E
 		return s.notSubmittedGroup(saveCtx, toSend, "排队期间账号或中转授权已变化，未提交")
 	}
 	if relayCanReject(err) {
+		s.members.recordRelaySubmission(account, 0, err)
 		return s.rejectPoolGroup(saveCtx, toSend, err)
 	}
 	if err == nil {
 		matched := relayBatchReceipts(resources[:len(toSend)], results)
+		var accepted int64
+		var quotaErr error
+		for _, r := range matched {
+			if r.Confirmed && !r.Rejected {
+				accepted++
+			} else if r.Rejected && !r.Confirmed && errors.Is(r.RejectionCause, p115.ErrCloudQuotaExhausted) {
+				quotaErr = p115.ErrCloudQuotaExhausted
+			}
+		}
+		s.members.recordRelaySubmission(account, accepted, quotaErr)
 		wait := toSend[:0]
 		for i, j := range toSend {
 			r := matched[i]
-			switch {
-			case r.Rejected && !r.Confirmed:
+			if r.Rejected && !r.Confirmed {
 				rejection := errors.Join(&p115.CloudSubmissionRejection{Code: r.Code}, r.RejectionCause)
 				var saveErr error
 				if relayCanReject(rejection) {
@@ -1282,8 +1304,6 @@ func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.E
 					return saveErr
 				}
 				continue
-			case r.Confirmed && !r.Rejected:
-				s.members.Pool.consumeRelayQuota(account.UID)
 			}
 			wait = append(wait, j)
 		}
