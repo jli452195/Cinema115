@@ -20,6 +20,7 @@ const (
 type textBatchResult struct {
 	Relayed       int      `json:"relayed,omitempty"`
 	Succeeded     int      `json:"succeeded"`
+	WaitingReview int      `json:"waitingReview,omitempty"`
 	Failed        int      `json:"failed"`
 	Uncertain     int      `json:"uncertain,omitempty"`
 	Warnings      int      `json:"warnings"`
@@ -126,6 +127,11 @@ func (b *Telegram) recordShareTextResult(batch *messageBatch, operation string, 
 			}
 		}
 	}
+	var retry *service.ShareReviewRetryError
+	if errors.As(err, &retry) {
+		batch.summary().WaitingReview++
+		return
+	}
 	b.recordTextBatchResult(batch, operation, index, err, warning)
 }
 
@@ -206,6 +212,9 @@ func (batch *messageBatch) formatSummary(title string, remaining int) string {
 	}
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s\n%s %d 条，失败 %d 条", title, successLabel, result.Succeeded, result.Failed)
+	if result.WaitingReview > 0 {
+		fmt.Fprintf(&text, "，等待审核重试 %d 条", result.WaitingReview)
+	}
 	if result.Relayed > 0 {
 		fmt.Fprintf(&text, "，ED2K 已入队小号中转 %d 条，可在管理页查看进度", result.Relayed)
 	}

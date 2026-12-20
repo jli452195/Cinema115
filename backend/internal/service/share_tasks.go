@@ -21,6 +21,24 @@ type generationAccountCheckKey struct{}
 
 var errSourceShareReview = errors.New("原分享审核中，尚未执行转存")
 
+// ShareReviewRetryError 表示已安排自动重试，保留原始审核原因供调用方判断。
+type ShareReviewRetryError struct {
+	Err        error
+	Minutes    int
+	Retries    int
+	MaxRetries int
+}
+
+func (e *ShareReviewRetryError) Unwrap() error { return e.Err }
+
+func (e *ShareReviewRetryError) Error() string {
+	reason := "分享正在审核中"
+	if errors.Is(e.Err, p115.ErrShareSnapshotPending) && !errors.Is(e.Err, p115.ErrShareUnderReview) {
+		reason = "分享目录尚未就绪"
+	}
+	return fmt.Sprintf("%s，已安排 %d 分钟后自动重试（%d/%d），无需重复提交", reason, e.Minutes, e.Retries, e.MaxRetries)
+}
+
 type ShareTaskStore interface {
 	GetShareTask(context.Context, string) (model.ShareTask, error)
 	CompareShareTask(context.Context, model.ShareTask, model.ShareTask) (bool, error)
@@ -29,6 +47,7 @@ type ShareTaskStore interface {
 }
 
 type shareTaskRequest struct {
+	TelegramReply  *ShareTelegramReply   `json:"telegramReply,omitempty"`
 	Download       *downloadShareRequest `json:"download,omitempty"`
 	DirectoryLogID string                `json:"directoryLogId,omitempty"`
 	DirectoryEnded bool                  `json:"directoryEnded,omitempty"`
@@ -105,6 +124,9 @@ func (s *ShareTasks) prepareTaskRecord(ctx context.Context, input GenerateInput,
 	now := time.Now().UTC()
 	task := model.ShareTask{ID: id, Source: source, SourceURL: link, Mode: mode, Status: status, CreatedAt: now, UpdatedAt: now, MaxRetries: settings.ReviewRetryMax, RetryMinutes: settings.ReviewRetryMinutes}
 	req := shareTaskRequest{Input: input, Settings: settings}
+	if reply, ok := ctx.Value(shareTelegramReplyKey{}).(ShareTelegramReply); ok {
+		req.TelegramReply = &reply
+	}
 	req.DirectoryLogID, _ = ctx.Value(directoryGenerationKey{}).(string)
 	if err := s.save(ctx, &task, req); err != nil {
 		return nil, shareTaskRequest{}, err
@@ -244,8 +266,10 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 			if safe && req.Settings.ReviewRetryEnabled && s.Settings.Value().ReviewRetryEnabled && task.Retries < task.MaxRetries {
 				next := time.Now().UTC().Add(time.Duration(task.RetryMinutes) * time.Minute)
 				task.Status, task.NextRetryAt = "waiting_review", &next
-				err = fmt.Errorf("%w；已安排审核重试，%d 分钟后执行（%d/%d）", err, task.RetryMinutes, task.Retries, task.MaxRetries)
+				err = &ShareReviewRetryError{Err: err, Minutes: task.RetryMinutes, Retries: task.Retries, MaxRetries: task.MaxRetries}
+				task.Error = err.Error()
 			} else if task.Retries >= task.MaxRetries {
+				err = fmt.Errorf("%w；审核重试次数已用尽", err)
 				task.Error += "；审核重试次数已用尽"
 			}
 			req.RetrySafe = safe
@@ -256,9 +280,16 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 	defer cancel()
 	if saveErr := s.save(saveCtx, task, req); saveErr != nil {
 		task.Status = "running"
+		if retry, ok := err.(*ShareReviewRetryError); ok {
+			err = retry.Err
+		}
 		return result, errors.Join(err, saveErr)
 	}
-	s.notifySuccess(saveCtx, task.ID, req.Input, result, err)
+	if req.TelegramReply != nil {
+		s.notifyShareReply(saveCtx, task, req, result)
+	} else {
+		s.notifySuccess(saveCtx, task.ID, req.Input, result, err)
+	}
 	return result, err
 }
 
@@ -310,19 +341,25 @@ func (s *ShareTasks) retryDue(ctx context.Context, now time.Time) error {
 		} else if s.Cookie != nil {
 			cookie = s.Cookie()
 		}
+		// 手动重试即使在执行前取消，也要与上一轮终态通知区分。
+		if manual {
+			task.ManualRetries++
+		}
 		if (!manual && !initial && !s.Settings.Value().ReviewRetryEnabled) || (s.AccountCookie != nil && req.Settings.AccountID == "") || strings.TrimSpace(cookie) == "" {
 			task.Status, task.NextRetryAt = "cancelled", nil
 			task.Error = "审核重试已关闭，或原任务的 115 账号及登录凭据不可用，本次重试已停止"
 			task.UpdatedAt = time.Now().UTC()
-			if _, err := s.Store.CompareShareTask(ctx, before, task); err != nil {
+			changed, err := s.Store.CompareShareTask(ctx, before, task)
+			if err != nil {
 				return err
+			}
+			if changed {
+				s.notifyShareReply(ctx, &task, req, nil)
 			}
 			continue
 		}
 		task.Status, task.NextRetryAt = "running", nil
-		if manual {
-			task.ManualRetries++
-		} else if !initial {
+		if !manual && !initial {
 			task.Retries++
 		}
 		req.RetrySafe = false

@@ -6,12 +6,87 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"strm115/backend/internal/client/p115"
 )
+
+func TestShareRunsReviewRetryRetainsCauseAndReply(t *testing.T) {
+	cause := errors.Join(errSourceShareReview, p115.ErrShareUnderReview, p115.ErrShareSnapshotPending)
+	s, db, input := setupShareTasks(t, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
+		return nil, cause
+	}))
+	root, cancel := context.WithCancel(context.Background())
+	runs := NewShareRuns(root, s)
+	runShareWorker(t, runs, cancel)
+	input.Mode = "reshare"
+	reply := ShareTelegramReply{BotConfigID: "test-bot", ChatID: -42, SourceMessageID: 32, ThreadID: 5, EditMessageID: 99}
+	ctx := WithShareTelegramReply(WithShareReplyManaged(WithGenerationSource(root, "Telegram")), reply)
+	outcomes, err := runs.GenerateBatch(ctx, []GenerateInput{input})
+	if err != nil || len(outcomes) != 1 {
+		t.Fatal(outcomes, err)
+	}
+	err = outcomes[0].Err
+	var waiting *ShareReviewRetryError
+	if !errors.As(err, &waiting) || !errors.Is(err, errSourceShareReview) || !errors.Is(err, p115.ErrShareUnderReview) || !errors.Is(err, p115.ErrShareSnapshotPending) {
+		t.Fatal("队列丢失了等待状态或原始原因", err)
+	}
+	task := taskHistory(t, db)[0]
+	if task.Status != "waiting_review" || task.Error != "分享正在审核中，已安排 30 分钟后自动重试（0/2），无需重复提交" || task.Error != err.Error() {
+		t.Fatal(task.Status, task.Error)
+	}
+	var req shareTaskRequest
+	if err := json.Unmarshal(task.Request, &req); err != nil || req.TelegramReply == nil || !reflect.DeepEqual(*req.TelegramReply, reply) || strings.Contains(string(task.Request), "private-cookie") {
+		t.Fatal("任务回执位置或凭据脱敏有误", err)
+	}
+	settings := s.Settings.Value()
+	settings.ReviewRetryEnabled = false
+	if err := s.Settings.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runs.Generate(ctx, input)
+	if !errors.Is(err, p115.ErrShareUnderReview) || !errors.Is(err, errSourceShareReview) || errors.As(err, &waiting) {
+		t.Fatal("未安排重试时也应保留审核原因", err)
+	}
+}
+
+func TestShareRunsUsesEachSourceMessage(t *testing.T) {
+	s, db, input := setupShareTasks(t, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
+		return nil, p115.ErrShareUnderReview
+	}))
+	root, cancel := context.WithCancel(context.Background())
+	runs := NewShareRuns(root, s)
+	runShareWorker(t, runs, cancel)
+	reply := ShareTelegramReply{BotConfigID: "bot", BotID: "123", ChatID: 42, SourceMessageID: 100, SourceMessageIDs: []int64{101, 102, 0}, EditMessageID: 900}
+	ctx := WithShareTelegramReply(WithShareReplyManaged(WithGenerationSource(root, "Telegram")), reply)
+	inputs := []GenerateInput{input, input, input, input}
+	for i, code := range []string{"one", "two", "three", "four"} {
+		inputs[i].URL = "https://115.com/s/" + code
+	}
+	if _, err := runs.GenerateBatch(ctx, inputs); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{inputs[0].URL: 101, inputs[1].URL: 102, inputs[2].URL: 100, inputs[3].URL: 100}
+	for _, task := range taskHistory(t, db) {
+		var req shareTaskRequest
+		if err := json.Unmarshal(task.Request, &req); err != nil || req.TelegramReply == nil {
+			t.Fatal("缺少回执", err)
+		}
+		r := req.TelegramReply
+		if r.SourceMessageID != want[req.Input.URL] || r.EditMessageID != 0 || r.BotID != "123" || strings.Contains(string(task.Request), "sourceMessageIds") {
+			t.Fatal(req.Input.URL, r)
+		}
+		delete(want, req.Input.URL)
+	}
+	if len(want) != 0 {
+		t.Fatal("缺少来源任务", want)
+	}
+}
 
 func awaitRun(t *testing.T, runs *ShareRuns, id string) ShareRunView {
 	t.Helper()

@@ -43,6 +43,22 @@ func taskHistory(t *testing.T, db *storage.Store) []model.ShareTask {
 	return tasks
 }
 
+func TestShareReviewRetryReason(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{
+		{p115.ErrShareSnapshotPending, "分享目录尚未就绪"},
+		{p115.ErrShareUnderReview, "分享正在审核中"},
+		{errors.Join(p115.ErrShareSnapshotPending, p115.ErrShareUnderReview), "分享正在审核中"},
+	} {
+		retry := &ShareReviewRetryError{Err: tc.err, Minutes: 10, Retries: 1, MaxRetries: 3}
+		if retry.Error() != tc.reason+"，已安排 10 分钟后自动重试（1/3），无需重复提交" {
+			t.Error(retry.Error())
+		}
+	}
+}
+
 func TestReviewRetryLimitAndSuccess(t *testing.T) {
 	for _, passAt := range []int{2, 99} {
 		name := "审核通过后完成"
@@ -185,7 +201,8 @@ func TestShareTaskPersistenceFailureDoesNotScheduleRetry(t *testing.T) {
 	s, db, input := setupShareTasks(t, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) { return nil, p115.ErrShareUnderReview }))
 	s.Store = &failFinalTaskStore{ShareTaskStore: s.Store}
 	_, err := s.Generate(context.Background(), input)
-	if err == nil || !strings.Contains(err.Error(), "磁盘已满") {
+	var waiting *ShareReviewRetryError
+	if err == nil || !strings.Contains(err.Error(), "磁盘已满") || errors.As(err, &waiting) {
 		t.Fatal("没有报告持久化失败")
 	}
 	if err := db.InterruptShareTasks(context.Background()); err != nil {

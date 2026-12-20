@@ -126,7 +126,7 @@ func TestTelegramUnrecoverableResultNeverSendsPlaceholder(t *testing.T) {
 				t.Fatal(err)
 			}
 			saved := readRedactedState(t, b)
-			if saved.ShareReplyDigest == "" || !strings.Contains(saved.Pending.PreviewURL, "password=****") {
+			if saved.ShareReplyDigest == "" || !strings.Contains(saved.Pending.Text, "password=****") || saved.Pending.PreviewURL != "" {
 				t.Fatal("待发结果未脱敏")
 			}
 			switch cause {

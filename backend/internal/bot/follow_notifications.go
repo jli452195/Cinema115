@@ -42,6 +42,9 @@ func (m *Manager) PrepareFollowNotification(f model.Follow, baseURL string) (*mo
 }
 
 func notificationLabels(taskID string) (string, string) {
+	if strings.HasPrefix(taskID, model.ShareReplyNotificationPrefix) {
+		return "生成通知", "分享任务回执已发送"
+	}
 	if strings.HasPrefix(taskID, model.ED2KShareNotificationPrefix) {
 		return "ED2K 分享", "ED2K 分享结果已发送"
 	}

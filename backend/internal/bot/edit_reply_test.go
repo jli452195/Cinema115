@@ -98,7 +98,7 @@ func TestResultEditsStartMessage(t *testing.T) {
 }
 
 func TestPersistedEditsResumeAndMissingMessageFallback(t *testing.T) {
-	for _, response := range []string{"success", "unchanged", "missing"} {
+	for _, response := range []string{"success", "unchanged", "missing", "expired"} {
 		t.Run(response, func(t *testing.T) {
 			bot := newBatchTestBot(t, batchGeneratorFunc(func(context.Context, service.GenerateInput) (*service.GenerationResult, error) {
 				t.Error("补发结果重新执行了生成")
@@ -125,6 +125,11 @@ func TestPersistedEditsResumeAndMissingMessageFallback(t *testing.T) {
 						w.Write([]byte(`{"ok":false,"description":"Bad Request: message to edit not found"}`))
 						return
 					}
+					if response == "expired" {
+						w.WriteHeader(400)
+						w.Write([]byte(`{"ok":false,"description":"Bad Request: message can't be edited"}`))
+						return
+					}
 					w.Write([]byte(`{"ok":true,"result":{"message_id":900}}`))
 				case strings.HasSuffix(r.URL.Path, "/sendMessage"):
 					sends++
@@ -140,7 +145,7 @@ func TestPersistedEditsResumeAndMissingMessageFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantSends := 0
-			if response == "missing" {
+			if response == "missing" || response == "expired" {
 				wantSends = 1
 			}
 			if edits != 1 || sends != wantSends {

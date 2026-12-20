@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -60,7 +61,7 @@ func TestShareSuccessNotificationOnlyAfterPersistedSuccess(t *testing.T) {
 	}
 }
 
-func TestTelegramReviewRetrySendsIndependentSuccessNotification(t *testing.T) {
+func TestShareLegacyTelegramReviewRetrySendsIndependentSuccessNotification(t *testing.T) {
 	calls, notified := 0, 0
 	s, db, input := setupShareTasks(t, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
 		calls++
@@ -88,5 +89,74 @@ func TestTelegramReviewRetrySendsIndependentSuccessNotification(t *testing.T) {
 	}
 	if notified != 1 || calls != 2 || taskHistory(t, db)[0].Status != "success" {
 		t.Fatal("后台重试成功未发送通知")
+	}
+}
+
+type shareReplyRecorder struct {
+	notificationFunc
+	replies []ShareTelegramReply
+	manual  []int
+	errs    []error
+}
+
+func (n *shareReplyRecorder) NotifyShareReply(_ context.Context, reply ShareTelegramReply, _ string, manual int, _ GenerateInput, _ *GenerationResult, err error) error {
+	n.replies = append(n.replies, reply)
+	n.manual = append(n.manual, manual)
+	n.errs = append(n.errs, err)
+	return nil
+}
+
+func TestShareReplyRetrySilentUntilTerminalAndManualRetry(t *testing.T) {
+	calls := 0
+	s, db, input := setupShareTasks(t, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
+		calls++
+		if calls < 4 {
+			return &GenerationResult{Written: 1}, p115.ErrShareUnderReview
+		}
+		return &GenerationResult{Written: 2}, nil
+	}))
+	s.Settings.value.AccountID = "primary"
+	s.AccountCookie = func(string) string { return "UID=42_A" }
+	n := &shareReplyRecorder{notificationFunc: func(context.Context, string, string, GenerateInput, *GenerationResult, error) error {
+		t.Fatal("原会话回执不应再触发独立成功通知")
+		return nil
+	}}
+	s.Notifier = n
+	reply := ShareTelegramReply{BotConfigID: "bot", ChatID: 42, SourceMessageID: 9, EditMessageID: 10}
+	ctx := context.Background()
+	if _, err := s.Generate(WithShareTelegramReply(WithShareReplyManaged(ctx), reply), input); !errors.Is(err, p115.ErrShareUnderReview) {
+		t.Fatal(err)
+	}
+	restarted := &ShareTasks{Store: db, Generator: s.Generator, Settings: s.Settings, AccountCookie: s.AccountCookie, Notifier: n}
+	retry := func() {
+		t.Helper()
+		if err := restarted.retryDue(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry()
+	if calls != 2 || len(n.replies) != 0 {
+		t.Fatal("首次或中间重试重复入队", n.replies)
+	}
+	retry()
+	task := taskHistory(t, db)[0]
+	if task.Status != "review" || len(n.replies) != 1 || !reflect.DeepEqual(n.replies[0], reply) || n.manual[0] != 0 || n.errs[0] == nil || n.errs[0].Error() != task.Error {
+		t.Fatal(task.Status, n)
+	}
+	if results, err := restarted.RetryTasks(ctx, []string{task.ID}); err != nil || len(results) != 1 || !results[0].Accepted {
+		t.Fatal(results, err)
+	}
+	restarted.AccountCookie = func(string) string { return "" }
+	retry()
+	if calls != 3 || len(n.replies) != 2 || n.manual[1] != 1 || n.errs[1] == nil || taskHistory(t, db)[0].Status != "cancelled" {
+		t.Fatal("账号失效未取消手动重试或复用了上一轮通知编号", n)
+	}
+	restarted.AccountCookie = s.AccountCookie
+	if results, err := restarted.RetryTasks(ctx, []string{task.ID}); err != nil || len(results) != 1 || !results[0].Accepted {
+		t.Fatal(results, err)
+	}
+	retry()
+	if len(n.replies) != 3 || !reflect.DeepEqual(n.replies[2], reply) || n.manual[2] != 2 || n.errs[2] != nil {
+		t.Fatal("手动重试终态错误", n)
 	}
 }

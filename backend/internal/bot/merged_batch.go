@@ -38,7 +38,7 @@ func (b *Telegram) processMergedBatchPart(ctx context.Context, state *telegramSt
 	taskCtx, cancel := context.WithTimeout(ctx, service.ShareGenerationTimeout)
 	defer cancel()
 	taskCtx = service.WithGenerationBatch(service.WithGenerationSource(decorate(taskCtx), "Telegram"), batch.UpdateID, start+1, len(batch.Items))
-	taskCtx = service.WithShareReplyManaged(taskCtx)
+	taskCtx = b.shareReplyContext(taskCtx, batch, start, end)
 	outcomes, batchErr := generator.GenerateBatch(taskCtx, inputs)
 	if batch.summarizeLinks() {
 		if err := ctx.Err(); err != nil {

@@ -60,6 +60,90 @@ func TestNotificationMigrationRetryAndRetention(t *testing.T) {
 	}
 }
 
+func TestShareReplyNotificationMigrationAndRouting(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE telegram_notifications DROP COLUMN edit_message_id;
+INSERT INTO telegram_notifications(task_id,bot_id,chat_id,text,preview_url,due,created_at) VALUES('legacy','123',-42,'旧消息','',0,0);
+PRAGMA user_version=83;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion || version < 84 {
+		t.Fatal(version, err)
+	}
+	n := model.TelegramNotification{TaskID: model.ShareReplyNotificationPrefix + "task", BotID: "123", ChatID: -42, MessageID: 101, ThreadID: 8, EditMessageID: 900, Text: "审核结束"}
+	if err := s.SaveShareTask(ctx, model.ShareTask{ID: "task", Status: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueTelegramNotification(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version=83"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(time.Minute)
+	if due, err := s.DueTelegramNotifications(ctx, "123", -42, now); err != nil || len(due) != 1 || due[0].TaskID != "legacy" || due[0].EditMessageID != 0 {
+		t.Fatal(due, err)
+	}
+	if due, err := s.DueShareReplyNotifications(ctx, "123", []int64{42}, now); err != nil || len(due) != 0 {
+		t.Fatal(due, err)
+	}
+	due, err := s.DueShareReplyNotifications(ctx, "123", []int64{42, -42}, now)
+	if err != nil || len(due) != 1 || due[0].EditMessageID != 900 || due[0].MessageID != 101 || due[0].ThreadID != 8 {
+		t.Fatal(due, err)
+	}
+	if valid, err := s.ValidateTelegramNotification(ctx, due[0]); err != nil || !valid {
+		t.Fatal("终态回执未通过复核", err)
+	}
+	if err := s.CompleteTelegramNotification(ctx, due[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	var editID int64
+	if err := s.db.QueryRow("SELECT edit_message_id FROM telegram_notifications WHERE id=?", due[0].ID).Scan(&editID); err != nil || editID != 0 {
+		t.Fatal(editID, err)
+	}
+}
+
+func TestShareReplyNotificationChecksStatusAndManualRetries(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		key, status string
+		retries     int
+		want        bool
+	}{
+		{"task", "queued", 0, false},
+		{"task", "retry_queued", 0, false},
+		{"task:1", "running", 1, false},
+		{"task:1", "waiting_review", 1, false},
+		{"task", "success", 1, false},
+		{"task:1", "success", 1, true},
+		{"task:2", "cancelled", 2, true},
+		{"task", "review", 0, true},
+		{"missing", "failed", 0, false},
+		{"", "failed", 0, false},
+		{"task:", "failed", 0, false},
+		{"task:0", "failed", 0, false},
+		{"task:1:2", "failed", 1, false},
+		{"task:invalid", "failed", 0, false},
+	} {
+		if err := s.SaveShareTask(ctx, model.ShareTask{ID: "task", Status: tc.status, ManualRetries: tc.retries}); err != nil {
+			t.Fatal(err)
+		}
+		n := model.TelegramNotification{TaskID: model.ShareReplyNotificationPrefix + tc.key}
+		if got, err := s.ValidateTelegramNotification(ctx, n); err != nil || got != tc.want {
+			t.Errorf("回执 %q，状态 %s，手动重试 %d 次，复核结果 %t，错误 %v", tc.key, tc.status, tc.retries, got, err)
+		}
+	}
+}
+
 func TestTelegramNotificationPhotoProgressSurvivesRetryAndInitialization(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()

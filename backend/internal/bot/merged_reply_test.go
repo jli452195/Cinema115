@@ -14,17 +14,39 @@ func TestMergedReplySummarizesSuccessReviewAndCounts(t *testing.T) {
 	inputs := []service.GenerateInput{{URL: "https://115.com/s/a", Password: "abcd"}, {URL: "https://115.com/s/b"}, {URL: "https://115.com/s/c"}}
 	out := []service.BatchOutcome{
 		{Result: &service.GenerationResult{ReshareURL: "https://115.com/s/own", Cleaned: true, Written: 3, MetadataWritten: 2}},
-		{Err: fmt.Errorf("%w；已安排审核重试", p115.ErrShareUnderReview)},
+		{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6}},
 		{Result: &service.GenerationResult{ReshareURL: "https://115.com/s/own", Cleaned: true, Written: 1}},
 	}
 	text, preview := formatMergedReply(inputs, out)
-	for _, want := range []string{"成功 2 个，失败 1 个", "https://115.com/s/a?password=abcd", "https://115.com/s/b", "已安排审核重试", "生成 STRM：成功 4 个，失败 0 个", "元数据：成功 2 个，失败 0 个"} {
+	for _, want := range []string{"部分完成（等待审核重试）", "成功 2 个，等待审核重试 1 个，失败 0 个", "https://115.com/s/a?password=abcd", "https://115.com/s/b", "已安排 30 分钟后自动重试", "生成 STRM：成功 4 个，失败 0 个", "元数据：成功 2 个，失败 0 个"} {
 		if !strings.Contains(text, want) {
 			t.Fatal("汇总缺少内容", want, text)
 		}
 	}
-	if strings.Count(text, "https://115.com/s/own") != 1 || preview != "https://115.com/s/own" || strings.Contains(text, "【1/3】") {
+	if strings.Count(text, "https://115.com/s/own") != 1 || preview != "" || strings.Contains(text, "【1/3】") || !strings.HasPrefix(text, "⏳") {
 		t.Fatal("重复新链接或未合并回复", text)
+	}
+}
+
+func TestMergedReplyWaitingAndFailure(t *testing.T) {
+	inputs := []service.GenerateInput{{URL: "https://115.com/s/a"}, {URL: "https://115.com/s/b"}}
+	wait := service.BatchOutcome{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6}}
+	failed := service.BatchOutcome{Err: p115.ErrShareUnderReview}
+	for _, tc := range []struct {
+		out          []service.BatchOutcome
+		title, stats string
+	}{
+		{[]service.BatchOutcome{wait, wait}, "⏳ 【115网盘】转存再分享再生成 STRM 等待审核重试", "等待审核重试 2 个"},
+		{[]service.BatchOutcome{wait, failed}, "⚠️ 【115网盘】转存再分享再生成 STRM 部分完成", "成功 0 个，等待审核重试 1 个，失败 1 个"},
+		{[]service.BatchOutcome{failed, failed}, "❌ 【115网盘】转存再分享再生成 STRM 失败", "成功 0 个，失败 2 个"},
+	} {
+		text, preview := formatMergedReply(inputs, tc.out)
+		if !strings.HasPrefix(text, tc.title+"\n\n📊 链接统计："+tc.stats+"\n") || strings.Contains(text, "📁") || strings.Contains(text, "📦") || preview != "" {
+			t.Fatal(text)
+		}
+		if strings.Contains(text, "⏳ 等待审核重试：") != (tc.out[0].Err == wait.Err) || strings.Contains(text, "❌ 失败链接：") != (tc.out[1].Err == failed.Err) {
+			t.Fatal(text)
+		}
 	}
 }
 
@@ -63,13 +85,13 @@ func TestMergedReplyDistinguishesOriginalShares(t *testing.T) {
 	inputs := []service.GenerateInput{{URL: "https://115.com/s/self"}}
 	out := []service.BatchOutcome{{Result: &service.GenerationResult{Mode: "direct", Written: 1}}}
 	text, preview := formatMergedReply(inputs, out)
-	if !strings.Contains(text, "原分享直接生成") || strings.Contains(text, "转存再分享") || strings.Contains(text, "新链接") || preview != inputs[0].URL {
+	if !strings.Contains(text, "原分享直接生成") || strings.Contains(text, "转存再分享") || strings.Contains(text, "新链接") || preview != "" {
 		t.Fatal("本人分享误报转存或新链接", text)
 	}
 	inputs = append(inputs, service.GenerateInput{URL: "https://115.com/s/other"})
 	out = append(out, service.BatchOutcome{Result: &service.GenerationResult{Written: 2, ReshareURL: "https://115.com/s/new", Cleaned: true}})
 	text, preview = formatMergedReply(inputs, out)
-	if strings.Count(text, "原分享直接生成") != 1 || !strings.Contains(text, "成功 2 个，失败 0 个") || preview != "https://115.com/s/new" {
+	if strings.Count(text, "原分享直接生成") != 1 || !strings.Contains(text, "成功 2 个，失败 0 个") || preview != "" {
 		t.Fatal("混合批次汇总错误", text)
 	}
 }

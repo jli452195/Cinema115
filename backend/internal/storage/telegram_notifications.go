@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,8 +22,8 @@ func enqueueTelegramNotification(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, n model.TelegramNotification) error {
 	now := time.Now().Unix()
-	result, err := db.ExecContext(ctx, `INSERT INTO telegram_notifications(task_id,bot_id,chat_id,message_id,thread_id,text,parse_mode,preview_url,photo_url,photo_sent,due,created_at,anime_job_id,anime_generation,anime_kind,anime_phase,anime_block_code,anime_bot_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,bot_id,chat_id) DO NOTHING`,
-		n.TaskID, n.BotID, n.ChatID, n.MessageID, n.ThreadID, n.Text, n.ParseMode, n.PreviewURL, n.PhotoURL, n.PhotoSent, now, now, n.AnimeJobID, n.AnimeGeneration, n.AnimeKind, n.AnimePhase, n.AnimeBlockCode, n.AnimeBotID)
+	result, err := db.ExecContext(ctx, `INSERT INTO telegram_notifications(task_id,bot_id,chat_id,message_id,edit_message_id,thread_id,text,parse_mode,preview_url,photo_url,photo_sent,due,created_at,anime_job_id,anime_generation,anime_kind,anime_phase,anime_block_code,anime_bot_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,bot_id,chat_id) DO NOTHING`,
+		n.TaskID, n.BotID, n.ChatID, n.MessageID, n.EditMessageID, n.ThreadID, n.Text, n.ParseMode, n.PreviewURL, n.PhotoURL, n.PhotoSent, now, now, n.AnimeJobID, n.AnimeGeneration, n.AnimeKind, n.AnimePhase, n.AnimeBlockCode, n.AnimeBotID)
 	if err != nil {
 		return fmt.Errorf("保存 Telegram 通知: %w", err)
 	}
@@ -48,24 +49,32 @@ func enqueueTelegramNotification(ctx context.Context, db interface {
 }
 
 func (s *Store) DueTelegramNotifications(ctx context.Context, botID string, chatID int64, now time.Time) ([]model.TelegramNotification, error) {
-	return s.dueTelegramNotifications(ctx, botID, now, `chat_id=? AND task_id NOT GLOB ?`, chatID, model.ED2KShareNotificationPrefix+"*")
+	return s.dueTelegramNotifications(ctx, botID, now, `chat_id=? AND task_id NOT GLOB ? AND task_id NOT GLOB ?`, chatID, model.ED2KShareNotificationPrefix+"*", model.ShareReplyNotificationPrefix+"*")
 }
 
 // DueED2KShareNotifications 只查询当前允许投递的来源会话。
 func (s *Store) DueED2KShareNotifications(ctx context.Context, botID string, chatIDs []int64, now time.Time) ([]model.TelegramNotification, error) {
+	return s.dueChatNotifications(ctx, botID, chatIDs, now, model.ED2KShareNotificationPrefix)
+}
+
+func (s *Store) DueShareReplyNotifications(ctx context.Context, botID string, chatIDs []int64, now time.Time) ([]model.TelegramNotification, error) {
+	return s.dueChatNotifications(ctx, botID, chatIDs, now, model.ShareReplyNotificationPrefix)
+}
+
+func (s *Store) dueChatNotifications(ctx context.Context, botID string, chatIDs []int64, now time.Time, prefix string) ([]model.TelegramNotification, error) {
 	if len(chatIDs) == 0 {
 		return nil, nil
 	}
 	chats, err := json.Marshal(chatIDs)
 	if err != nil {
-		return nil, fmt.Errorf("编码 ED2K 分享通知会话: %w", err)
+		return nil, fmt.Errorf("编码分享通知会话: %w", err)
 	}
-	return s.dueTelegramNotifications(ctx, botID, now, `chat_id IN (SELECT value FROM json_each(?)) AND task_id GLOB ?`, string(chats), model.ED2KShareNotificationPrefix+"*")
+	return s.dueTelegramNotifications(ctx, botID, now, `chat_id IN (SELECT value FROM json_each(?)) AND task_id GLOB ?`, string(chats), prefix+"*")
 }
 
 func (s *Store) dueTelegramNotifications(ctx context.Context, botID string, now time.Time, filter string, args ...any) ([]model.TelegramNotification, error) {
 	parameters := append([]any{botID, now.Unix()}, args...)
-	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,bot_id,chat_id,message_id,thread_id,text,parse_mode,preview_url,photo_url,photo_sent,attempts,anime_job_id,anime_generation,anime_kind,anime_phase,anime_block_code,anime_bot_id FROM telegram_notifications WHERE status='pending' AND bot_id=? AND due<=? AND `+filter+` ORDER BY due,id LIMIT 20`, parameters...)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,bot_id,chat_id,message_id,edit_message_id,thread_id,text,parse_mode,preview_url,photo_url,photo_sent,attempts,anime_job_id,anime_generation,anime_kind,anime_phase,anime_block_code,anime_bot_id FROM telegram_notifications WHERE status='pending' AND bot_id=? AND due<=? AND `+filter+` ORDER BY due,id LIMIT 20`, parameters...)
 	if err != nil {
 		return nil, fmt.Errorf("查询待发送通知: %w", err)
 	}
@@ -73,7 +82,7 @@ func (s *Store) dueTelegramNotifications(ctx context.Context, botID string, now 
 	result := make([]model.TelegramNotification, 0, 20)
 	for rows.Next() {
 		var n model.TelegramNotification
-		if err := rows.Scan(&n.ID, &n.TaskID, &n.BotID, &n.ChatID, &n.MessageID, &n.ThreadID, &n.Text, &n.ParseMode, &n.PreviewURL, &n.PhotoURL, &n.PhotoSent, &n.Attempts, &n.AnimeJobID, &n.AnimeGeneration, &n.AnimeKind, &n.AnimePhase, &n.AnimeBlockCode, &n.AnimeBotID); err != nil {
+		if err := rows.Scan(&n.ID, &n.TaskID, &n.BotID, &n.ChatID, &n.MessageID, &n.EditMessageID, &n.ThreadID, &n.Text, &n.ParseMode, &n.PreviewURL, &n.PhotoURL, &n.PhotoSent, &n.Attempts, &n.AnimeJobID, &n.AnimeGeneration, &n.AnimeKind, &n.AnimePhase, &n.AnimeBlockCode, &n.AnimeBotID); err != nil {
 			return nil, fmt.Errorf("读取通知: %w", err)
 		}
 		result = append(result, n)
@@ -96,6 +105,12 @@ func (s *Store) ValidateTelegramNotification(ctx context.Context, n model.Telegr
 		if err != nil {
 			return false, fmt.Errorf("复核待发送 ED2K 分享通知: %w", err)
 		}
+	} else if key, ok := strings.CutPrefix(n.TaskID, model.ShareReplyNotificationPrefix); ok {
+		var err error
+		current, err = s.shareReplyNotificationCurrent(ctx, key)
+		if err != nil {
+			return false, fmt.Errorf("复核待发送分享回执: %w", err)
+		}
 	} else if n.AnimeJobID != "" {
 		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_notifications t JOIN anime_notification_events e ON e.job_id=t.anime_job_id AND e.generation=t.anime_generation AND e.kind=t.anime_kind AND e.phase=t.anime_phase AND e.block_code=t.anime_block_code AND e.bot_id=t.anime_bot_id JOIN anime_download_jobs j ON j.id=e.job_id JOIN anime_subscriptions p ON p.id=e.subscription_id JOIN anime_notification_settings c ON c.id=1 WHERE t.id=? AND t.status='pending' AND e.processed=1 AND e.invalidated=0 AND c.bot_id=e.bot_id AND CASE e.kind WHEN 'downloaded' THEN c.download_complete WHEN 'organized' THEN c.organized WHEN 'failed' THEN c.failed ELSE 0 END AND `+animeNotificationCurrentSQL+`)`, n.ID, time.Now().UnixMilli()).Scan(&current)
 		if err != nil {
@@ -112,6 +127,35 @@ func (s *Store) ValidateTelegramNotification(ctx context.Context, n model.Telegr
 		return false, err
 	}
 	return false, nil
+}
+
+func (s *Store) shareReplyNotificationCurrent(ctx context.Context, key string) (bool, error) {
+	taskID, suffix, manual := strings.Cut(key, ":")
+	if taskID == "" {
+		return false, nil
+	}
+	expected := 0
+	if manual {
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n <= 0 || strconv.Itoa(n) != suffix {
+			return false, nil
+		}
+		expected = n
+	}
+	var status string
+	var retries int
+	err := s.db.QueryRowContext(ctx, `SELECT status, COALESCE(json_extract(record,'$.manualRetries'),0) FROM share_tasks WHERE id=?`, taskID).Scan(&status, &retries)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case "queued", "running", "waiting_review", "retry_queued":
+		return false, nil
+	}
+	return retries == expected, nil
 }
 
 func (s *Store) poolNotificationCurrent(ctx context.Context, n model.TelegramNotification, rawID string) (bool, error) {
@@ -157,7 +201,7 @@ func (s *Store) CompleteTelegramNotification(ctx context.Context, id int64, deli
 		status = "sent"
 	}
 	// 留下轻量去重记录，发送结束后不继续保存消息正文。
-	_, err := s.db.ExecContext(ctx, `UPDATE telegram_notifications SET status=?,text='',parse_mode='',preview_url='',photo_url='',photo_sent=0 WHERE id=?`, status, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE telegram_notifications SET status=?,edit_message_id=0,text='',parse_mode='',preview_url='',photo_url='',photo_sent=0 WHERE id=?`, status, id)
 	if err != nil {
 		return fmt.Errorf("保存通知投递结果: %w", err)
 	}

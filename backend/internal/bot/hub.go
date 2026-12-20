@@ -66,8 +66,19 @@ func (h *Hub) newManager(profile BotProfile, receiveShare bool) *Manager {
 	ed2kShareEnabled := h.ED2KShare != nil && h.profiles.ed2kShareBotID() == profile.ID
 	cfg := BotConfig{Token: profile.Token, AllowedChatIDs: profile.AllowedChatIDs, NotificationChatID: profile.NotificationChatID, Enabled: pollsMessages(profile), Identity: profile.Identity}
 	m := &Manager{config: cfg, source: "web", wake: make(chan struct{}, 1)}
+	allowed, _ := parseAllowedChats(profile.AllowedChatIDs)
+	chats := make([]int64, 0, len(allowed))
+	for id := range allowed {
+		chats = append(chats, id)
+	}
+	m.shareReplyChats = func() []int64 {
+		current, err := h.profiles.Get(profile.ID)
+		if err != nil || !current.Enabled || current.Revision != profile.Revision {
+			return nil
+		}
+		return chats
+	}
 	if ed2kShareEnabled {
-		allowed, _ := parseAllowedChats(profile.AllowedChatIDs)
 		privateChats := make([]int64, 0, len(allowed))
 		for id := range allowed {
 			if id > 0 {
@@ -433,6 +444,36 @@ func (h *Hub) Run(ctx context.Context) error {
 	return nil
 }
 
+func (h *Hub) NotifyShareReply(ctx context.Context, reply service.ShareTelegramReply, taskID string, manualRetries int, input service.GenerateInput, result *service.GenerationResult, finalErr error) error {
+	if err := h.ValidateSelection(reply.BotConfigID, false); err != nil {
+		return err
+	}
+	profile, err := h.profiles.Get(reply.BotConfigID)
+	if err != nil {
+		return err
+	}
+	currentBotID := strings.SplitN(profile.Token, ":", 2)[0]
+	if reply.BotID != "" && reply.BotID != currentBotID {
+		return fmt.Errorf("%w：原配置已换绑其他 Bot，无法发送分享回执", ErrConfig)
+	}
+	allowed, err := parseAllowedChats(profile.AllowedChatIDs)
+	if err != nil || !allowed[reply.ChatID] {
+		return fmt.Errorf("%w：原聊天已不在 Bot 允许列表中", ErrConfig)
+	}
+	if h.Notifications == nil {
+		return fmt.Errorf("通知存储未初始化")
+	}
+	key := model.ShareReplyNotificationPrefix + taskID
+	if manualRetries > 0 {
+		key += ":" + strconv.Itoa(manualRetries)
+	}
+	text, _ := formatShareReply(input, service.AutomationSettings{}, result, finalErr, 1, 1)
+	return h.Notifications.EnqueueTelegramNotification(ctx, model.TelegramNotification{
+		TaskID: key, BotID: currentBotID, ChatID: reply.ChatID,
+		MessageID: reply.SourceMessageID, ThreadID: reply.ThreadID, EditMessageID: reply.EditMessageID, Text: text,
+	})
+}
+
 func (h *Hub) NotifyShareSuccess(ctx context.Context, botConfigID, taskID string, input service.GenerateInput, result *service.GenerationResult, generationErr error) error {
 	if botConfigID == "" {
 		return nil
@@ -515,6 +556,7 @@ func (h *Hub) ClearToken(id string, revision uint64) error {
 }
 
 var _ service.ShareSuccessNotifier = (*Hub)(nil)
+var _ service.ShareReplyNotifier = (*Hub)(nil)
 var _ service.ShareBatchSuccessNotifier = (*Hub)(nil)
 
 func isBotConfigError(err error) bool {

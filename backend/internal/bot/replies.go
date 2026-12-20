@@ -66,9 +66,11 @@ func formatShareReply(input service.GenerateInput, settings service.AutomationSe
 		err = errors.New("生成器未返回处理结果")
 	}
 	source := replySource(input)
-	preview := source
+	var retry *service.ShareReviewRetryError
 	var text strings.Builder
-	if err == nil && result != nil && result.MetadataFailed > 0 {
+	if errors.As(err, &retry) {
+		fmt.Fprintf(&text, "⏳ 【115网盘】%s 等待审核重试", operation)
+	} else if err == nil && result != nil && result.MetadataFailed > 0 {
 		fmt.Fprintf(&text, "⚠️ 【115网盘】%s 完成（元数据部分失败，可再次提交重试）", operation)
 	} else if err == nil && result != nil && result.Failed > 0 {
 		fmt.Fprintf(&text, "⚠️ 【115网盘】%s 完成（部分 STRM 失败，可再次提交重试）", operation)
@@ -82,7 +84,9 @@ func formatShareReply(input service.GenerateInput, settings service.AutomationSe
 	if total > 1 {
 		fmt.Fprintf(&text, "【%d/%d】", index, total)
 	}
-	if err != nil {
+	if retry != nil {
+		fmt.Fprintf(&text, "\n\n⏳ 状态：%s\n🔗 原链接：%s", retry.Error(), source)
+	} else if err != nil {
 		reason := err.Error()
 		if errors.Is(err, p115.ErrShareUnderReview) {
 			message := "分享链接审核中，无法生成 STRM"
@@ -106,11 +110,10 @@ func formatShareReply(input service.GenerateInput, settings service.AutomationSe
 				text.WriteString("\n\n🔗 已创建的分享：")
 			}
 			text.WriteString(result.ReshareURL)
-			if err == nil {
-				preview = result.ReshareURL
-			}
 		}
-		fmt.Fprintf(&text, "\n\n📁 生成 STRM：成功 %d 个，失败 %d 个\n📦 元数据：成功 %d 个，失败 %d 个", result.Written, result.Failed, result.MetadataWritten, result.MetadataFailed)
+		if err == nil || result.Written+result.Failed+result.MetadataWritten+result.MetadataFailed+result.ConflictRenamed > 0 || len(result.Files)+len(result.MetadataFiles) > 0 {
+			fmt.Fprintf(&text, "\n\n📁 生成 STRM：成功 %d 个，失败 %d 个\n📦 元数据：成功 %d 个，失败 %d 个", result.Written, result.Failed, result.MetadataWritten, result.MetadataFailed)
+		}
 		if result.ConflictRenamed > 0 {
 			fmt.Fprintf(&text, "\n🛡 同名内容不同：已保留旧文件，另存 %d 个", result.ConflictRenamed)
 		}
@@ -128,5 +131,5 @@ func formatShareReply(input service.GenerateInput, settings service.AutomationSe
 			fmt.Fprintf(&text, "\n📂 临时目录 ID：%s，请按任务记录核对清理状态", result.TempDirectoryID)
 		}
 	}
-	return shortReply(text.String(), 1800), preview
+	return shortReply(text.String(), 1800), ""
 }

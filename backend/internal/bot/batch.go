@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"strm115/backend/internal/model"
@@ -36,6 +37,21 @@ type messageBatch struct {
 	MessageID           int64                       `json:"messageID,omitempty"`
 	ThreadID            int64                       `json:"threadID,omitempty"`
 	StatusMessageID     int64                       `json:"statusMessageID,omitempty"`
+}
+
+func (b *Telegram) shareReplyContext(ctx context.Context, batch *messageBatch, start, end int) context.Context {
+	reply := service.ShareTelegramReply{BotConfigID: b.BotID, BotID: strings.SplitN(b.Token, ":", 2)[0], ChatID: batch.ChatID, SourceMessageID: batch.MessageID, ThreadID: batch.ThreadID}
+	if start < len(batch.SourceMessageIDs) {
+		if end-start > 1 {
+			reply.SourceMessageIDs = batch.SourceMessageIDs[start:min(end, len(batch.SourceMessageIDs))]
+		} else if batch.SourceMessageIDs[start] > 0 {
+			reply.SourceMessageID = batch.SourceMessageIDs[start]
+		}
+	}
+	if !batch.summarizeLinks() && batch.StatusMessageID > 0 {
+		reply.EditMessageID = batch.StatusMessageID
+	}
+	return service.WithShareTelegramReply(service.WithShareReplyManaged(ctx), reply)
 }
 
 // 按业务保存提交进度。需要凭据快照的转存批次在重启后停止剩余链接。
@@ -81,7 +97,7 @@ func (b *Telegram) processBatchLink(ctx context.Context, state *telegramState) e
 	defer cancel()
 	taskCtx = service.WithGenerationSource(decorate(taskCtx), "Telegram")
 	taskCtx = service.WithGenerationBatch(taskCtx, batch.UpdateID, index+1, len(batch.Items))
-	taskCtx = service.WithShareReplyManaged(taskCtx)
+	taskCtx = b.shareReplyContext(taskCtx, batch, index, index+1)
 	result, genErr := b.Generator.Generate(taskCtx, input)
 	if batch.summarizeLinks() {
 		if err := ctx.Err(); err != nil {

@@ -13,6 +13,7 @@ import (
 // 每个合并批次仅显示一次结果，正文预留统计和新链接，超长列表留在任务记录中。
 func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchOutcome) (string, string) {
 	success, failure := make([]string, 0, len(inputs)), make([]string, 0, len(inputs))
+	waiting := make([]string, 0, len(inputs))
 	written, failed, metadata, metadataFailed, conflictRenamed, remaining := 0, 0, 0, 0, 0, 0
 	newURL, tempID := "", ""
 	cleaned := true
@@ -29,17 +30,17 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 			cached++
 			link += "（已复用快照）"
 		}
-		if out.Err == nil && out.Result != nil {
+		var retry *service.ShareReviewRetryError
+		if errors.As(out.Err, &retry) {
+			waiting = append(waiting, "• "+link+"\n  状态："+retry.Error())
+		} else if out.Err == nil && out.Result != nil {
 			success = append(success, "• "+link)
 		} else {
 			reason := "生成器未返回结果"
 			if out.Err != nil {
 				reason = strings.Join(strings.Fields(out.Err.Error()), " ")
 				if errors.Is(out.Err, p115.ErrShareUnderReview) {
-					reason = "分享链接审核中，无法生成 STRM"
-					if strings.Contains(out.Err.Error(), "已安排审核重试") {
-						reason += "；已安排审核重试"
-					}
+					reason = strings.ReplaceAll(reason, p115.ErrShareUnderReview.Error(), "分享链接审核中，无法生成 STRM")
 				}
 			}
 			failure = append(failure, "• "+link+"\n  原因："+shortReply(reason, 180))
@@ -73,18 +74,27 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 		action = "复用已生成 STRM"
 	}
 	title := "✅ 【115网盘】" + action + " 完成"
-	if len(failure) > 0 {
-		title = "⚠️ 【115网盘】" + action + " 部分完成"
-	} else if metadataFailed > 0 {
-		title = "⚠️ 【115网盘】" + action + " 完成（元数据部分失败，可再次提交重试）"
+	stats := fmt.Sprintf("成功 %d 个，失败 %d 个", len(success), len(failure))
+	if len(waiting) > 0 {
+		stats = fmt.Sprintf("成功 %d 个，等待审核重试 %d 个，失败 %d 个", len(success), len(waiting), len(failure))
 	}
-	if len(success) == 0 {
+	switch {
+	case len(success) == 0 && len(waiting) == 0:
 		title = "❌ 【115网盘】" + action + " 失败"
 		if written > 0 {
 			title = "⚠️ 【115网盘】" + action + " 未完成（已有文件生成）"
 		}
+	case len(failure) > 0:
+		title = "⚠️ 【115网盘】" + action + " 部分完成"
+	case len(success) == 0:
+		title = "⏳ 【115网盘】" + action + " 等待审核重试"
+		stats = fmt.Sprintf("等待审核重试 %d 个", len(waiting))
+	case len(waiting) > 0:
+		title = "⏳ 【115网盘】" + action + " 部分完成（等待审核重试）"
+	case metadataFailed > 0:
+		title = "⚠️ 【115网盘】" + action + " 完成（元数据部分失败，可再次提交重试）"
 	}
-	header := fmt.Sprintf("%s\n\n📊 链接统计：成功 %d 个，失败 %d 个", title, len(success), len(failure))
+	header := title + "\n\n📊 链接统计：" + stats
 	foot := ""
 	if newURL != "" {
 		if cached == len(inputs) && len(inputs) > 0 {
@@ -95,7 +105,9 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 			foot = "\n\n🔗 已创建的分享：" + newURL
 		}
 	}
-	foot += fmt.Sprintf("\n\n📁 生成 STRM：成功 %d 个，失败 %d 个\n📦 元数据：成功 %d 个，失败 %d 个", written, failed, metadata, metadataFailed)
+	if len(waiting)+len(failure) == 0 || written+failed+metadata+metadataFailed+conflictRenamed+remaining > 0 {
+		foot += fmt.Sprintf("\n\n📁 生成 STRM：成功 %d 个，失败 %d 个\n📦 元数据：成功 %d 个，失败 %d 个", written, failed, metadata, metadataFailed)
+	}
 	if conflictRenamed > 0 {
 		foot += fmt.Sprintf("\n🛡 同名内容不同：已保留旧文件，另存 %d 个", conflictRenamed)
 	}
@@ -106,17 +118,21 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 		foot += "\n📂 临时目录保留，请查看任务记录"
 	}
 	budget := 3900 - telegramTextUnits(header+foot) - 100
-	sections := make([]string, 0, 2)
-	groups := [][]string{success, failure}
-	labels := []string{"✅ 成功链接：", "❌ 失败链接："}
+	sections := make([]string, 0, 3)
+	groups := [][]string{success, waiting, failure}
+	labels := []string{"✅ 成功链接：", "⏳ 等待审核重试：", "❌ 失败链接："}
+	left := 0
+	for _, group := range groups {
+		if len(group) > 0 {
+			left++
+		}
+	}
 	for i, group := range groups {
 		if len(group) == 0 {
 			continue
 		}
-		limit := budget
-		if i == 0 && len(failure) > 0 {
-			limit = budget / 2
-		}
+		limit := budget / left
+		left--
 		section := "\n\n" + labels[i]
 		shown := 0
 		for _, line := range group {
@@ -132,11 +148,7 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 		sections = append(sections, section)
 		budget -= telegramTextUnits(section)
 	}
-	preview := newURL
-	if preview == "" && len(inputs) > 0 {
-		preview = replySource(inputs[0])
-	}
-	return header + strings.Join(sections, "") + foot, preview
+	return header + strings.Join(sections, "") + foot, ""
 }
 
 func telegramTextUnits(text string) int { return len(utf16.Encode([]rune(text))) }

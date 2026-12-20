@@ -260,7 +260,7 @@ func (b *Telegram) call(ctx context.Context, method string, input, output any) e
 				return errTelegramEditMessageMissing
 			}
 		}
-		return fmt.Errorf("Telegram 更新消息失败（HTTP 400）")
+		return fmt.Errorf("Telegram 更新消息失败: %w", errTelegramBadRequest)
 	}
 	if resp.StatusCode != 200 {
 		if resp.StatusCode == http.StatusBadRequest {
@@ -460,9 +460,8 @@ func (b *Telegram) Run(ctx context.Context) error {
 					}
 					continue
 				}
-				if errors.Is(err, errTelegramEditMessageMissing) {
-					b.Logs.Append("Telegram", "", "Bot", "WARNING", "原状态消息已删除，将补发已保存结果")
-					// 提示被用户删除时补发已保存结果，不重新生成或转存。
+				if pending.EditMessageID > 0 && (errors.Is(err, errTelegramEditMessageMissing) || errors.Is(err, errTelegramBadRequest)) {
+					b.Logs.Append("Telegram", "", "Bot", "WARNING", "原状态消息已删除或无法编辑，将补发已保存结果")
 					pending.EditMessageID = 0
 					if state.Batch != nil {
 						state.Batch.StatusMessageID = 0

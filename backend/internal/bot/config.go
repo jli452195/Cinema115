@@ -57,6 +57,7 @@ type Manager struct {
 	wake               chan struct{}
 	newWorker          func(BotConfig) (*Telegram, error)
 	ed2kShareChats     func() []int64
+	shareReplyChats    func() []int64
 	Logs               *service.GenerationLogs // 启动 Run 前注入，运行期间不替换。
 	Notifications      NotificationStore       // 启动后台任务前注入。
 }

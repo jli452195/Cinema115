@@ -23,18 +23,18 @@ func TestShareReplyFormats(t *testing.T) {
 			t.Error("成功回复缺少字段", want)
 		}
 	}
-	if preview != result.ReshareURL {
-		t.Error("成功消息应预览新分享")
+	if preview != "" {
+		t.Error("成功消息不应预览分享")
 	}
-	err := fmt.Errorf("读取原分享: %w；已安排审核重试，30 分钟后执行", p115.ErrShareUnderReview)
-	text, preview = formatShareReply(input, settings, nil, err, 2, 3)
-	for _, want := range []string{"❌ 【115网盘】", "失败【2/3】", "分享链接审核中，无法生成 STRM", "已安排审核重试", "https://115.com/s/source?password=ayss"} {
+	err := fmt.Errorf("读取原分享: %w", &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6})
+	text, preview = formatShareReply(input, settings, &service.GenerationResult{}, err, 2, 3)
+	for _, want := range []string{"⏳ 【115网盘】", "等待审核重试【2/3】", "⏳ 状态：分享正在审核中，已安排 30 分钟后自动重试（0/6），无需重复提交", "🔗 原链接：https://115.com/s/source?password=ayss"} {
 		if !strings.Contains(text, want) {
-			t.Error("审核失败提示不完整", want)
+			t.Error("审核等待提示不完整", want)
 		}
 	}
-	if strings.Contains(text, "校验成功") || preview != "https://115.com/s/source?password=ayss" {
-		t.Error("失败消息误报成功或预览错误")
+	if strings.Contains(text, "❌") || strings.Contains(text, "请在审核通过后重新提交") || strings.Contains(text, "成功 0 个") || preview != "" {
+		t.Error("等待审核文案或预览错误", text)
 	}
 	result.Cleaned = false
 	result.TempDirectoryID = "123"

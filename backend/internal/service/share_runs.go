@@ -52,7 +52,17 @@ func (r *ShareRunResult) generationResult() *GenerationResult {
 	return &GenerationResult{Cached: r.Cached, Mode: r.Mode, Written: r.Count, Failed: r.Failed, Files: make([]GeneratedSTRM, r.Total), MetadataWritten: r.MetadataCount, MetadataFailed: r.MetadataFailed, MetadataFiles: make([]GeneratedMetadata, r.MetadataTotal), ConflictRenamed: r.ConflictRenamed, Directory: r.Directory, ReshareURL: r.ReshareURL, TempDirectoryID: r.TempDirectoryID, Cleaned: r.Cleaned}
 }
 
+// 队列仅向调用方展示脱敏后的原因，同时保留审核错误链。
+type shareRunReviewError struct {
+	detail string
+	cause  error
+}
+
+func (e *shareRunReviewError) Error() string { return e.detail }
+func (e *shareRunReviewError) Unwrap() error { return e.cause }
+
 type ShareRunItem struct {
+	err     error
 	TaskID  string          `json:"taskId"`
 	Status  string          `json:"status"`
 	Message string          `json:"message"`
@@ -439,6 +449,9 @@ func (s *ShareRuns) Submit(ctx context.Context, id string, inputs []GenerateInpu
 	if managed, _ := ctx.Value(shareReplyManagedKey{}).(bool); managed {
 		base = WithShareReplyManaged(base)
 	}
+	if reply, ok := ctx.Value(shareTelegramReplyKey{}).(ShareTelegramReply); ok {
+		base = WithShareTelegramReply(base, reply)
+	}
 	pinned := s.tasks.pinAccount(base)
 	if generationCookie(pinned, s.tasks.Cookie) == "" {
 		return ShareRunView{}, generationInputError("请在分享基础设置中选择已登录的 115 账号配置")
@@ -508,7 +521,7 @@ func (s *ShareRuns) Submit(ctx context.Context, id string, inputs []GenerateInpu
 	saveCtx, saveCancel := context.WithTimeout(runCtx, 10*time.Second)
 	defer saveCancel()
 	for i, input := range inputs {
-		task, req, err := s.tasks.prepareTask(saveCtx, input)
+		task, req, err := s.tasks.prepareTask(shareReplyItemContext(saveCtx, i), input)
 		if err != nil {
 			cancel()
 			for j := 0; j < i; j++ {
@@ -625,7 +638,9 @@ func (s *ShareRuns) GenerateBatch(ctx context.Context, inputs []GenerateInput) (
 		if item.Result != nil {
 			outcomes[i].Result = item.Result.generationResult()
 		}
-		if item.Status != "success" {
+		if item.err != nil {
+			outcomes[i].Err = item.err
+		} else if item.Status != "success" {
 			outcomes[i].Err = errors.New(item.Error)
 		}
 	}
@@ -744,6 +759,12 @@ func (s *ShareRuns) execute(run *shareRun) {
 				item.Status = "cancelled"
 			}
 			item.Error = generationErrorDetail(err, run.requests[i].Input)
+			var retry *ShareReviewRetryError
+			if errors.As(err, &retry) {
+				item.err = retry
+			} else if errors.Is(err, p115.ErrShareUnderReview) || errors.Is(err, p115.ErrShareSnapshotPending) {
+				item.err = &shareRunReviewError{detail: item.Error, cause: err}
+			}
 			item.Message = item.Error
 		}
 		s.mu.Unlock()

@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 83
+const schemaVersion = 84
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -184,6 +184,7 @@ PRAGMA user_version=6;`); err != nil {
 CREATE TABLE telegram_notifications (
  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
  bot_id TEXT NOT NULL, chat_id INTEGER NOT NULL, text TEXT NOT NULL,
+ edit_message_id INTEGER NOT NULL DEFAULT 0,
  preview_url TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
  due INTEGER NOT NULL, created_at INTEGER NOT NULL,
  status TEXT NOT NULL DEFAULT 'pending',
@@ -666,6 +667,17 @@ UPDATE ed2k_strm_resources SET record=json_remove(record,'$.settings','$.resourc
 		}
 		if _, err := tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS ed2k_relay_group ON ed2k_relay_jobs(temp_dir_group_id)"); err != nil {
 			return fmt.Errorf("创建中转共享目录索引: %w", err)
+		}
+	}
+	if version < 84 {
+		var exists int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('telegram_notifications') WHERE name='edit_message_id'").Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE telegram_notifications ADD COLUMN edit_message_id INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return fmt.Errorf("迁移 Telegram 回执消息编号: %w", err)
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

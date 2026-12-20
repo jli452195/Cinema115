@@ -18,6 +18,7 @@ type NotificationStore interface {
 	EnqueueTelegramNotification(context.Context, model.TelegramNotification) error
 	DueTelegramNotifications(context.Context, string, int64, time.Time) ([]model.TelegramNotification, error)
 	DueED2KShareNotifications(context.Context, string, []int64, time.Time) ([]model.TelegramNotification, error)
+	DueShareReplyNotifications(context.Context, string, []int64, time.Time) ([]model.TelegramNotification, error)
 	ValidateTelegramNotification(context.Context, model.TelegramNotification) (bool, error)
 	CompleteTelegramNotification(context.Context, int64, bool) error
 	MarkTelegramNotificationPhotoSent(context.Context, int64) error
@@ -122,12 +123,24 @@ func (m *Manager) deliverNotification(ctx context.Context, now time.Time) error 
 			}
 		}
 	}
+	if m.shareReplyChats != nil {
+		if chats := m.shareReplyChats(); len(chats) > 0 {
+			pending, err := m.Notifications.DueShareReplyNotifications(ctx, botID, chats, now)
+			if err != nil {
+				return err
+			}
+			if len(pending) > 0 && (n.ID == 0 || pending[0].ID < n.ID) {
+				n = pending[0]
+			}
+		}
+	}
 	if n.ID == 0 {
 		return nil
 	}
 	logKind, successMessage := notificationLabels(n.TaskID)
 	isED2KShare := strings.HasPrefix(n.TaskID, model.ED2KShareNotificationPrefix)
-	if !isED2KShare {
+	isShareReply := strings.HasPrefix(n.TaskID, model.ShareReplyNotificationPrefix)
+	if !isED2KShare && !isShareReply {
 		cfg.AllowedChatIDs = cfg.NotificationChatID
 	}
 	worker, err := m.newWorker(cfg)
@@ -147,6 +160,9 @@ func (m *Manager) deliverNotification(ctx context.Context, now time.Time) error 
 	if isED2KShare && (n.BotID != botID || n.ChatID <= 0 || m.ed2kShareChats == nil || !slices.Contains(m.ed2kShareChats(), n.ChatID)) {
 		return nil
 	}
+	if isShareReply && (n.BotID != botID || m.shareReplyChats == nil || !slices.Contains(m.shareReplyChats(), n.ChatID)) {
+		return nil
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	reply := pendingReply{ChatID: n.ChatID, MessageID: n.MessageID, ThreadID: n.ThreadID, Text: n.Text, PreviewURL: n.PreviewURL, ParseMode: n.ParseMode}
 	sendingPhoto := n.PhotoURL != "" && !n.PhotoSent
@@ -160,6 +176,13 @@ func (m *Manager) deliverNotification(ctx context.Context, now time.Time) error 
 			}
 		}
 		err = worker.call(sendCtx, "sendPhoto", input, nil)
+	} else if n.EditMessageID > 0 {
+		reply.EditMessageID = n.EditMessageID
+		err = worker.call(sendCtx, "editMessageText", reply.request(), nil)
+		if errors.Is(err, errTelegramEditMessageMissing) || errors.Is(err, errTelegramBadRequest) {
+			reply.EditMessageID = 0
+			err = worker.call(sendCtx, "sendMessage", reply.request(), nil)
+		}
 	} else {
 		err = worker.call(sendCtx, "sendMessage", reply.request(), nil)
 	}

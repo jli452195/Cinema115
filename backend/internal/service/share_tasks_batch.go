@@ -15,7 +15,7 @@ func (s *ShareTasks) GenerateBatch(ctx context.Context, inputs []GenerateInput) 
 	tasks := make([]*model.ShareTask, len(inputs))
 	requests := make([]shareTaskRequest, len(inputs))
 	for i, input := range inputs {
-		task, req, err := s.prepareTask(ctx, input)
+		task, req, err := s.prepareTask(shareReplyItemContext(ctx, i), input)
 		if err != nil {
 			// 尚未调用云端，已记录的任务明确标记失败。
 			for j := 0; j < i; j++ {
@@ -33,6 +33,14 @@ func (s *ShareTasks) GenerateBatch(ctx context.Context, inputs []GenerateInput) 
 func (s *ShareTasks) executePreparedBatch(ctx context.Context, tasks []*model.ShareTask, requests []shareTaskRequest, inputs []GenerateInput) ([]BatchOutcome, error) {
 	if len(tasks) != len(inputs) || len(requests) != len(inputs) {
 		return nil, fmt.Errorf("后台批次任务数量不一致")
+	}
+	if len(tasks) > 1 {
+		// 同一条汇总回执包含多个来源，单项重试只能回复原消息。
+		for _, req := range requests {
+			if req.TelegramReply != nil {
+				req.TelegramReply.EditMessageID = 0
+			}
+		}
 	}
 	_, mergeNotifications := s.Notifier.(ShareBatchSuccessNotifier)
 	mergeNotifications = mergeNotifications && len(inputs) > 1
