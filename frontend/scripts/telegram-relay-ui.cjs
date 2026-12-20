@@ -1,4 +1,4 @@
-// Every API is mocked; this test never sends a Telegram message.
+// 所有接口均使用模拟响应，测试不会发送 Telegram 消息。
 const assert = require('node:assert/strict'), path = require('node:path'), os = require('node:os'), fs = require('node:fs/promises')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homedir(), '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'))
 ;(async () => {
@@ -86,12 +86,23 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     const card = name => page.locator('.relay-card').filter({ has: page.getByRole('heading', { name, exact: true }) })
     const editor = () => page.getByRole('dialog', { name: /^(添加|编辑)转发规则$/, exact: true })
+    const delay = editor().getByRole('spinbutton', { name: '转发延迟（秒）', exact: true })
+    const saveRule = editor().getByRole('button', { name: '保存规则', exact: true })
     const picker = title => page.getByRole('dialog', { name: title, exact: true })
+    const assertDialogFits = async dialog => {
+      const fits = await dialog.evaluate(async element => {
+        await Promise.allSettled(element.getAnimations().map(animation => animation.finished))
+        const box = element.getBoundingClientRect()
+        return box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1
+      })
+      assert.equal(fits, true)
+    }
     const posts = () => calls.filter(call => call.endpoint.endsWith('/telegram-relay/rules') && call.method === 'POST')
     const relayReads = () => calls.filter(call => call.endpoint === '/api/admin/telegram-relay')
     const peerReads = () => calls.filter(call => call.endpoint.endsWith('/telegram-relay/peers'))
     await page.goto(origin + '/telegram'); await page.locator('main').getByRole('link', { name: '频道转发', exact: true }).click()
     await page.getByText('监听已连接', { exact: true }).waitFor(); assert.equal(await page.locator('.relay-card').count(), 2)
+    assert.equal(await page.locator('.relay-tags span').filter({ hasText: '延迟' }).count(), 0)
     assert.equal(await page.getByRole('button', { name: /投递记录|重试失败/ }).count(), 0)
     assert.doesNotMatch(await page.locator('.relay-grid').innerText(), /待投递|已投递|统计/)
     await page.waitForTimeout(450); assert.equal(relayReads().length, 1); assert.equal(peerReads().length, 0)
@@ -105,6 +116,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await page.locator('.relay-peer-avatar').evaluateAll(elements => elements.every(element => element.offsetWidth === 32 && element.offsetHeight === 32 && getComputedStyle(element).borderRadius === '50%')), true)
     const readsBeforeEditor = peerReads().length
     await card('动画转存').getByRole('button', { name: '编辑动画转存', exact: true }).click()
+    assert.equal(await delay.inputValue(), '0')
     await page.waitForFunction(() => [...document.querySelectorAll('.relay-selection-avatar img')].filter(image => image.naturalWidth === 160).length === 2)
     assert.equal(await editor().locator('.relay-selection-avatar').evaluateAll(elements => elements.every(element => element.offsetWidth === 32 && element.offsetHeight === 32 && getComputedStyle(element).borderRadius === '50%')), true)
     assert.equal(peerReads().length, readsBeforeEditor)
@@ -127,6 +139,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await switchOne().isChecked(), true); assert.equal(await card('电影备份').getByRole('switch').isChecked(), false)
     failSave = false; await switchOne().locator('..').click(); await page.getByText('转发规则已保存并停用。', { exact: true }).waitFor()
     assert.equal(await switchOne().isChecked(), false); assert.equal(posts().at(-1).body.id, 'r1'); assert.equal('sourceTitle' in posts().at(-1).body, false); assert.equal('pending' in posts().at(-1).body, false)
+    assert.equal(posts().at(-1).body.delaySeconds, 0)
+    assert.doesNotMatch(await card('动画转存').locator('.relay-tags').innerText(), /延迟/)
     const refreshHeld = holdNext('load'); await page.getByRole('button', { name: '刷新', exact: true }).click(); await refreshHeld.started
     assert.equal(await switchOne().isDisabled(), true); refreshHeld.release(); await page.getByText('监听已连接', { exact: true }).waitFor()
     passed.push('category entry, lazy reads, no polling; independent toggles rollback on errors and cannot race settings refresh')
@@ -142,14 +156,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await page.getByText(statusWarning, { exact: true }).count(), 1)
     statusWarning = ''; statusError = ''
     await page.getByRole('button', { name: '刷新', exact: true }).click()
-    await page.locator('.relay-warning').waitFor({ state: 'detached' })
+    await page.waitForFunction(() => !document.querySelector('.relay-warning'))
     passed.push('恢复后的积压提示与监听连接状态、连接错误独立显示')
 
-    await card('电影备份').getByRole('button', { name: '编辑电影备份', exact: true }).click(); await editor().waitFor()
-    await editor().getByLabel('ed2k', { exact: true }).uncheck(); assert.equal(await card('电影备份').locator('.relay-tags').getByText('ed2k', { exact: true }).count(), 1)
-    await editor().getByRole('button', { name: '取消', exact: true }).click(); await card('电影备份').getByRole('button', { name: '编辑电影备份', exact: true }).click()
-    assert.equal(await editor().getByLabel('ed2k', { exact: true }).isChecked(), true); await editor().getByRole('button', { name: '取消', exact: true }).click()
-    await page.getByRole('button', { name: '添加转发', exact: true }).click(); assert.equal(await editor().getByRole('button', { name: '保存规则', exact: true }).isDisabled(), true)
+    await page.getByRole('button', { name: '添加转发', exact: true }).click(); assert.equal(await saveRule.isDisabled(), true)
     await editor().getByRole('button', { name: '选择来源频道', exact: true }).click(); await picker('选择来源频道').locator('.rp-option').first().waitFor()
     await picker('选择来源频道').getByRole('button', { name: /动画来源/ }).locator('img').evaluate(image => image.decode())
     assert.equal(avatarRequests.some(request => request.peer === 'channel:517'), false)
@@ -172,19 +182,51 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await picker('选择转发目标').getByLabel('筛选已加载的会话', { exact: true }).fill('relay_bot')
     assert.equal(await picker('选择转发目标').locator('.rp-option').count(), 1)
     const targetToken = `pick-${peerSerial}`; await picker('选择转发目标').getByRole('button', { name: /转存机器人/ }).click()
+    assert.equal(await delay.inputValue(), '0')
+    const postsBeforeDelay = posts().length
+    for (const invalid of ['301', '-1', '1.5']) {
+      await delay.fill(invalid)
+      await editor().getByRole('alert').filter({ hasText: /0.*300.*整数/ }).waitFor()
+      assert.equal(await saveRule.isDisabled(), true)
+      await delay.press('Enter')
+    }
+    assert.equal(posts().length, postsBeforeDelay)
+    await delay.fill('300'); assert.equal(await saveRule.isEnabled(), true)
+    await delay.fill('45')
     await editor().getByLabel('规则名称', { exact: true }).fill('新动画转存'); await editor().locator('summary').click()
     await editor().getByLabel('包含条件', { exact: true }).fill('1080p|2160p'); await editor().getByLabel('排除条件', { exact: true }).fill('预告')
     await editor().getByLabel('ed2k', { exact: true }).uncheck(); await editor().getByLabel('115 分享', { exact: true }).uncheck()
-    assert.equal(await editor().getByRole('button', { name: '保存规则', exact: true }).isDisabled(), true); await editor().getByLabel('115 分享', { exact: true }).check()
-    failSave = true; await editor().getByRole('button', { name: '保存规则', exact: true }).click(); await editor().getByRole('alert').filter({ hasText: '模拟规则校验失败' }).waitFor()
+    assert.equal(await saveRule.isDisabled(), true); await editor().getByLabel('115 分享', { exact: true }).check()
+    failSave = true; await saveRule.click(); await editor().getByRole('alert').filter({ hasText: '模拟规则校验失败' }).waitFor()
     assert.equal(await editor().getByLabel('包含条件', { exact: true }).inputValue(), '1080p|2160p')
-    failSave = false; const saveHeld = holdNext('save'); await editor().getByRole('button', { name: '保存规则', exact: true }).click(); await saveHeld.started
+    failSave = false; const saveHeld = holdNext('save'); await saveRule.click(); await saveHeld.started
     assert.equal(await editor().locator('form').getAttribute('inert'), ''); assert.equal(await editor().getByRole('button', { name: '关闭规则编辑', exact: true }).isDisabled(), true)
     saveHeld.release(); await editor().waitFor({ state: 'detached' }); await card('新动画转存').waitFor()
     assert.equal(posts().at(-1).body.sourceSelectionToken, sourceToken); assert.equal(posts().at(-1).body.targetSelectionToken, targetToken)
     assert.deepEqual(posts().at(-1).body.linkTypes, ['115']); assert.equal(posts().at(-1).body.includePattern, '1080p|2160p')
     assert.equal(await card('电影备份').getByRole('switch').isChecked(), false)
-    passed.push('editing clones selected types; role permissions, name filter and per-page selection tokens; save lock/error retention and no raw IDs or send-mode inputs')
+    passed.push('role permissions, name filter and per-page selection tokens; save lock/error retention and no raw IDs or send-mode inputs')
+
+    assert.equal(posts().at(-1).body.delaySeconds, 45)
+    await card('新动画转存').locator('.relay-tags').getByText('延迟 45 秒', { exact: true }).waitFor()
+    await card('新动画转存').getByRole('button', { name: '编辑新动画转存', exact: true }).click()
+    assert.equal(await delay.inputValue(), '45')
+    await delay.clear(); await saveRule.click(); await editor().waitFor({ state: 'detached' })
+    assert.equal(posts().at(-1).body.delaySeconds, 0)
+    assert.doesNotMatch(await card('新动画转存').locator('.relay-tags').innerText(), /延迟/)
+    await card('电影备份').getByRole('button', { name: '编辑电影备份', exact: true }).click()
+    await editor().getByLabel('ed2k', { exact: true }).uncheck(); assert.equal(await card('电影备份').locator('.relay-tags').getByText('ed2k', { exact: true }).count(), 1)
+    await editor().getByRole('button', { name: '取消', exact: true }).click(); await card('电影备份').getByRole('button', { name: '编辑电影备份', exact: true }).click()
+    assert.equal(await editor().getByLabel('ed2k', { exact: true }).isChecked(), true)
+    passed.push('取消编辑不改变规则的链接类型')
+    await delay.fill('45'); await saveRule.click(); await editor().waitFor({ state: 'detached' })
+    await card('电影备份').locator('.relay-tags').getByText('延迟 45 秒', { exact: true }).waitFor()
+    await card('电影备份').getByRole('switch').locator('..').click()
+    await page.getByText('转发规则已保存并启用。', { exact: true }).waitFor()
+    assert.equal(posts().at(-1).body.id, 'r2')
+    assert.equal(posts().at(-1).body.enabled, true)
+    assert.equal(posts().at(-1).body.delaySeconds, 45)
+    passed.push('新增和编辑校验延迟范围，启用时保留 45 秒延迟，旧规则及清空延迟后不显示标签')
 
     await page.getByRole('button', { name: '添加转发', exact: true }).click(); failPeers = true
     await editor().getByRole('button', { name: '选择来源频道', exact: true }).click(); await picker('选择来源频道').getByRole('alert').waitFor()
@@ -210,13 +252,16 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     for (const [width, theme] of [[1440, 'light'], [375, 'dark']]) {
       await page.setViewportSize({ width, height: 950 }); await page.evaluate(theme => document.documentElement.classList.toggle('dark', theme === 'dark'), theme)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true)
+      await card('电影备份').locator('.relay-tags').getByText('延迟 45 秒', { exact: true }).waitFor()
       await page.screenshot({ path: path.join(artifact, `telegram-relay-${width}-${theme}.png`), fullPage: true })
       await card('电影备份').getByRole('button', { name: '编辑电影备份', exact: true }).click(); await editor().waitFor()
-      assert.equal(await editor().evaluate(element => { const box = element.getBoundingClientRect(); return box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1 }), true)
+      assert.equal(await delay.inputValue(), '45')
+      assert.equal(await editor().locator('form').evaluate(form => form.scrollWidth <= form.clientWidth + 1), true)
+      await assertDialogFits(editor())
       await page.screenshot({ path: path.join(artifact, `telegram-relay-editor-${width}-${theme}.png`), fullPage: true })
       await editor().getByRole('button', { name: '电影来源', exact: true }).click(); await picker('选择来源频道').locator('.rp-option').first().waitFor()
       await picker('选择来源频道').getByRole('button', { name: /动画来源/ }).locator('img').evaluate(image => image.decode())
-      assert.equal(await picker('选择来源频道').evaluate(element => { const box = element.getBoundingClientRect(); return box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1 }), true)
+      await assertDialogFits(picker('选择来源频道'))
       await page.screenshot({ path: path.join(artifact, `telegram-relay-peers-${width}-${theme}.png`), fullPage: true })
       await picker('选择来源频道').getByRole('button', { name: '关闭会话选择', exact: true }).click(); await editor().getByRole('button', { name: '取消', exact: true }).click()
     }
@@ -226,7 +271,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(calls.some(call => /\/(jobs|retry)(\/|$)/.test(call.endpoint)), false)
     assert.ok(avatarRequests.length > 0); assert.equal(avatarRequests.every(request => request.authorization === 'Bearer mock' && !request.url.includes('mock') && request.photo), true)
     await page.getByRole('link', { name: '管理登录', exact: true }).click()
-    await page.getByRole('heading', { name: 'Telegram 用户账号', exact: true }).waitFor()
+    await page.waitForURL('**/telegram/user')
+    await page.getByRole('heading', { name: '配置 API 凭据', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.avatarObjects.created.every(value => window.avatarObjects.revoked.includes(value))), true)
     passed.push('desktop/light and 375px/dark without overflow; unauthenticated account prompts login; no test or message-send endpoints invoked')
     console.log(JSON.stringify({ passed, artifact }, null, 2))

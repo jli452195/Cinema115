@@ -121,6 +121,7 @@ func TestTelegramRelayAdminAPIAndNoSendingFromConfiguration(t *testing.T) {
 	}{
 		{"GET", "", "", 200}, {"POST", "/peers", "{}", 200}, {"POST", "/peers", "broken", 400}, {"POST", "/peers", `{"cursor":"` + strings.Repeat("a", 65) + `"}`, 400},
 		{"POST", "/rules", `{"sourceId":"channel:100","targetId":"user:200","linkTypes":["115"],"includePattern":"["}`, 400},
+		{"POST", "/rules", `{"sourceId":"channel:100","targetId":"user:200","linkTypes":["115"],"delaySeconds":301}`, 400},
 		{"POST", "/rules", "{}", 400}, {"DELETE", "/rules/missing", "", 404},
 	} {
 		w := request(operation.method, operation.path, operation.body, true)
@@ -128,11 +129,11 @@ func TestTelegramRelayAdminAPIAndNoSendingFromConfiguration(t *testing.T) {
 			t.Fatal(operation, w.Code, w.Body.String())
 		}
 	}
-	created := request("POST", "/rules", `{"sourceId":"channel:100","targetId":"user:200","enabled":true,"linkTypes":["115","ed2k"]}`, true)
+	created := request("POST", "/rules", `{"sourceId":"channel:100","targetId":"user:200","enabled":true,"linkTypes":["115","ed2k"],"delaySeconds":45}`, true)
 	var response struct {
 		Rule model.TelegramRelayRule `json:"rule"`
 	}
-	if created.Code != 200 || json.Unmarshal(created.Body.Bytes(), &response) != nil || response.Rule.ID == "" {
+	if created.Code != 200 || json.Unmarshal(created.Body.Bytes(), &response) != nil || response.Rule.ID == "" || response.Rule.DelaySeconds != 45 {
 		t.Fatal("create failed", created.Code, created.Body.String())
 	}
 	id := response.Rule.ID

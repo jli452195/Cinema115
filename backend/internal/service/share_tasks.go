@@ -24,6 +24,7 @@ var errSourceShareReview = errors.New("原分享审核中，尚未执行转存")
 // ShareReviewRetryError 表示已安排自动重试，保留原始审核原因供调用方判断。
 type ShareReviewRetryError struct {
 	Err        error
+	Delay      time.Duration
 	Minutes    int
 	Retries    int
 	MaxRetries int
@@ -36,7 +37,32 @@ func (e *ShareReviewRetryError) Error() string {
 	if errors.Is(e.Err, p115.ErrShareSnapshotPending) && !errors.Is(e.Err, p115.ErrShareUnderReview) {
 		reason = "分享目录尚未就绪"
 	}
-	return fmt.Sprintf("%s，已安排 %d 分钟后自动重试（%d/%d），无需重复提交", reason, e.Minutes, e.Retries, e.MaxRetries)
+	delay := e.Delay
+	if delay <= 0 && e.Minutes > 0 {
+		delay = time.Duration(e.Minutes) * time.Minute
+	}
+	var wait string
+	switch {
+	case delay < time.Minute:
+		wait = fmt.Sprintf("%d 秒", delay/time.Second)
+	case delay%time.Minute == 0:
+		wait = fmt.Sprintf("%d 分钟", delay/time.Minute)
+	default:
+		wait = fmt.Sprintf("%d 分 %d 秒", delay/time.Minute, delay%time.Minute/time.Second)
+	}
+	return fmt.Sprintf("%s，已安排 %s后自动重试（%d/%d），无需重复提交", reason, wait, e.Retries, e.MaxRetries)
+}
+
+func shareReviewRetryDelay(retries, retryMinutes int) time.Duration {
+	if retryMinutes < 1 {
+		retryMinutes = 30
+	}
+	capDelay := time.Duration(retryMinutes) * time.Minute
+	steps := [...]time.Duration{45 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
+	if retries >= len(steps) {
+		return capDelay
+	}
+	return min(steps[max(0, retries)], capDelay)
 }
 
 type ShareTaskStore interface {
@@ -264,9 +290,10 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 				safe = true
 			}
 			if safe && req.Settings.ReviewRetryEnabled && s.Settings.Value().ReviewRetryEnabled && task.Retries < task.MaxRetries {
-				next := time.Now().UTC().Add(time.Duration(task.RetryMinutes) * time.Minute)
+				delay := shareReviewRetryDelay(task.Retries, task.RetryMinutes)
+				next := time.Now().UTC().Add(delay)
 				task.Status, task.NextRetryAt = "waiting_review", &next
-				err = &ShareReviewRetryError{Err: err, Minutes: task.RetryMinutes, Retries: task.Retries, MaxRetries: task.MaxRetries}
+				err = &ShareReviewRetryError{Err: err, Delay: delay, Retries: task.Retries, MaxRetries: task.MaxRetries}
 				task.Error = err.Error()
 			} else if task.Retries >= task.MaxRetries {
 				err = fmt.Errorf("%w；审核重试次数已用尽", err)

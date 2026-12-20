@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/service"
@@ -14,11 +15,11 @@ func TestMergedReplySummarizesSuccessReviewAndCounts(t *testing.T) {
 	inputs := []service.GenerateInput{{URL: "https://115.com/s/a", Password: "abcd"}, {URL: "https://115.com/s/b"}, {URL: "https://115.com/s/c"}}
 	out := []service.BatchOutcome{
 		{Result: &service.GenerationResult{ReshareURL: "https://115.com/s/own", Cleaned: true, Written: 3, MetadataWritten: 2}},
-		{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6}},
+		{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Delay: 45 * time.Second, MaxRetries: 6}},
 		{Result: &service.GenerationResult{ReshareURL: "https://115.com/s/own", Cleaned: true, Written: 1}},
 	}
 	text, preview := formatMergedReply(inputs, out)
-	for _, want := range []string{"部分完成（等待审核重试）", "成功 2 个，等待审核重试 1 个，失败 0 个", "https://115.com/s/a?password=abcd", "https://115.com/s/b", "已安排 30 分钟后自动重试", "生成 STRM：成功 4 个，失败 0 个", "元数据：成功 2 个，失败 0 个"} {
+	for _, want := range []string{"部分完成（等待审核重试）", "成功 2 个，等待审核重试 1 个，失败 0 个", "https://115.com/s/a?password=abcd", "https://115.com/s/b", "已安排 45 秒后自动重试", "生成 STRM：成功 4 个，失败 0 个", "元数据：成功 2 个，失败 0 个"} {
 		if !strings.Contains(text, want) {
 			t.Fatal("汇总缺少内容", want, text)
 		}
@@ -30,7 +31,7 @@ func TestMergedReplySummarizesSuccessReviewAndCounts(t *testing.T) {
 
 func TestMergedReplyWaitingAndFailure(t *testing.T) {
 	inputs := []service.GenerateInput{{URL: "https://115.com/s/a"}, {URL: "https://115.com/s/b"}}
-	wait := service.BatchOutcome{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6}}
+	wait := service.BatchOutcome{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Delay: 45 * time.Second, MaxRetries: 6}}
 	failed := service.BatchOutcome{Err: p115.ErrShareUnderReview}
 	for _, tc := range []struct {
 		out          []service.BatchOutcome

@@ -154,6 +154,59 @@ func relayRecords(t *testing.T, s *TelegramRelay, id string) []model.TelegramRel
 	return jobs
 }
 
+func TestTelegramRelayRuleDelaySeconds(t *testing.T) {
+	s, db, f := relayFixture(t)
+	ctx := context.Background()
+	input := relayRuleInput("channel:100", "user:200")
+	for _, delay := range []int{-1, 301} {
+		input.DelaySeconds = delay
+		if _, err := s.Save(ctx, input); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "0 到 300 秒") || f.prepareCalls != 0 {
+			t.Fatalf("转发延迟 %d 秒应在联系 Telegram 前被拒绝：%v", delay, err)
+		}
+	}
+	for _, delay := range []int{45, 300, 0} {
+		input.DelaySeconds = delay
+		rule := saveRelayRule(t, s, input)
+		input.ID = rule.ID
+		stored, err := db.GetTelegramRelayRule(ctx, rule.ID)
+		if err != nil || rule.DelaySeconds != delay || stored.DelaySeconds != delay {
+			t.Fatalf("转发延迟应为 %d 秒，保存返回 %d，读取返回 %d：%v", delay, rule.DelaySeconds, stored.DelaySeconds, err)
+		}
+	}
+}
+
+func TestTelegramRelayDelayedDelivery(t *testing.T) {
+	s, db, f := relayFixture(t)
+	s.logs = &GenerationLogs{}
+	ctx := context.Background()
+	input := relayRuleInput("channel:100", "user:200")
+	input.DelaySeconds = 45
+	rule := saveRelayRule(t, s, input)
+	start := time.Now().Truncate(time.Millisecond)
+	if err := s.receive(ctx, rule.OwnerID, relayMessage(1, "https://115.com/s/abc123")); err != nil {
+		t.Fatal(err)
+	}
+	entries := s.logs.Snapshot("INFO", "Telegram")
+	if len(entries) == 0 || !strings.HasSuffix(entries[0].Message, "（延迟 45 秒）") {
+		t.Fatal("入队日志缺少转发延迟", entries)
+	}
+	records := relayRecords(t, s, rule.ID)
+	if len(records) != 1 {
+		t.Fatal("应生成一条转发任务", records)
+	}
+	due := records[0].Due
+	if jobs, err := db.DueTelegramRelayJobs(ctx, rule.OwnerID, due.Add(-time.Millisecond), 1); err != nil || len(jobs) != 0 {
+		t.Fatal("转发任务被提前取出", jobs, err)
+	}
+	jobs, err := db.DueTelegramRelayJobs(ctx, rule.OwnerID, due, 1)
+	if err != nil || len(jobs) != 1 || jobs[0].CreatedAt.Before(start) || jobs[0].CreatedAt.After(time.Now()) || jobs[0].Due.Sub(jobs[0].CreatedAt) != 45*time.Second {
+		t.Fatal("转发任务到期时间错误", jobs, err)
+	}
+	if err := s.sendJob(ctx, rule.OwnerID, jobs[0], rule); err != nil || len(f.deliveries) != 1 || len(relayRecords(t, s, rule.ID)) != 0 {
+		t.Fatal("到期后未正常投递并清除任务", err)
+	}
+}
+
 func TestTelegramRelayQueueDedupEditAndDelivery(t *testing.T) {
 	s, _, f := relayFixture(t)
 	ctx := context.Background()

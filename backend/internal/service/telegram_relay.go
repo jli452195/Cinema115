@@ -56,6 +56,7 @@ type TelegramRelayRuleInput struct {
 	SourceSelectionToken string   `json:"sourceSelectionToken"`
 	TargetSelectionToken string   `json:"targetSelectionToken"`
 	Enabled              bool     `json:"enabled"`
+	DelaySeconds         int      `json:"delaySeconds"`
 	LinkTypes            []string `json:"linkTypes"`
 	IncludePattern       string   `json:"includePattern"`
 	ExcludePattern       string   `json:"excludePattern"`
@@ -190,6 +191,9 @@ func (s *TelegramRelay) Save(ctx context.Context, input TelegramRelayRuleInput) 
 	if len(name) > 240 || input.SourceID == "" || input.TargetID == "" || len(input.SourceID) > 80 || len(input.TargetID) > 80 || len(input.SourceSelectionToken) > 64 || len(input.TargetSelectionToken) > 64 || input.SourceID == input.TargetID {
 		return model.TelegramRelayRule{}, fmt.Errorf("%w：请选择不同的来源频道和发送目标", ErrTelegramRelayInput)
 	}
+	if input.DelaySeconds < 0 || input.DelaySeconds > 300 {
+		return model.TelegramRelayRule{}, fmt.Errorf("%w：转发延迟须在 0 到 300 秒之间", ErrTelegramRelayInput)
+	}
 	if len(input.LinkTypes) == 0 || len(input.LinkTypes) > 2 {
 		return model.TelegramRelayRule{}, fmt.Errorf("%w：请选择链接类型", ErrTelegramRelayInput)
 	}
@@ -200,7 +204,11 @@ func (s *TelegramRelay) Save(ctx context.Context, input TelegramRelayRuleInput) 
 		}
 		seen[kind] = true
 	}
-	rule := model.TelegramRelayRule{ID: input.ID, Name: name, SourceID: input.SourceID, TargetID: input.TargetID, Enabled: input.Enabled, LinkTypes: slices.Clone(input.LinkTypes), IncludePattern: strings.TrimSpace(input.IncludePattern), ExcludePattern: strings.TrimSpace(input.ExcludePattern)}
+	rule := model.TelegramRelayRule{
+		ID: input.ID, Name: name, SourceID: input.SourceID, TargetID: input.TargetID,
+		Enabled: input.Enabled, DelaySeconds: input.DelaySeconds, LinkTypes: slices.Clone(input.LinkTypes),
+		IncludePattern: strings.TrimSpace(input.IncludePattern), ExcludePattern: strings.TrimSpace(input.ExcludePattern),
+	}
 	compiled, err := compileRelay(rule)
 	if err != nil {
 		return model.TelegramRelayRule{}, err
@@ -391,6 +399,7 @@ func (s *TelegramRelay) receive(ctx context.Context, ownerID int64, message *tg.
 	}
 	jobs := make([]model.TelegramRelayJob, 0, len(cards))
 	now := time.Now().UTC()
+	due := now.Add(time.Duration(rule.DelaySeconds) * time.Second)
 	for _, text := range cards {
 		randomID, err := relayRandomID()
 		if err != nil {
@@ -407,7 +416,7 @@ func (s *TelegramRelay) receive(ctx context.Context, ownerID int64, message *tg.
 			return err
 		}
 		fingerprint := sha256.Sum256([]byte(text))
-		jobs = append(jobs, model.TelegramRelayJob{RuleID: rule.ID, MessageID: message.ID, Fingerprint: hex.EncodeToString(fingerprint[:]), Payload: string(payload), RandomID: randomID, Due: now, CreatedAt: now})
+		jobs = append(jobs, model.TelegramRelayJob{RuleID: rule.ID, MessageID: message.ID, Fingerprint: hex.EncodeToString(fingerprint[:]), Payload: string(payload), RandomID: randomID, Due: due, CreatedAt: now})
 	}
 	encoded, err := json.Marshal(seen)
 	if err != nil {
@@ -424,7 +433,11 @@ func (s *TelegramRelay) receive(ctx context.Context, ownerID int64, message *tg.
 	default:
 	}
 	if len(jobs) > 0 {
-		s.logs.Append("Telegram", rule.ID, "频道转发", "INFO", fmt.Sprintf("%s：收到资源消息，已加入%d条投递任务", rule.Name, len(jobs)))
+		detail := fmt.Sprintf("%s：收到资源消息，已加入%d条投递任务", rule.Name, len(jobs))
+		if rule.DelaySeconds > 0 {
+			detail += fmt.Sprintf("（延迟 %d 秒）", rule.DelaySeconds)
+		}
+		s.logs.Append("Telegram", rule.ID, "频道转发", "INFO", detail)
 	}
 	return nil
 }

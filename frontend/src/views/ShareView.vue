@@ -348,11 +348,11 @@ onBeforeUnmount(() => { mounted = false; controller?.abort() })
                     <div class="automation-row">
                       <SettingSwitch v-model="reviewRetryEnabled" label="分享审核中自动重试" class="automation-switch" />
                       <div class="retry-fields">
-                        <label class="settings-inline">间隔<input v-model.number="reviewRetryMinutes" aria-label="重试间隔（分钟）" type="number" min="1" max="1440" step="1" required :disabled="!reviewRetryEnabled" class="settings-input settings-number" />分钟</label>
+                        <label class="settings-inline">间隔上限<input v-model.number="reviewRetryMinutes" aria-label="最大重试间隔（分钟）" type="number" min="1" max="1440" step="1" required :disabled="!reviewRetryEnabled" class="settings-input settings-number" />分钟</label>
                         <label class="settings-inline">最多<input v-model.number="reviewRetryMax" aria-label="最大重试次数" type="number" min="1" max="100" step="1" required :disabled="!reviewRetryEnabled" class="settings-input settings-number" />次</label>
                       </div>
                     </div>
-                    <p class="settings-help">审核中的分享会定时重试，进度可在生成日志查看；关闭并保存后停止待重试任务。</p>
+                    <p class="settings-help">审核中的分享按 45 秒 → 2 分 → 5 分 → 15 分 → 30 分 → 60 分逐步拉长间隔自动重试（不超过所设上限），进度可在生成日志查看；关闭并保存后停止待重试任务。</p>
                   </div>
 
                   <div class="space-y-2">

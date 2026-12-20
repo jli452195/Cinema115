@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"strm115/backend/internal/client/p115"
@@ -26,9 +27,9 @@ func TestShareReplyFormats(t *testing.T) {
 	if preview != "" {
 		t.Error("成功消息不应预览分享")
 	}
-	err := fmt.Errorf("读取原分享: %w", &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6})
+	err := fmt.Errorf("读取原分享: %w", &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Delay: 45 * time.Second, MaxRetries: 6})
 	text, preview = formatShareReply(input, settings, &service.GenerationResult{}, err, 2, 3)
-	for _, want := range []string{"⏳ 【115网盘】", "等待审核重试【2/3】", "⏳ 状态：分享正在审核中，已安排 30 分钟后自动重试（0/6），无需重复提交", "🔗 原链接：https://115.com/s/source?password=ayss"} {
+	for _, want := range []string{"⏳ 【115网盘】", "等待审核重试【2/3】", "⏳ 状态：分享正在审核中，已安排 45 秒后自动重试（0/6），无需重复提交", "🔗 原链接：https://115.com/s/source?password=ayss"} {
 		if !strings.Contains(text, want) {
 			t.Error("审核等待提示不完整", want)
 		}

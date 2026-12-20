@@ -18,7 +18,11 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; save: [input: TelegramRelayInput]; select: [peer: TelegramRelayPeer]; change: [] }>()
 const draft = ref<TelegramRelayInput>({ ...props.input, linkTypes: [...props.input.linkTypes] })
 const picker = ref<'source' | 'target'>()
-const canSave = computed(() => !!draft.value.sourceId && !!draft.value.targetId && draft.value.sourceId !== draft.value.targetId && !!draft.value.linkTypes.length && !props.busy)
+const delayValid = computed(() => {
+  const seconds = Number(draft.value.delaySeconds ?? 0)
+  return Number.isInteger(seconds) && seconds >= 0 && seconds <= 300
+})
+const canSave = computed(() => !!draft.value.sourceId && !!draft.value.targetId && draft.value.sourceId !== draft.value.targetId && !!draft.value.linkTypes.length && delayValid.value && !props.busy)
 
 function choose(peer: TelegramRelayPeer, selectionToken: string) {
   if (!picker.value) return
@@ -65,6 +69,11 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
         <label><input v-model="draft.linkTypes" type="checkbox" value="115" />115 分享</label>
         <label><input v-model="draft.linkTypes" type="checkbox" value="ed2k" />ed2k</label>
       </fieldset>
+      <div class="relay-delay">
+        <label>转发延迟（秒）<input v-model.number="draft.delaySeconds" type="number" min="0" max="300" step="1" placeholder="0" :aria-invalid="!delayValid" aria-describedby="relay-delay-hint" /></label>
+        <p v-if="delayValid" id="relay-delay-hint" class="relay-help">默认 0 秒立即转发；115 追更频道建议 30–60 秒，避开新分享审核窗口。</p>
+        <p v-else id="relay-delay-hint" role="alert" class="relay-error">转发延迟应为 0 到 300 秒之间的整数。</p>
+      </div>
       <details class="relay-filters">
         <summary>关键词筛选（可选）</summary>
         <label>包含条件<input v-model="draft.includePattern" maxlength="1000" spellcheck="false" placeholder="正则表达式，留空不限制" /></label>
@@ -103,6 +112,8 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
 .relay-types legend { margin-bottom: 10px; font-size: 12px; }
 .relay-types label { display: flex; align-items: center; gap: 7px; }
 .relay-types input { width: 16px; height: 16px; accent-color: #2563eb; }
+.relay-delay { display: grid; gap: 6px; }
+.relay-delay label { display: grid; grid-template-columns: max-content 96px; align-items: center; gap: 10px; font-size: 12px; }
 .relay-filters { @apply border-slate-200 dark:border-slate-700; padding-top: 12px; border-top-width: 1px; border-top-style: solid; }
 .relay-filters summary { cursor: pointer; font-size: 12px; }
 .relay-filters[open] { display: grid; gap: 12px; }

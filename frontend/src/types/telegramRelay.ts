@@ -17,6 +17,7 @@ export interface TelegramRelayRule {
   targetTitle: string
   enabled: boolean
   linkTypes: string[]
+  delaySeconds?: number
   includePattern: string
   excludePattern: string
 }

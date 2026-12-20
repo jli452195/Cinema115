@@ -13,6 +13,7 @@ type TelegramRelayRule struct {
 	TargetID       string    `json:"targetId"`
 	TargetTitle    string    `json:"targetTitle"`
 	Enabled        bool      `json:"enabled"`
+	DelaySeconds   int       `json:"delaySeconds,omitempty"`
 	LinkTypes      []string  `json:"linkTypes"`
 	IncludePattern string    `json:"includePattern,omitempty"`
 	ExcludePattern string    `json:"excludePattern,omitempty"`

@@ -59,7 +59,7 @@ func TestMergedBatchCheckpointAndRepliesSurviveRestart(t *testing.T) {
 			cancel()
 			return []service.BatchOutcome{
 				{Result: &service.GenerationResult{Written: 1, ReshareURL: "https://115.com/s/own", Cleaned: true}},
-				{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Minutes: 30, MaxRetries: 6}},
+				{Err: &service.ShareReviewRetryError{Err: p115.ErrShareUnderReview, Delay: 45 * time.Second, MaxRetries: 6}},
 				{Result: &service.GenerationResult{Written: 2, ReshareURL: "https://115.com/s/own", Cleaned: true}},
 			}, nil
 		},
@@ -116,7 +116,7 @@ func TestMergedBatchCheckpointAndRepliesSurviveRestart(t *testing.T) {
 	if calls != 1 || !reflect.DeepEqual(methods, []string{"editMessageText", "sendMessage"}) || !reflect.DeepEqual(refs, []int64{0, 105}) || len(texts) != 2 || texts[1] != "等待另一条资源选择" {
 		t.Fatal("重启重复转存、丢失结果或引用错误", calls, methods, refs)
 	}
-	if !strings.Contains(texts[0], "已安排 30 分钟后自动重试") || strings.Count(texts[0], "https://115.com/s/own") != 1 || !strings.Contains(texts[0], "成功 2 个，等待审核重试 1 个，失败 0 个") || !strings.Contains(texts[0], "成功 3 个，失败 0 个") {
+	if !strings.Contains(texts[0], "已安排 45 秒后自动重试") || strings.Count(texts[0], "https://115.com/s/own") != 1 || !strings.Contains(texts[0], "成功 2 个，等待审核重试 1 个，失败 0 个") || !strings.Contains(texts[0], "成功 3 个，失败 0 个") {
 		t.Fatal("审核和共用分享回复不明确")
 	}
 }

@@ -37,7 +37,7 @@ func TestShareRunsReviewRetryRetainsCauseAndReply(t *testing.T) {
 		t.Fatal("队列丢失了等待状态或原始原因", err)
 	}
 	task := taskHistory(t, db)[0]
-	if task.Status != "waiting_review" || task.Error != "分享正在审核中，已安排 30 分钟后自动重试（0/2），无需重复提交" || task.Error != err.Error() {
+	if task.Status != "waiting_review" || task.Error != "分享正在审核中，已安排 45 秒后自动重试（0/2），无需重复提交" || task.Error != err.Error() {
 		t.Fatal(task.Status, task.Error)
 	}
 	var req shareTaskRequest

@@ -228,6 +228,12 @@ func TestTelegramRelayTransactionRollbackValidationAndCancellation(t *testing.T)
 	if err := s.SaveTelegramRelayRule(ctx, invalid); err == nil {
 		t.Fatal("duplicate link type accepted")
 	}
+	for _, delay := range []int{-1, 301} {
+		rule.DelaySeconds = delay
+		if err := s.SaveTelegramRelayRule(ctx, rule); err == nil || !strings.Contains(err.Error(), "0 到 300 秒") {
+			t.Fatalf("未正确拒绝转发延迟 %d 秒：%v", delay, err)
+		}
+	}
 }
 
 func TestTelegramRelayTargetHeadsAreFairAndOrdered(t *testing.T) {

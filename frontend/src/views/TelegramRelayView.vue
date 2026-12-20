@@ -30,7 +30,13 @@ async function load() {
 }
 function edit(rule?: TelegramRelayRule) {
   if (loading.value || busy.value) return
-  editing.value = rule ? { ...rule, linkTypes: [...rule.linkTypes], includePattern: rule.includePattern || '', excludePattern: rule.excludePattern || '' } : { id: '', name: '', sourceId: '', sourceTitle: '', targetId: '', targetTitle: '', enabled: true, linkTypes: ['115', 'ed2k'], includePattern: '', excludePattern: '' }
+  editing.value = {
+    id: rule?.id ?? '', name: rule?.name ?? '', enabled: rule?.enabled ?? true,
+    sourceId: rule?.sourceId ?? '', sourceTitle: rule?.sourceTitle ?? '',
+    targetId: rule?.targetId ?? '', targetTitle: rule?.targetTitle ?? '',
+    linkTypes: rule ? [...rule.linkTypes] : ['115', 'ed2k'], delaySeconds: rule?.delaySeconds ?? 0,
+    includePattern: rule?.includePattern ?? '', excludePattern: rule?.excludePattern ?? '',
+  }
   editError.value = ''; notice.value = ''
 }
 function keep(rule: TelegramRelayRule) {
@@ -44,7 +50,8 @@ async function save(input: TelegramRelayInput, close = false) {
   try {
     const { rule } = await telegramRelayCache.mutate(props.token, () => request<{ rule: TelegramRelayRule }>('/rules', {
       id: input.id, name: input.name, sourceId: input.sourceId, targetId: input.targetId,
-      enabled: input.enabled, linkTypes: input.linkTypes, includePattern: input.includePattern, excludePattern: input.excludePattern,
+      enabled: input.enabled, linkTypes: input.linkTypes, delaySeconds: Number(input.delaySeconds) || 0,
+      includePattern: input.includePattern, excludePattern: input.excludePattern,
       sourceSelectionToken: input.sourceSelectionToken, targetSelectionToken: input.targetSelectionToken,
     }))
     if (lifecycle.signal.aborted) return false
@@ -91,7 +98,10 @@ onBeforeUnmount(() => lifecycle.abort())
           <div class="relay-peer"><TelegramAvatar :token="token" :peer-id="rule.targetId" :avatar-id="peerAvatars.get(rule.targetId)?.avatarId" :size="32" class="relay-peer-avatar"><IconRobot v-if="rule.targetId.startsWith('user:')" :size="18" aria-hidden="true" /><IconUsers v-else-if="rule.targetId.startsWith('chat:')" :size="18" aria-hidden="true" /><IconBroadcast v-else :size="18" aria-hidden="true" /></TelegramAvatar><div class="relay-peer-copy"><span>转发目标</span><strong>{{ rule.targetTitle }}</strong></div></div>
         </div>
         <footer class="relay-card-footer">
-          <div class="relay-tags"><span v-for="kind in rule.linkTypes" :key="kind">{{ kind === '115' ? '115 分享' : 'ed2k' }}</span></div>
+          <div class="relay-tags">
+            <span v-for="kind in rule.linkTypes" :key="kind">{{ kind === '115' ? '115 分享' : 'ed2k' }}</span>
+            <span v-if="rule.delaySeconds && rule.delaySeconds > 0">延迟 {{ rule.delaySeconds }} 秒</span>
+          </div>
           <div class="relay-card-actions"><button type="button" class="relay-icon" :aria-label="`编辑${rule.name || rule.sourceTitle}`" :disabled="loading || !!busy" @click="edit(rule)"><IconEdit :size="17" aria-hidden="true" /></button><button type="button" class="relay-icon relay-danger" :aria-label="`删除${rule.name || rule.sourceTitle}`" :disabled="loading || !!busy" @click="deleting = rule; error = ''"><IconTrash :size="17" aria-hidden="true" /></button></div>
         </footer>
       </article>

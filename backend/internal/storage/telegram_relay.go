@@ -50,6 +50,9 @@ func validateTelegramRelayRule(rule model.TelegramRelayRule) error {
 	if rule.ID == "" || strings.TrimSpace(rule.Name) == "" || rule.OwnerID <= 0 || rule.SourceID == "" || rule.TargetID == "" || rule.StartedAt.IsZero() || rule.UpdatedAt.IsZero() {
 		return errors.New("Telegram 转发规则缺少必要字段")
 	}
+	if rule.DelaySeconds < 0 || rule.DelaySeconds > 300 {
+		return errors.New("Telegram 转发延迟须在 0 到 300 秒之间")
+	}
 	if len(rule.LinkTypes) == 0 || len(rule.LinkTypes) > 2 {
 		return errors.New("Telegram 转发规则须选择链接类型")
 	}
