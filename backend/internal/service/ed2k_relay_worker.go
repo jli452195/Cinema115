@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
@@ -442,8 +443,7 @@ func (s *ED2KRelayService) submitOffline(ctx context.Context, j *model.ED2KRelay
 				if other.Attempt.ResultID != "" && other.Attempt.ResultID != cid {
 					knownIDs[other.Attempt.ResultID] = true
 				}
-				knownNames[other.Name] = other.Size
-				knownNames[relayNormalizedFileName(other.Name)] = other.Size
+				addRelayFileNames(knownNames, other)
 			}
 			wantNorm := relayNormalizedFileName(j.Name)
 			for _, f := range files {
@@ -463,7 +463,7 @@ func (s *ED2KRelayService) submitOffline(ctx context.Context, j *model.ED2KRelay
 			a.TargetNameAbsent = true
 			var existing *p115.ShareFile
 			for _, f := range files {
-				if f.Directory || f.Name != j.Name && f.Name != strings.ReplaceAll(j.Name, " ", "") {
+				if f.Directory || !relayLinkNameMatches(j.Name, f.Name) {
 					continue
 				}
 				if !hasPriorRelaySHA(j, *a) || f.Size != j.Size || !organizeID(f.ID) || f.ID == "0" || f.ID == dir.CID || !relaySHAAllowed(j, *a, f.SHA1) {
@@ -648,9 +648,11 @@ func (s *ED2KRelayService) waitOffline(ctx context.Context, j *model.ED2KRelayJo
 		return s.attention(ctx, j, "缺少离线结果编号和先验内容标识，请人工核对原任务")
 	}
 	j.Attempt.ResultID = task.ResultID
-	// 115 会从 ED2K 名称中移除半角空格。仅接受同一哈希任务明确返回的等长文件证据。
-	j.Attempt.TaskStrippedSpaces = task.ResultID != "" && task.Size == j.Size && task.Name != j.Name &&
-		task.Name != "" && task.Name == strings.ReplaceAll(j.Name, " ", "")
+	// 同一哈希的离线任务可能按缓存原名落盘，交付主账号时仍用链接名。
+	if task.ResultID != "" && task.Size == j.Size && strings.TrimSpace(task.Name) != "" &&
+		!strings.ContainsAny(task.Name, "/\\") && !strings.ContainsFunc(task.Name, unicode.IsControl) {
+		j.Attempt.OfflineName = task.Name
+	}
 	return s.advance(ctx, j, prefix+"_verify", "正在核对落盘文件", 0)
 }
 
@@ -720,6 +722,19 @@ func validShortRelayDirName(name string) bool {
 
 func relayNormalizedFileName(name string) string {
 	return strings.ReplaceAll(name, " ", "")
+}
+
+func relayLinkNameMatches(name, actual string) bool {
+	return actual == name || actual == relayNormalizedFileName(name)
+}
+
+func addRelayFileNames(names map[string]int64, j model.ED2KRelayJob) {
+	for _, name := range []string{j.Name, j.Attempt.OfflineName} {
+		if name != "" {
+			names[name] = j.Size
+			names[relayNormalizedFileName(name)] = j.Size
+		}
+	}
 }
 
 func (s *ED2KRelayService) uidLock(uid string) *sync.Mutex {
@@ -1190,7 +1205,8 @@ func (s *ED2KRelayService) findRelayDirectory(ctx context.Context, group []*mode
 		}
 		conflict := slices.ContainsFunc(attached, func(other model.ED2KRelayJob) bool {
 			return other.Status == "attention" || slices.ContainsFunc(group, func(j *model.ED2KRelayJob) bool {
-				return other.ED2KHash == j.ED2KHash || relayNormalizedFileName(other.Name) == relayNormalizedFileName(j.Name)
+				name := relayNormalizedFileName(j.Name)
+				return other.ED2KHash == j.ED2KHash || relayNormalizedFileName(other.Name) == name || relayNormalizedFileName(other.Attempt.OfflineName) == name
 			})
 		})
 		if !conflict {

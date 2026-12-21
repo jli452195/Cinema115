@@ -570,12 +570,9 @@ func verifiedRelayDelivery(j model.ED2KRelayJob, source, hash string, size int64
 	// 云下载允许已精查的直接结果子目录。平铺分享和缓存仍要求文件直接位于指定目录。
 	inTarget := j.DeliveredParentCID == cid || source == "cloud_download" && j.Attempt.ExecutorKind == "primary" &&
 		j.Attempt.ResultID != "" && j.Attempt.ResultID == j.DeliveredParentCID && j.DeliveredParentCID != "0" && organizeID(j.DeliveredParentCID)
-	expectedName := j.Name
-	if j.Attempt.ExecutorKind == "primary" {
-		expectedName = relayOfflineName(j.Name, j.Attempt)
-	}
+	nameMatches := j.DeliveredName == j.Name || j.Attempt.ExecutorKind == "primary" && relayOfflineNameMatches(j.Name, j.Attempt, j.DeliveredName)
 	return j.SourceModule == source && j.ED2KHash == hash && j.Size == size && j.PrimaryAccountID == accountID && j.PrimaryUID == uid && j.PrimaryTargetCID == cid &&
-		j.Status == "completed" && inTarget && organizeID(j.DeliveredFileID) && j.DeliveredFileID != "0" && j.DeliveredPickCode != "" && validMaterialHash(j.DeliveredSHA1) && j.DeliveredName == expectedName && (j.ExpectedSHA1 == "" || strings.EqualFold(j.DeliveredSHA1, j.ExpectedSHA1))
+		j.Status == "completed" && inTarget && organizeID(j.DeliveredFileID) && j.DeliveredFileID != "0" && j.DeliveredPickCode != "" && validMaterialHash(j.DeliveredSHA1) && nameMatches && (j.ExpectedSHA1 == "" || strings.EqualFold(j.DeliveredSHA1, j.ExpectedSHA1))
 }
 
 func relayProgress(j model.ED2KRelayJob) string {

@@ -23,9 +23,9 @@ func relayMode(t *testing.T, s *ED2KRelayService, mode string) {
 	s.members.PoolRequests.Configure(time.Millisecond, time.Millisecond)
 }
 
-func TestED2KRelayDirectoryStrippedSpaces(t *testing.T) {
+func TestED2KRelayDirectoryOfflineName(t *testing.T) {
 	ctx := context.Background()
-	for _, tc := range []string{"完成", "旧目录", "缺少名称", "大小冲突", "异名替换", "空格错位", "清理前替换", "清理前任务变更"} {
+	for _, tc := range []string{"去空格", "发布组原名", "旧目录", "缺少名称", "任务大小冲突", "含路径", "含控制字符", "后缀不符", "文件大小不符", "哈希冲突", "清理前改名", "旧清理队列"} {
 		t.Run(tc, func(t *testing.T) {
 			s, r := newRelayTest(t)
 			const name = "Film Part 1.mkv"
@@ -44,21 +44,41 @@ func TestED2KRelayDirectoryStrippedSpaces(t *testing.T) {
 			task.State, task.ResultID, task.Name, task.Size = "completed", cid, "FilmPart1.mkv", j.Size
 			r.files[cid][0].Name = task.Name
 			switch tc {
+			case "发布组原名":
+				task.Name = "[Group] Original Release 01.mkv"
+				r.files[cid][0].Name = task.Name
 			case "旧目录":
 				j.Attempt.FreshDirectory = false
 			case "缺少名称":
 				task.Name = ""
-			case "大小冲突":
+			case "任务大小冲突":
 				task.Size++
-			case "异名替换":
+			case "含路径":
+				task.Name = "dir/file.mkv"
+			case "含控制字符":
+				task.Name = "file\n.mkv"
+			case "后缀不符":
+				r.files[cid][0].Name = "other.mp4"
+			case "文件大小不符":
 				r.files[cid][0].Name = "other.mkv"
-			case "空格错位":
-				r.files[cid][0].Name = "FilmP art1.mkv"
+				r.files[cid][0].Size++
+			case "哈希冲突":
+				r.files[cid][0].Name = "other.mkv"
+				j.Attempt.ExpectedSHA1 = strings.Repeat("B", 40)
 			}
 			r.tasks["2"] = task
 			relayUntil(t, s, &j, "relay_verify")
 			s = restartRelay(t, s, r, &j)
-			if tc != "完成" && !strings.HasPrefix(tc, "清理前") {
+			wantName := task.Name
+			switch tc {
+			case "任务大小冲突", "含路径", "含控制字符":
+				wantName = ""
+			}
+			if j.Attempt.OfflineName != wantName {
+				t.Fatal("任务落盘名记录不符", j.Attempt.OfflineName)
+			}
+			switch tc {
+			case "旧目录", "后缀不符", "文件大小不符", "哈希冲突":
 				relayUntil(t, s, &j, "attention")
 				if r.picks != 0 || r.posts != 0 || len(j.Cleanup) > 0 || j.DeliveredFileID != "" {
 					t.Fatal("弱证据被误认领")
@@ -66,20 +86,22 @@ func TestED2KRelayDirectoryStrippedSpaces(t *testing.T) {
 				return
 			}
 			relayUntil(t, s, &j, "completed")
-			if j.DeliveredName != name || j.TempDirGroupID == "" || !j.Attempt.TaskStrippedSpaces || len(r.sent) != 1 {
+			if j.DeliveredName != name || j.TempDirGroupID == "" || len(r.sent) != 1 {
 				t.Fatal("未保留原名或目录核验依据")
 			}
-			if tc == "清理前替换" {
+			if tc == "清理前改名" {
 				r.files[cid][0].Name = "other.mkv"
 			}
-			if tc == "清理前任务变更" {
-				// 构造历史单任务清理队列以验证删任务前的任务名核对。
+			if tc == "旧清理队列" {
+				// 历史任务只记录过去空格，文件已按编号锁定后改名不影响清理。
 				legacy := j.Attempt
+				legacy.TaskStrippedSpaces, legacy.OfflineName = true, ""
 				legacy.TempDirGroupID = ""
 				j.TempDirGroupID = ""
 				j.Cleanup = []model.ED2KRelayAttempt{legacy}
 				task.Name = "other.mkv"
 				r.tasks["2"] = task
+				r.files[cid][0].Name = task.Name
 			}
 			if !verifiedRelayDelivery(j, "cloud_download", relayHash, 100, "main", "1", "55") {
 				t.Fatal("小号中转交付名应为原名")
@@ -87,14 +109,44 @@ func TestED2KRelayDirectoryStrippedSpaces(t *testing.T) {
 			if err := s.cleanup(ctx, &j); err != nil {
 				t.Fatal(err)
 			}
-			if tc == "完成" {
-				if j.CleanupState != "done" || r.deleted != 1 || r.removed != 1 {
-					t.Fatal("漏清理")
-				}
-			} else if j.CleanupState != "attention" || r.deleted != 0 || r.removed != 0 {
-				t.Fatal("误删替换文件")
+			if j.CleanupState != "done" || r.deleted != 1 || r.removed != 1 {
+				t.Fatal("漏清理")
 			}
 		})
+	}
+}
+
+func TestED2KRelayRetryLegacyRenamedFile(t *testing.T) {
+	ctx := context.Background()
+	s, r := newRelayTest(t)
+	const name = "假面骑士麦斯 (2026) - S01E02 - 1080p.mkv"
+	r.actual.Name = name
+	j := submitRelayNamedHash(t, s, name, relayHash, "retry-renamed")
+	relayUntil(t, s, &j, "relay_wait")
+	cid := j.Attempt.TempDirCID
+	task := r.tasks["2"]
+	task.ResultID, task.Name = cid, "[Group] Original Release 02.MKV"
+	r.tasks["2"] = task
+	r.files[cid][0].Name = task.Name
+	relayUntil(t, s, &j, "relay_verify")
+	j.Attempt.OfflineName = ""
+	if err := s.attention(ctx, &j, "中转目录或文件身份不符"); err != nil {
+		t.Fatal(err)
+	}
+	s = restartRelay(t, s, r, &j)
+	if j.Status != "attention" || j.Stage != "relay_verify" || j.Attempt.OfflineName != "" || !j.Attempt.FreshDirectory || !j.Attempt.TargetWasEmpty {
+		t.Fatal("旧任务检查点不符", j)
+	}
+	j, err := s.Retry(ctx, j.ID)
+	if err != nil || j.Stage != "relay_verify" {
+		t.Fatal("未原地核对", err, j)
+	}
+	relayUntil(t, s, &j, "completed")
+	if j.DeliveredName != name || j.Attempt.TempFileID != "88" || len(r.sent) != 1 || r.creates != 1 {
+		t.Fatal("错误交付或重投", j)
+	}
+	if err := s.cleanup(ctx, &j); err != nil || j.CleanupState != "done" || r.deleted != 1 || r.removed != 1 {
+		t.Fatal("旧任务清理失败", err, j)
 	}
 }
 
@@ -188,9 +240,9 @@ func TestED2KRelayCleanupRequiresOriginalEvidence(t *testing.T) {
 	r.tasks["2"] = task
 	relayUntil(t, s, &j, "completed")
 	s = restartRelay(t, s, r, &j)
-	r.files[task.TargetCID][0].Name = "unrelated.mkv"
+	r.files[task.TargetCID] = append(r.files[task.TargetCID], p115.ShareFile{ID: "777", Name: "unrelated.mkv", Size: j.Size})
 	if err := s.cleanup(context.Background(), &j); err != nil || j.CleanupState != "attention" || r.removed != 0 || r.deleted != 0 {
-		t.Fatal("事后获取的哈希被用作原始关联证据", err, j)
+		t.Fatal("目录存在外来文件仍被清理", err, j)
 	}
 }
 

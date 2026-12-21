@@ -162,7 +162,7 @@ func submitRelayNamedHash(t *testing.T, s *ED2KRelayService, name, hash, key str
 }
 
 func TestED2KRelayPrimaryDirectoryLevelResultInNonemptyDirectory(t *testing.T) {
-	for _, name := range []string{"video.mkv", "vid eo.mkv"} {
+	for _, name := range []string{"video.mkv", "vid eo.mkv", "频道改名.mkv", "无匹配.mkv"} {
 		t.Run(name, func(t *testing.T) {
 			s, r := newRelayTest(t)
 			relayMode(t, s, "primary_only")
@@ -170,26 +170,67 @@ func TestED2KRelayPrimaryDirectoryLevelResultInNonemptyDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r.files["55"] = []p115.ShareFile{{ID: "77", Name: "existing.mkv", Size: 21}}
+			r.files["55"] = []p115.ShareFile{{ID: "77", Name: "existing.mkv", Size: 100}}
 			relayUntil(t, s, &j, "primary_wait")
 			task := r.tasks["1"]
 			task.ResultID, task.State = "55", "completed"
 			task.TargetCID = ""
-			task.Name = name
-			if name == "vid eo.mkv" {
+			switch name {
+			case "vid eo.mkv":
 				task.Name = "video.mkv"
-				r.actual.Name = task.Name
-			} else {
-				r.actual.Name = name
+			case "频道改名.mkv", "无匹配.mkv":
+				task.Name = "[Group] Original Release.mkv"
+				if name == "频道改名.mkv" {
+					j.Attempt.ExpectedSHA1 = relaySHA
+				}
 			}
+			r.actual.Name = task.Name
 			r.tasks["1"] = task
 			r.files["55"] = []p115.ShareFile{
-				{ID: "77", Name: "existing.mkv", Size: 21},
+				{ID: "77", Name: "existing.mkv", Size: 100},
 				{ID: "99", Name: task.Name, Size: 100, PickCode: "xyz12345", SHA1: relaySHA},
 			}
+			if name == "无匹配.mkv" {
+				r.files["55"] = r.files["55"][:1]
+				relayUntil(t, s, &j, "attention")
+				if r.details != 0 || j.DeliveredFileID != "" {
+					t.Fatal("误认主目录原有等大文件", j)
+				}
+				return
+			}
 			relayUntil(t, s, &j, "completed")
-			if j.DeliveredFileID != "99" || j.DeliveredParentCID != "55" || r.details != 1 || len(r.sent) != 1 || r.sent[0] != "1" {
+			if !verifiedRelayDelivery(j, "cloud_download", relayHash, 100, "main", "1", "55") || j.DeliveredFileID != "99" || j.DeliveredParentCID != "55" || r.details != 1 || len(r.sent) != 1 || r.sent[0] != "1" {
 				t.Fatal("多文件主目录未精确核验交付", j, r.details, r.sent)
+			}
+		})
+	}
+}
+
+func TestED2KRelayPrimaryOfflineNameRequiresEmptyTarget(t *testing.T) {
+	for _, tc := range []string{"已有等大异名文件", "原目录为空"} {
+		t.Run(tc, func(t *testing.T) {
+			s, r := newRelayTest(t)
+			relayMode(t, s, "primary_only")
+			j := relayJob(t, s, tc)
+			file := p115.ShareFile{ID: "99", Name: "original.mkv", Size: j.Size, SHA1: relaySHA, PickCode: "xyz12345"}
+			if tc == "已有等大异名文件" {
+				r.files["55"] = []p115.ShareFile{file}
+			}
+			relayUntil(t, s, &j, "primary_wait")
+			task := r.tasks["1"]
+			task.ResultID, task.Name = "55", file.Name
+			r.tasks["1"], r.actual.Name = task, file.Name
+			r.files["55"] = []p115.ShareFile{file}
+			if tc == "已有等大异名文件" {
+				relayUntil(t, s, &j, "attention")
+				if !j.Attempt.TargetNameAbsent || j.Attempt.TargetWasEmpty || r.details != 0 || j.DeliveredFileID != "" {
+					t.Fatal("链接名原先不存在不能证明异名文件归属", j)
+				}
+				return
+			}
+			relayUntil(t, s, &j, "completed")
+			if !j.Attempt.TargetWasEmpty || j.DeliveredFileID != file.ID || j.DeliveredName != file.Name {
+				t.Fatal("空目录未按任务落盘名核验", j)
 			}
 		})
 	}

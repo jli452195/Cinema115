@@ -172,9 +172,6 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 			return retry()
 		}
 		if task.Present {
-			if a.TaskStrippedSpaces && (task.Size != j.Size || task.Name != relayOfflineName(j.Name, *a)) {
-				return retry()
-			}
 			if task.Hash != j.ED2KHash || task.TargetCID != a.TempDirCID && !(task.TargetCID == "" && task.ResultID != "") || task.State != "completed" || task.ResultID != a.ResultID {
 				return retry()
 			}
@@ -418,8 +415,7 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 				j.Stage == "instant_upload" || j.Stage == "primary_verify" || j.Stage == "completed" || j.Stage == "relay_failed")
 		if submittedOnPool {
 			if j.Attempt.TempFileID == "" {
-				expectedNames[j.Name] = j.Size
-				expectedNames[relayNormalizedFileName(j.Name)] = j.Size
+				addRelayFileNames(expectedNames, j)
 			}
 			if _, ok := seenHash[j.ED2KHash]; !ok {
 				seenHash[j.ED2KHash] = struct{}{}
@@ -446,10 +442,6 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 		if owner, ok := expectedIDs[f.ID]; ok {
 			if f.Size != owner.Size {
 				return markAttention("临时目录文件大小已变化，未自动删除")
-			}
-			// 目录级结果编号且无先验哈希时，仍要求文件名与原始/去空格规范名一致，防止替换文件被误删。
-			if owner.Attempt.ResultID != f.ID && !hasPriorRelaySHA(&owner, owner.Attempt) && f.Name != relayOfflineName(owner.Name, owner.Attempt) {
-				return markAttention("临时目录文件名称已变化，未自动删除")
 			}
 			continue
 		}

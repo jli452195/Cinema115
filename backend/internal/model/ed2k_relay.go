@@ -21,6 +21,7 @@ type ED2KRelayAttempt struct {
 	FreshDirectory          bool     `json:"freshDirectory,omitempty"`
 	TargetWasEmpty          bool     `json:"targetWasEmpty,omitempty"`
 	TargetNameAbsent        bool     `json:"targetNameAbsent,omitempty"`
+	OfflineName             string   `json:"offlineName,omitempty"`
 	TaskStrippedSpaces      bool     `json:"taskStrippedSpaces,omitempty"`
 	ResultID                string   `json:"resultId,omitempty"`
 	ReceiptID               string   `json:"receiptId,omitempty"`

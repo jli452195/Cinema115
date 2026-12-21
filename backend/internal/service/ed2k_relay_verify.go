@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"path"
 	"strings"
 	"time"
 
@@ -13,7 +14,8 @@ import (
 const relaySourceConflictMessage = "中转文件校验不一致"
 
 func relayDirectory(dir p115.DriveDirectory, a model.ED2KRelayAttempt) bool {
-	return organizeID(a.TempDirCID) && a.TempDirCID != "0" && dir.CID == a.TempDirCID && dir.ParentCID == "0" && dir.Name == a.TempDirName
+	return organizeID(a.TempDirCID) && a.TempDirCID != "0" && dir.CID == a.TempDirCID && dir.ParentCID == "0" && dir.Name == a.TempDirName &&
+		(validShortRelayDirName(dir.Name) || strings.HasPrefix(dir.Name, "Cinema115-ed2k-relay-"))
 }
 func relayTarget(dir p115.DriveDirectory, j *model.ED2KRelayJob) bool {
 	return dir.CID == j.PrimaryTargetCID && (j.PrimaryTargetPath == "" || dir.Path == j.PrimaryTargetPath)
@@ -28,12 +30,10 @@ func hasPriorRelaySHA(j *model.ED2KRelayJob, a model.ED2KRelayAttempt) bool {
 	return validMaterialHash(j.ExpectedSHA1) || validMaterialHash(a.ExpectedSHA1) && (a.TempFileID == "" || a.MatchedBySHA1)
 }
 
-// 仅在同一离线任务已证实去空格时核对规范名。小号秒传到主账号时仍使用原文件名。
-func relayOfflineName(name string, a model.ED2KRelayAttempt) string {
-	if a.TaskStrippedSpaces {
-		return strings.ReplaceAll(name, " ", "")
-	}
-	return name
+// 旧任务只记录了去空格标记，新任务保留同一哈希对应的实际离线名。
+func relayOfflineNameMatches(name string, a model.ED2KRelayAttempt, actual string) bool {
+	return actual == name || a.TaskStrippedSpaces && actual == relayNormalizedFileName(name) ||
+		a.OfflineName != "" && (actual == a.OfflineName || actual == relayNormalizedFileName(a.OfflineName))
 }
 
 func directoryResultMatches(j *model.ED2KRelayJob, a model.ED2KRelayAttempt, f p115.ShareFile, fresh bool) bool {
@@ -43,7 +43,7 @@ func directoryResultMatches(j *model.ED2KRelayJob, a model.ED2KRelayAttempt, f p
 	if (a.ExpectedSHA1 != "" || j.ExpectedSHA1 != "") && !relaySHAAllowed(j, a, f.SHA1) {
 		return false
 	}
-	return hasPriorRelaySHA(j, a) || a.ResultID != "" && fresh && f.Name == relayOfflineName(j.Name, a)
+	return hasPriorRelaySHA(j, a) || a.ResultID != "" && fresh && (f.ID == a.TempFileID || relayOfflineNameMatches(j.Name, a, f.Name))
 }
 
 func (s *ED2KRelayService) resultChild(ctx context.Context, parent string, entry p115.ShareFile, cookie string) (p115.ShareFile, bool, error) {
@@ -66,7 +66,7 @@ func (s *ED2KRelayService) relayFile(ctx context.Context, j *model.ED2KRelayJob,
 	if err != nil || !relayDirectory(dir, a) || len(files) != 1 {
 		return p115.ShareFile{}, false, err
 	}
-	return s.verifyRelayEntry(ctx, j, a, dir, files[0], cookie)
+	return s.verifyRelayEntry(ctx, j, a, dir, files[0], true, cookie)
 }
 
 func (s *ED2KRelayService) relayFileInSharedDir(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, cookie string) (p115.ShareFile, bool, error) {
@@ -79,7 +79,6 @@ func (s *ED2KRelayService) relayFileInSharedDir(ctx context.Context, j *model.ED
 			return p115.ShareFile{}, false, nil
 		}
 		var matches []p115.ShareFile
-		wantName := relayOfflineName(j.Name, a)
 		if a.ResultID != "" && a.ResultID != a.TempDirCID {
 			for _, f := range files {
 				if f.ID == a.ResultID {
@@ -92,14 +91,11 @@ func (s *ED2KRelayService) relayFileInSharedDir(ctx context.Context, j *model.ED
 				if f.Directory || !organizeID(f.ID) || f.ID == "0" || f.ID == a.TempDirCID || f.Size != j.Size {
 					continue
 				}
-				if priorSHA {
-					if f.SHA1 != "" && !relaySHAAllowed(j, a, f.SHA1) {
+				if priorSHA && f.SHA1 != "" {
+					if !relaySHAAllowed(j, a, f.SHA1) {
 						continue
 					}
-					if f.SHA1 == "" && f.Name != wantName {
-						continue
-					}
-				} else if f.Name != wantName {
+				} else if !relayOfflineNameMatches(j.Name, a, f.Name) {
 					continue
 				}
 				matches = append(matches, f)
@@ -109,15 +105,36 @@ func (s *ED2KRelayService) relayFileInSharedDir(ctx context.Context, j *model.ED
 			// 短时缓存可能尚未包含刚落盘的新文件，穿透强制重读一次。
 			continue
 		}
+		if len(matches) == 0 && len(files) == 1 && a.ResultID == a.TempDirCID {
+			return s.verifyRelayEntry(ctx, j, a, dir, files[0], true, cookie)
+		}
 		if len(matches) != 1 {
 			return p115.ShareFile{}, false, nil
 		}
-		return s.verifyRelayEntry(ctx, j, a, dir, matches[0], cookie)
+		f := matches[0]
+		// 即使文件名与链接一致，也可能是同组其他任务的落盘文件。
+		if a.ResultID == dir.CID && !hasPriorRelaySHA(j, a) {
+			jobs, err := s.store.ListED2KRelayJobsByDirGroup(ctx, a.TempDirGroupID)
+			if err != nil {
+				return p115.ShareFile{}, false, err
+			}
+			for _, other := range jobs {
+				if other.ID == j.ID {
+					continue
+				}
+				resultID := other.Attempt.ResultID
+				if other.Attempt.TempFileID == f.ID || resultID != "" && resultID != dir.CID && resultID == f.ID ||
+					other.Size == f.Size && relayOfflineNameMatches(other.Name, other.Attempt, f.Name) {
+					return p115.ShareFile{}, false, nil
+				}
+			}
+		}
+		return s.verifyRelayEntry(ctx, j, a, dir, f, false, cookie)
 	}
 	return p115.ShareFile{}, false, nil
 }
 
-func (s *ED2KRelayService) verifyRelayEntry(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, dir p115.DriveDirectory, entry p115.ShareFile, cookie string) (p115.ShareFile, bool, error) {
+func (s *ED2KRelayService) verifyRelayEntry(ctx context.Context, j *model.ED2KRelayJob, a model.ED2KRelayAttempt, dir p115.DriveDirectory, entry p115.ShareFile, soleFile bool, cookie string) (p115.ShareFile, bool, error) {
 	parent := dir.CID
 	if entry.Directory {
 		if a.ResultID != entry.ID || !organizeID(entry.ID) || entry.ID == "0" || entry.ID == a.TempDirCID {
@@ -149,8 +166,18 @@ func (s *ED2KRelayService) verifyRelayEntry(ctx context.Context, j *model.ED2KRe
 	if entry.SHA1 != "" && !relaySHAAllowed(j, a, entry.SHA1) {
 		return p115.ShareFile{}, false, p115.ErrInstantSourceConflict
 	}
-	if a.ResultID != entry.ID && !directoryResultMatches(j, a, entry, a.FreshDirectory && a.TargetWasEmpty) {
-		return p115.ShareFile{}, false, nil
+	fresh := a.FreshDirectory && a.TargetWasEmpty
+	if a.ResultID != entry.ID && !directoryResultMatches(j, a, entry, fresh) {
+		// 旧任务可能没有记录落盘名。只有独占的新建空目录才能按唯一等大、同后缀文件认领。
+		if !soleFile || !fresh || a.ResultID != a.TempDirCID || !strings.EqualFold(path.Ext(entry.Name), path.Ext(j.Name)) {
+			return p115.ShareFile{}, false, nil
+		}
+		if a.TempDirGroupID != "" {
+			jobs, err := s.store.ListED2KRelayJobsByDirGroup(ctx, a.TempDirGroupID)
+			if err != nil || len(jobs) != 1 || jobs[0].ID != j.ID {
+				return p115.ShareFile{}, false, err
+			}
+		}
 	}
 	return entry, true, nil
 }
@@ -481,14 +508,15 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	} else if a.ExecutorKind == "primary" && a.ResultID == dir.CID {
 		matches := make([]p115.ShareFile, 0, 1)
 		for _, f := range files {
-			if f.Directory || f.ID == "0" || f.ID == dir.CID || !organizeID(f.ID) || f.Size != j.Size || f.Name != relayOfflineName(j.Name, a) {
+			if f.Directory || f.ID == "0" || f.ID == dir.CID || !organizeID(f.ID) || f.Size != j.Size || !relayOfflineNameMatches(j.Name, a, f.Name) {
 				continue
 			}
 			if hasPriorRelaySHA(j, a) {
 				if relaySHAAllowed(j, a, f.SHA1) {
 					matches = append(matches, f)
 				}
-			} else if a.TargetNameAbsent {
+			} else if a.TargetWasEmpty || a.TargetNameAbsent && relayLinkNameMatches(j.Name, f.Name) {
+				// 非空目录在提交前只排查过链接名及其去空格名。
 				matches = append(matches, f)
 			}
 		}

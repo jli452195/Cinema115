@@ -699,6 +699,84 @@ func TestED2KRelayBatchSubmitAndCleanup(t *testing.T) {
 	}
 }
 
+func TestED2KRelayBatchOfflineNames(t *testing.T) {
+	for _, tc := range []string{"原名与规范名", "两条无名", "仅一条落盘", "同任务多重命中", "两任务命中同一文件"} {
+		t.Run(tc, func(t *testing.T) {
+			s, b, jobs := setupRelaySubmitBatch(t, 2, 10)
+			runRelaySubmitRound(t, s, jobs)
+			cid := jobs[0].Attempt.TempDirCID
+			for i, j := range jobs {
+				task := b.taskMap["2"][j.ED2KHash]
+				task.Name = fmt.Sprintf("[Group] Release %02d.mkv", i+1)
+				b.files[cid][i].Name = task.Name
+				if i == 1 {
+					b.files[cid][i].Name = relayNormalizedFileName(task.Name)
+				}
+				if tc == "两条无名" || tc == "仅一条落盘" {
+					task.Name = ""
+				}
+				b.taskMap["2"][j.ED2KHash] = task
+			}
+			switch tc {
+			case "仅一条落盘":
+				b.files[cid] = b.files[cid][:1]
+			case "同任务多重命中":
+				b.files[cid][1].Name = jobs[0].Name
+			case "两任务命中同一文件":
+				task := b.taskMap["2"][jobs[1].ED2KHash]
+				task.Name = b.files[cid][0].Name
+				b.taskMap["2"][jobs[1].ED2KHash] = task
+			}
+			runRelaySubmitRound(t, s, jobs)
+			runRelaySubmitRound(t, s, jobs)
+			if tc != "原名与规范名" {
+				if jobs[0].Status != "attention" || jobs[1].Status != "attention" || b.posts != 0 {
+					t.Fatal("共享目录缺少唯一匹配仍被交付", jobs)
+				}
+				return
+			}
+			for i, j := range jobs {
+				if j.Status != "completed" || j.DeliveredName != j.Name || j.Attempt.TempFileID != b.files[cid][i].ID {
+					t.Fatal("未按离线原名匹配并按链接名交付", j)
+				}
+			}
+			ctx := context.Background()
+			d, err := s.store.GetED2KRelayDir(ctx, jobs[0].TempDirGroupID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.cleanupSharedDir(ctx, &d); err != nil || d.State != "closed" || b.batchDel != 1 || len(b.deletedHash) != 2 || b.deleted != 1 {
+				t.Fatal("共享目录未完整清理", err, d)
+			}
+		})
+	}
+}
+
+func TestED2KRelayBatchLinkNameConflictsWithSibling(t *testing.T) {
+	for _, tc := range []string{"其他任务结果编号", "其他任务落盘名"} {
+		t.Run(tc, func(t *testing.T) {
+			s, b, jobs := setupRelaySubmitBatch(t, 2, 10)
+			runRelaySubmitRound(t, s, jobs)
+			cid := jobs[0].Attempt.TempDirCID
+			file := b.files[cid][1]
+			file.Name = jobs[0].Name
+			b.files[cid] = []p115.ShareFile{file}
+			task := b.taskMap["2"][jobs[1].ED2KHash]
+			if tc == "其他任务结果编号" {
+				task.ResultID = file.ID
+			} else {
+				task.Name = file.Name
+			}
+			b.taskMap["2"][jobs[1].ED2KHash] = task
+			runRelaySubmitRound(t, s, jobs)
+			relayUntil(t, s, &jobs[0], "attention")
+			if jobs[0].Attempt.TempFileID != "" || jobs[0].DeliveredFileID != "" || b.posts != 0 {
+				t.Fatal("凭链接名误认同组其他任务的文件", jobs[0])
+			}
+		})
+	}
+}
+
 func TestED2KRelayBatchSubmitReceipts(t *testing.T) {
 	for _, tc := range []string{"混合", "单项列表已满", "整包未知", "发包前撤权", "整包拒绝", "建目录拒绝", "建目录延后", "余额为零", "余量不足", "已有任务"} {
 		t.Run(tc, func(t *testing.T) {
