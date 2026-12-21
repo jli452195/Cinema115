@@ -2,28 +2,47 @@
 import BottomSheetDialog from './BottomSheetDialog.vue'
 import BottomSheetExpandButton from './BottomSheetExpandButton.vue'
 import SelectMenu from './SelectMenu.vue'
+import SegmentedControl from './SegmentedControl.vue'
+import ShareTransferDirectory from './ShareTransferDirectory.vue'
+import { IconChevronDown, IconCopy, IconDownload, IconPlayerPlay, IconLink } from '@tabler/icons-vue'
+import { useTgtoDriveResources, type DriveAction } from '../composables/useTgtoDriveResources'
+import type { RE0Provider } from '../types/tgtoDrive'
 import { useToast } from '../composables/useToast'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { nanShareRequest, type RE0Resource, type RE0SearchResult, type RE0ShareOptions, type RE0Submission, type RE0Transfer, type RE0TransferOptions } from '../types/nanshare'
 import re0Logo from '../assets/re0/logo-re0-square.webp'
 
-const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string; themeColors?: Record<string, string> }>()
+const props = defineProps<{ providers: RE0Provider[]; token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string; originalTitle?: string; year?: string; themeColors?: Record<string, string> }>()
 const emit = defineEmits<{ close: [] }>()
 const sheetDialog = ref<InstanceType<typeof BottomSheetDialog>>()
 const dialog = computed(() => sheetDialog.value?.dialog)
 const lifecycle = new AbortController()
 const toast = useToast()
 const result = ref<RE0SearchResult>()
+const providerKey = 'cinema115.re0-provider'
+const provider = ref<RE0Provider>(props.providers[0]!)
+if (props.providers.length > 1) {
+  try { if (localStorage.getItem(providerKey) === 'TgtoDrive') provider.value = 'TgtoDrive' } catch { /* 禁用存储时沿用默认来源。 */ }
+}
+const isDrive = computed(() => provider.value === 'TgtoDrive')
+const drive = useTgtoDriveResources(props.token, props, lifecycle.signal)
+const { result: driveResult, transfer: driveTransfer, transferStatuses, strm } = drive
+const { statuses: strmStatuses, pending: strmPending } = strm
+const transferTones = { pending: 're0-info', success: 're0-success', failed: 're0-error', uncertain: 're0-warning' }
+const current = computed(() => isDrive.value ? driveResult.value : result.value)
+const confirmation = ref<{ slug: string; action: DriveAction }>()
+const purposes = { copy: '仅复制链接', transfer: '转存到 115', share: '生成 STRM' }
+let searching: AbortController | undefined
 const error = ref('')
 const errorSlug = ref('')
-const phase = ref<'' | 'search' | 'options' | 'submit' | 'transfer-options' | 'transfer'>('')
+const phase = ref<'' | 'search' | 'options' | 'submit' | 'transfer-options' | 'transfer' | 'drive'>('')
 const transferSelected = ref<RE0Resource>()
 const transferOptions = ref<RE0TransferOptions>()
 const transferFolder = ref('')
 type TransferInput = { requestId: string; searchId: string; slug: string; accountId: string; folderId: string }
 const transferPending = ref<Record<string, TransferInput>>({})
-const writing = computed(() => phase.value === 'submit' || phase.value === 'transfer')
+const writing = computed(() => phase.value === 'submit' || phase.value === 'transfer' || phase.value === 'drive')
 const selected = ref<RE0Resource>()
 const options = ref<RE0ShareOptions>()
 const mode = ref('')
@@ -34,7 +53,9 @@ const retryConfirmed = ref(false)
 type SubmitInput = { requestId: string; searchId: string; slug: string; version: string; accountId: string; mode: string; folderIndex: number }
 const pendingRequests = ref<Record<string, SubmitInput>>({})
 const needsRetryConfirmation = computed(() => !!selected.value && result.value?.submissions[selected.value.slug]?.state === 'unknown')
-const filtered = computed(() => (result.value?.items || []).filter(item => `${item.name} ${item.remark} ${(item.video_resolution || []).join(' ')} ${item.publisher}`.toLowerCase().includes(query.value.trim().toLowerCase())))
+const filtered = computed(() => (current.value?.items || []).filter(item =>
+  [item.name, item.remark, item.title, item.video_resolution?.join(' '), item.resource_sources?.join(' '), subtitles(item), item.publisher, points(item), item.validate_status === 'invalid' ? '失效' : '']
+    .join(' ').toLowerCase().includes(query.value.trim().toLowerCase())))
 const canSubmit = computed(() => !!selected.value && !!options.value?.accountId && !!mode.value && folderIndex.value !== '' && !phase.value && (!needsRetryConfirmation.value || retryConfirmed.value))
 const needsSelection = computed(() => !!options.value && (options.value.modes.length > 1 || options.value.folders.length > 1))
 function name(item: RE0Resource) { return item.remark || item.name || item.title || '未命名资源' }
@@ -46,7 +67,7 @@ async function revealSelectionPanel() {
   panel?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
   panel?.querySelector<HTMLElement>('[role="combobox"], input, button')?.focus({ preventScroll: true })
 }
-async function focusResourceAction(slug: string, action: 'transfer' | 'share') {
+async function focusResourceAction(slug: string, action: DriveAction) {
   await nextTick()
   const resource = Array.from(dialog.value?.querySelectorAll<HTMLElement>('[data-resource-slug]') || []).find(element => element.dataset.resourceSlug === slug)
   const button = resource?.querySelector<HTMLButtonElement>(`[data-re0-action="${action}"]`)
@@ -70,14 +91,42 @@ function label(item: RE0Resource) {
   if (pendingRequests.value[item.slug]) return '重试获取提交结果'
   return state === 'accepted' ? '再次生成 STRM' : state === 'submitting' ? '提交中…' : state === 'unknown' ? '核对后重新提交' : state === 'failed' ? '重新提交' : '分享 STRM'
 }
+async function driveAction(item: RE0Resource, action: DriveAction, confirmPaid = false) {
+  if (phase.value || !isDrive.value || drive.unknownPrice(item)) return
+  if (confirmPaid && (confirmation.value?.slug !== item.slug || confirmation.value.action !== action)) return
+  error.value = ''; errorSlug.value = item.slug
+  if (drive.requiresPoints(item) && !confirmPaid) {
+    confirmation.value = { slug: item.slug, action }
+    await revealSelectionPanel()
+    return
+  }
+  confirmation.value = undefined
+  phase.value = 'drive'
+  try { await drive.execute(item, action, confirmPaid) }
+  catch (reason) { if (!lifecycle.signal.aborted) error.value = reason instanceof Error ? reason.message : '获取分享链接失败' }
+  finally { phase.value = ''; void focusResourceAction(item.slug, action) }
+}
+function changeProvider(next: RE0Provider) {
+  if (provider.value === next || (phase.value && !searching)) return
+  searching?.abort()
+  phase.value = ''
+  provider.value = next
+  try { localStorage.setItem(providerKey, next) } catch { /* 仅保留本次选择。 */ }
+  query.value = ''
+  void search()
+}
 async function search(refresh = false) {
   if (phase.value) return
+  confirmation.value = undefined
   phase.value = 'search'; error.value = ''; errorSlug.value = ''; refreshNotice.value = ''; selected.value = undefined; options.value = undefined; transferSelected.value = undefined
+  searching = new AbortController()
+  const signal = AbortSignal.any([lifecycle.signal, searching.signal])
   try {
-    const next = await nanShareRequest<RE0SearchResult>(props.token, 'search', lifecycle.signal, 'POST', { kind: props.kind, tmdbId: Number(props.tmdbId), refresh })
-    if (!lifecycle.signal.aborted) result.value = next
-  } catch (reason) { if (!lifecycle.signal.aborted) error.value = reason instanceof Error ? reason.message : 'RE0 搜索失败' }
-  finally { phase.value = '' }
+    if (isDrive.value) return await drive.search(refresh, signal)
+    const next = await nanShareRequest<RE0SearchResult>(props.token, 'search', signal, 'POST', { kind: props.kind, tmdbId: Number(props.tmdbId), refresh })
+    if (!signal.aborted) result.value = next
+  } catch (reason) { if (!signal.aborted) error.value = reason instanceof Error ? reason.message : 'RE0 搜索失败' }
+  finally { if (!signal.aborted) { phase.value = ''; searching = undefined } }
 }
 async function prepare(item: RE0Resource) {
   if (phase.value || !result.value || result.value.submissions[item.slug]?.state === 'submitting') return
@@ -220,11 +269,18 @@ onBeforeUnmount(() => {
           </button>
         </header>
 
+        <div class="re0-providers">
+          <SegmentedControl v-if="providers.length > 1" label="RE0 资源来源" density="compact" :model-value="provider"
+            :options="[{ value: 'TgtoDrive', label: 'TgtoDrive' }, { value: 'NanShare', label: 'NanShare' }]"
+            :disabled="!!phase && phase !== 'search'" @update:model-value="changeProvider" />
+          <span v-else class="re0-badge re0-info">{{ provider }}</span>
+          <span v-if="isDrive && driveResult?.re0Points != null" class="tabular-nums">RE0 积分 {{ driveResult.re0Points }}（搜索时）</span>
+        </div>
         <div class="re0-toolbar">
           <label class="re0-search-field">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
             <span class="sr-only">筛选当前结果</span>
-            <input v-model="query" type="search" placeholder="筛选版本、清晰度或发布者" :disabled="!result?.items.length || !!phase" />
+            <input v-model="query" type="search" placeholder="筛选版本、清晰度或发布者" :disabled="!current?.items.length || !!phase" @input="confirmation = undefined" />
           </label>
           <div class="re0-tools">
             <button type="button" :disabled="!!phase" class="re0-tool-button" @click="search(true)">
@@ -242,27 +298,28 @@ onBeforeUnmount(() => {
         <div class="re0-body" data-auto-scrollbar :aria-busy="phase === 'search'">
           <div class="re0-results-heading">
             <h3>115 资源</h3>
-            <span v-if="result" role="status">{{ query.trim() ? '显示 ' + filtered.length + ' / ' + result.items.length + ' 个版本' : result.items.length + ' 个版本' }}</span>
+            <span v-if="current" role="status">{{ query.trim() ? '显示 ' + filtered.length + ' / ' + current.items.length + ' 个版本' : current.items.length + ' 个版本' }}</span>
           </div>
+          <ShareTransferDirectory v-if="isDrive && current?.items.length" :transfer="driveTransfer" class="mb-3" :inert="writing" @settings="close()" />
           <p v-if="error && !filtered.some(item => item.slug === errorSlug)" role="alert" class="re0-notice re0-error">{{ error }}</p>
           <p v-if="refreshNotice" role="status" class="re0-notice re0-warning">{{ refreshNotice }}</p>
-          <p v-if="phase === 'search'" role="status" class="re0-notice re0-info">{{ result ? '正在刷新 RE0 资源…' : '正在搜索 RE0 资源…' }}</p>
-          <div v-if="phase === 'search' && !result" aria-hidden="true" class="re0-skeleton">
+          <p v-if="phase === 'search'" role="status" class="re0-notice re0-info">{{ current ? '正在刷新 RE0 资源…' : '正在搜索 RE0 资源…' }}</p>
+          <div v-if="phase === 'search' && !current" aria-hidden="true" class="re0-skeleton">
             <div v-for="index in 2" :key="index"><span /><span /><span /></div>
           </div>
-          <div v-if="result && !result.items.length && phase !== 'search'" role="status" class="re0-empty">
+          <div v-if="current && !current.items.length && phase !== 'search'" role="status" class="re0-empty">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" /><path d="M9 13h6" /></svg>
             <p>RE0 暂未收录该影视的 115 资源</p>
             <span>可以稍后刷新搜索</span>
           </div>
-          <div v-else-if="result?.items.length && !filtered.length" role="status" class="re0-empty">
+          <div v-else-if="current?.items.length && !filtered.length" role="status" class="re0-empty">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4M8 10.5h5" /></svg>
             <p>没有符合筛选条件的资源</p>
             <button type="button" class="re0-text-button" @click="clearQuery">清除筛选</button>
           </div>
 
-          <ul v-if="filtered.length" aria-label="RE0 资源列表" class="re0-resource-list">
-            <li v-for="item in filtered" :key="item.slug" :data-resource-slug="item.slug" tabindex="-1" class="re0-resource" :class="{ 're0-resource-active': selected?.slug === item.slug || transferSelected?.slug === item.slug }">
+          <ul v-if="filtered.length" :key="provider" aria-label="RE0 资源列表" class="re0-resource-list">
+            <li v-for="item in filtered" :key="item.slug" :data-resource-slug="item.slug" tabindex="-1" class="re0-resource" :class="{ 're0-resource-active': selected?.slug === item.slug || transferSelected?.slug === item.slug || confirmation?.slug === item.slug }">
               <div class="re0-resource-main">
                 <div class="re0-resource-info">
                   <div class="re0-version-heading">
@@ -286,7 +343,19 @@ onBeforeUnmount(() => {
                     <span v-if="item.unlocked_users_count">{{ item.unlocked_users_count }} 人解锁</span>
                   </div>
                 </div>
-                <div class="re0-actions">
+                <div v-if="isDrive" class="re0-actions drive-actions">
+                  <button type="button" data-re0-action="copy" class="re0-button re0-outlined-button" :disabled="!!phase || drive.unknownPrice(item)" @click="driveAction(item, 'copy')">
+                    <IconCopy v-if="drive.link(item)" aria-hidden="true" /><IconLink v-else aria-hidden="true" />
+                    {{ drive.link(item) ? '复制 115 链接' : '获取 115 链接' }}
+                  </button>
+                  <button type="button" data-re0-action="transfer" class="re0-button re0-primary-button" :disabled="!!phase || drive.unknownPrice(item) || !drive.canTransfer(item)" @click="driveAction(item, 'transfer')">
+                    <IconDownload aria-hidden="true" />{{ drive.transferLabel(item) }}
+                  </button>
+                  <button type="button" data-re0-action="share" class="re0-button re0-outlined-button" :disabled="!!phase || drive.unknownPrice(item) || strmPending[item.slug] || strmStatuses[item.slug]?.success" @click="driveAction(item, 'share')">
+                    <IconPlayerPlay aria-hidden="true" />{{ strmPending[item.slug] ? '生成中…' : strmStatuses[item.slug]?.success ? '已生成 STRM' : '生成 STRM' }}
+                  </button>
+                </div>
+                <div v-else class="re0-actions">
                   <button type="button" data-re0-action="transfer" :disabled="transferBlocked(item)" class="re0-button re0-primary-button" @click="prepareTransfer(item)">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" /><path d="M12 10v6m-3-3 3 3 3-3" /></svg>
                     {{ transferLabel(item) }}
@@ -298,8 +367,26 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <p v-if="error && errorSlug === item.slug" role="alert" class="re0-notice re0-error">{{ error }}</p>
-              <p v-if="result?.submissions[item.slug] && result.submissions[item.slug]?.state !== 'accepted'" role="status" class="re0-notice" :class="result.submissions[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.submissions[item.slug]?.message }}</p>
-              <p v-if="result?.transfers?.[item.slug] && !['accepted', 'already_saved'].includes(result.transfers[item.slug]!.state)" role="status" class="re0-notice" :class="result.transfers[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.transfers[item.slug]?.message }}</p>
+              <template v-if="isDrive">
+                <p v-if="phase === 'drive' && errorSlug === item.slug" role="status" class="re0-notice re0-info">正在处理，请稍候…</p>
+                <p v-if="drive.unknownPrice(item)" class="re0-notice re0-warning">解锁积分未知，请刷新搜索核对后再操作。</p>
+                <section v-if="confirmation?.slug === item.slug" class="re0-selection" aria-label="确认解锁">
+                  <h4>预计消耗 {{ item.unlock_points }} RE0 积分</h4>
+                  <p>本次用途：{{ purposes[confirmation.action] }}{{ confirmation.action === 'transfer' ? '，目标目录：' + driveTransfer.target.value?.targetPath : '' }}</p>
+                  <div class="re0-form-actions">
+                    <button type="button" class="re0-button re0-primary-button" @click="driveAction(item, confirmation.action, true)">确认解锁</button>
+                    <button type="button" class="re0-text-button" @click="focusResourceAction(item.slug, confirmation.action); confirmation = undefined">取消</button>
+                  </div>
+                </section>
+                <details v-if="drive.link(item)" class="drive-link">
+                  <summary><IconChevronDown :size="16" aria-hidden="true" />查看 115 分享链接</summary>
+                  <span class="select-all">{{ drive.link(item) }}</span>
+                </details>
+                <p v-if="transferStatuses[item.slug]" role="status" class="re0-notice" :class="transferTones[transferStatuses[item.slug]!.state]">{{ transferStatuses[item.slug]?.message }}</p>
+                <p v-if="strmStatuses[item.slug]" role="status" class="re0-notice" :class="strmPending[item.slug] ? 're0-info' : strmStatuses[item.slug]?.success ? 're0-success' : 're0-error'">{{ strmStatuses[item.slug]?.message }}</p>
+              </template>
+              <p v-if="!isDrive && result?.submissions[item.slug] && result.submissions[item.slug]?.state !== 'accepted'" role="status" class="re0-notice" :class="result.submissions[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.submissions[item.slug]?.message }}</p>
+              <p v-if="!isDrive && result?.transfers?.[item.slug] && !['accepted', 'already_saved'].includes(result.transfers[item.slug]!.state)" role="status" class="re0-notice" :class="result.transfers[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.transfers[item.slug]?.message }}</p>
 
               <section v-if="transferSelected?.slug === item.slug && transferOptions && transferOptions.folders.length > 1 && !writing" aria-label="一键转存目录" class="re0-selection">
                 <h4>选择转存目录</h4>
@@ -398,6 +485,12 @@ onBeforeUnmount(() => {
 .re0-heading p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; margin: 4px 0 0; color: var(--re0-muted); font-size: 13px; line-height: 20px; }
 .re0-icon-button { display: grid; place-items: center; flex-shrink: 0; width: 48px; height: 48px; border: 0; border-radius: 50%; background: transparent; color: var(--re0-muted); }
 .re0-icon-button svg { width: 24px; height: 24px; }
+.re0-providers { display: flex; flex-wrap: wrap; flex-shrink: 0; align-items: center; gap: 6px 12px; padding: 0 24px 12px; font-size: 12px; color: var(--re0-muted); }
+.drive-link { margin-top: 10px; font-size: 13px; line-height: 22px; overflow-wrap: anywhere; }
+.drive-link summary { display: inline-flex; align-items: center; gap: 4px; min-height: 40px; cursor: pointer; color: var(--re0-primary); }
+.drive-link summary::-webkit-details-marker { display: none; }
+.drive-link[open] svg { transform: rotate(180deg); }
+.drive-link span { display: block; }
 .re0-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: 12px; padding: 0 24px 20px; }
 .re0-search-field { display: flex; align-items: center; flex: 1; min-width: 0; gap: 10px; min-height: 48px; padding: 0 14px; border: 1px solid transparent; border-radius: 14px; background: var(--re0-card); color: var(--re0-muted); }
 .re0-search-field:focus-within { border-color: var(--re0-primary); }
@@ -435,7 +528,7 @@ onBeforeUnmount(() => {
 .re0-resource .re0-notice:last-child { margin-bottom: 0; }
 .re0-selection { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--re0-outline); }
 .re0-selection h4 { margin: 0; font-size: 14px; line-height: 22px; font-weight: 600; }
-.re0-selection p { margin: 6px 0 0; color: var(--re0-muted); font-size: 12px; line-height: 22px; }
+.re0-selection p { margin: 6px 0 0; color: var(--re0-muted); font-size: 12px; line-height: 22px; overflow-wrap: anywhere; }
 .re0-selection form { margin-top: 16px; }
 .re0-selection fieldset { display: grid; gap: 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .re0-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; color: var(--re0-muted); font-size: 12px; }
@@ -468,6 +561,8 @@ onBeforeUnmount(() => {
 @media (max-width: 639px) {
   .re0-layout { flex: 1; min-height: 0; max-height: none; }
   .re0-header { gap: 10px; padding: 16px var(--sheet-content-inset) 12px; }
+  .re0-providers { padding-inline: var(--sheet-content-inset); }
+  .drive-actions [data-re0-action="copy"] { grid-column: 1 / -1; }
   .re0-heading h2 { font-size: var(--sheet-font-title); line-height: 24px; }
   .re0-icon-button { width: var(--sheet-touch-size); height: var(--sheet-touch-size); }
   .re0-toolbar { flex-wrap: wrap; gap: 4px; padding: 0 var(--sheet-content-inset) 12px; }

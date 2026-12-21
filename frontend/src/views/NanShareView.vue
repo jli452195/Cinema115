@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import '../styles/resourceSettings.css'
 import SelectMenu from '../components/SelectMenu.vue'
+import TgtoDriveConfigCard from '../components/TgtoDriveConfigCard.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import { useToast } from '../composables/useToast'
@@ -82,7 +83,8 @@ onBeforeUnmount(() => { lifecycle.abort(); password.value = '' })
 </script>
 
 <template>
-  <ManagementLayout title="RE0 配置" description="登录 NanShare，检查 RE0 搜索与分享 STRM 配置，并测试资源搜索。" content-class="resource-settings" :parent="{ label: '资源配置', to: '/resources' }" @logout="$emit('logout')">
+  <ManagementLayout title="RE0 配置" description="可单独配置任一来源，也可同时配置，在影视详情的 RE0 搜索中切换。" content-class="resource-settings" :parent="{ label: '资源配置', to: '/resources' }" @logout="$emit('logout')">
+    <div class="grid min-w-0 items-start gap-4 xl:grid-cols-2">
     <div class="settings-stack">
       <p v-if="error" role="alert" class="settings-feedback settings-feedback-error">
         {{ error }}
@@ -98,6 +100,7 @@ onBeforeUnmount(() => { lifecycle.abort(); password.value = '' })
           </span>
         </div>
 
+        <p class="settings-desc">通过 NanShare 搜索、转存和生成 STRM，任务进度在 NanShare 查看。</p>
         <fieldset :disabled="!!busy || !config" class="settings-fields">
           <label class="settings-label settings-field-full">
             NanShare 地址
@@ -155,7 +158,7 @@ onBeforeUnmount(() => { lifecycle.abort(); password.value = '' })
           当前账号表单存在未保存修改，请先保存并登录，再重新检查连接。
         </p>
 
-        <div class="mt-4 grid gap-3 text-sm sm:grid-cols-3">
+        <div class="mt-4 grid gap-3 text-sm sm:grid-cols-3 [overflow-wrap:anywhere]">
           <div
             v-for="item in [
               { label: '登录会话', value: config.session },
@@ -207,6 +210,8 @@ onBeforeUnmount(() => { lifecycle.abort(); password.value = '' })
           搜索调用成功：{{ searchResult.kind === 'tv' ? '剧集' : '电影' }} {{ searchResult.id }}，共 {{ searchResult.total }} 条资源，其中 115 资源 {{ searchResult.p115 }} 条。
         </p>
       </section>
+    </div>
+    <TgtoDriveConfigCard :token="token" />
     </div>
   </ManagementLayout>
 </template>

@@ -44,7 +44,7 @@ export const managementCategories = {
 export const resourceSources = [
   { id: 'gying', title: '观影配置', description: '管理观影站地址、账号登录与资源优先级。', settings: '/gying', menuIcon: 'film' },
   { id: 'woniu', title: '蜗牛配置', description: '登录蜗牛 I 4K，配置详情页网盘搜索。', settings: '/woniu', menuIcon: 'search' },
-  { id: 're0', title: 'RE0 配置', description: '管理 NanShare 连接，检查 RE0 搜索与分享 STRM 配置。', settings: '/nanshare', menuIcon: 'link' },
+  { id: 're0', title: 'RE0 配置', description: '管理 NanShare 和 TgtoDrive 连接，测试 RE0 资源搜索。', settings: '/nanshare', menuIcon: 'link' },
   { id: 'telegram', title: 'Telegram 搜索', description: '配置资源 Bot 与频道，管理详情页的聚合搜索来源。', settings: '/resources/telegram', menuIcon: 'telegram' },
   { id: 'subtitles', title: '字幕', description: '管理字幕库、射手网及在线字幕 API 配置。', settings: '/resources/subtitles', menuIcon: 'subtitles' },
   { id: 'search', title: '搜索设置', description: '拖动调整详情页搜索按钮顺序，预览不同影片的展示效果。', settings: '/resources/search', menuIcon: 'search' },

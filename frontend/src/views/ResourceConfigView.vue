@@ -9,7 +9,7 @@ import re0Logo from '../assets/re0/logo-re0-square.webp'
 import { gyingRequest, type GyingConfigView } from '../types/gying'
 import { woniuRequest, type WoniuConfigView } from '../types/woniu'
 import woniuLogo from '../assets/woniu.svg'
-import { nanShareRequest, type NanShareConfigView } from '../types/nanshare'
+import { configuredRE0Providers } from '../lib/tgtodrive-api'
 import { telegramUserRequest, type TelegramChannelConfig } from '../types/telegramUser'
 import { resourceSources as sources } from '../utils/managementFeatures'
 import { subtitleRequest, type SubtitleConfig } from '../utils/subtitleApi'
@@ -49,9 +49,9 @@ async function load(source: Source) {
       const config = await woniuRequest<WoniuConfigView>(props.token, 'config', signal)
       summary = config.configured ? { label: '已配置', tone: 'success' } : { label: '未配置', tone: 'neutral' }
     } else if (source === 're0') {
-      const config = await nanShareRequest<NanShareConfigView>(props.token, 'config', signal)
-      summary = config.configured
-        ? { label: '已配置', tone: 'success' }
+      const providers = await configuredRE0Providers(props.token, signal)
+      summary = providers.length
+        ? { label: providers.join(' · '), tone: 'success' }
         : { label: '未配置', tone: 'neutral' }
     } else if (source === 'telegram') {
       const config = await telegramUserRequest<TelegramChannelConfig>(props.token, 'channels', signal)
@@ -85,7 +85,9 @@ onBeforeUnmount(() => lifecycle.abort())
     <section v-for="group in groups" :key="group.title" :aria-label="group.title" class="resource-group">
       <h2 class="mb-3 text-sm font-semibold text-slate-600 dark:text-slate-300">{{ group.title }}</h2>
       <div class="grid items-start gap-3 sm:gap-4 md:grid-cols-2">
-      <NavigationCard v-for="source in group.sources" :key="source.id" :to="source.settings" :title="source.title" :description="source.description" :aria-describedby="`source-status-${source.id}`" class="resource-card">
+      <NavigationCard v-for="source in group.sources" :key="source.id" :to="source.settings" :title="source.title"
+        :description="source.id === 're0' && summaries.re0.tone === 'success' ? '已配置来源：' + summaries.re0.label : source.description"
+        :aria-describedby="`source-status-${source.id}`" class="resource-card">
         <template #icon>
           <img v-if="source.id === 'telegram'" :src="telegramIcon" alt="" class="h-6 w-6 object-contain" draggable="false" />
           <img v-else-if="source.id === 'woniu'" :src="woniuLogo" alt="" class="h-8 w-8 object-contain" draggable="false" />

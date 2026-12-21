@@ -224,6 +224,15 @@ func main() {
 		log.Fatal(err)
 	}
 	httpapi.RegisterNanShare(admin, nanShareService, generationLogs)
+	tgtoDriveStore, err := service.NewSessionStore(filepath.Join(dataDir, "tgtodrive-config.enc"), secret)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tgtoDriveService, err := service.NewTgtoDriveService(tgtoDriveStore)
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpapi.RegisterTgtoDrive(admin, tgtoDriveService, generationLogs)
 	imageCacheBytes := tmdbimage.DefaultMaxBytes
 	if configured := strings.TrimSpace(os.Getenv("TMDB_IMAGE_CACHE_MAX_GB")); configured != "" {
 		gigabytes, parseErr := strconv.ParseInt(configured, 10, 64)

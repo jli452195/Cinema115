@@ -9,7 +9,7 @@ interface TransferStatus { message: string; state: 'pending' | 'success' | 'unce
 const statuses = ref<Record<string, TransferStatus>>({})
 const storageKey = 'cinema115.share-transfer-target'
 
-export function useShareTransfer(token: string, signal: AbortSignal) {
+export function useShareTransfer(token: string, signal: AbortSignal, settings: { lazy?: boolean } = {}) {
   const toast = useToast()
   const targets = ref<ShareTransferTarget[]>([])
   const selectedID = ref('')
@@ -75,7 +75,7 @@ export function useShareTransfer(token: string, signal: AbortSignal) {
       toast[uncertain ? 'warning' : 'error'](statuses.value[identity].message, { title: uncertain ? '转存结果待核对' : '转存失败', key: identity, duration: uncertain ? 6000 : 5000 })
     }
   }
-  onMounted(load)
+  if (!settings.lazy) onMounted(load)
   return { targets, selectedID, target, options, loading, error, select, load, linkID, status, submit }
 }
 
