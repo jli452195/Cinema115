@@ -16,11 +16,31 @@ import (
 )
 
 const (
-	relayShortDirPrefix      = "Cinema115-r-"
-	relayPrimaryCacheTTL     = 10 * time.Second
-	relayMaxJobsPerSharedDir = CloudDownloadBatchSize
-	relayWorkerConcurrency   = 2
+	relayShortDirPrefix       = "Cinema115-r-"
+	relayPrimaryCacheTTL      = 10 * time.Second
+	relayMaxJobsPerSharedDir  = CloudDownloadBatchSize
+	relayWorkerConcurrency    = 2
+	relaySharedDirReuseWindow = 15 * time.Second
+	relayEarlyCleanupDelay    = 60 * time.Second
 )
+
+func (s *ED2KRelayService) sharedDirReuseWindow() time.Duration {
+	if s.dirReuseWindow > 0 {
+		return s.dirReuseWindow
+	}
+	return relaySharedDirReuseWindow
+}
+
+func (s *ED2KRelayService) earlyCleanupDelay() time.Duration {
+	if s.cleanupDelay > 0 {
+		return s.cleanupDelay
+	}
+	return relayEarlyCleanupDelay
+}
+
+func (s *ED2KRelayService) canReuseSharedDir(d model.ED2KRelayDir) bool {
+	return d.State == "open" && d.CreatedAt > 0 && time.Since(time.UnixMilli(d.CreatedAt)) <= s.sharedDirReuseWindow()
+}
 
 func (s *ED2KRelayService) uidConcurrencyLimit() int {
 	if s.maxConcurrentPerUID > 0 {
@@ -573,8 +593,8 @@ func (s *ED2KRelayService) rejectPoolGroup(ctx context.Context, group []*model.E
 		if getErr != nil {
 			return getErr
 		}
-		if d.State == "open" {
-			d.State = "closing"
+		if d.State == "open" || d.State == "closing" && d.CleanupNextAt != 0 {
+			d.State, d.CleanupNextAt = "closing", 0
 			if saveErr := s.saveRelayDir(ctx, &d); saveErr != nil {
 				return saveErr
 			}
@@ -1196,6 +1216,9 @@ func (s *ED2KRelayService) findRelayDirectory(ctx context.Context, group []*mode
 		return zero, err
 	}
 	for _, d := range dirs {
+		if !s.canReuseSharedDir(d) {
+			continue
+		}
 		attached, err := s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
 		if err != nil {
 			return zero, err

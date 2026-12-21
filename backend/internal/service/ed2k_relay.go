@@ -33,6 +33,9 @@ type relayDrive interface {
 	DeleteDirectory(context.Context, string, string) error
 	DirectoryMissing(context.Context, string, string) (bool, error)
 }
+type relayBatchDeleteDrive interface {
+	DeleteEntriesBatch(context.Context, string, []string, string) error
+}
 type relayCloud interface {
 	SubmitURLWithCheck(context.Context, string, string, string, func() error) error
 	InspectED2KTask(context.Context, string, string) (p115.ED2KTaskObservation, error)
@@ -55,6 +58,8 @@ type ED2KRelayService struct {
 	dirExclusions       map[string]model.ED2KRelayDir
 	selectionMu         sync.Mutex
 	maxConcurrentPerUID int
+	dirReuseWindow      time.Duration
+	cleanupDelay        time.Duration
 	cacheMu             sync.Mutex
 	uidLocks            map[string]*sync.Mutex
 	taskCache           map[string]relayTaskSnapshot

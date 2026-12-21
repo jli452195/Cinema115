@@ -8,6 +8,7 @@ const { selectOption, inputValue } = require('./select-menu-helpers.cjs')
 const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
 const poolPath = '/api/admin/member-playback/pool'
 const jobsPath = '/api/admin/p115/ed2k-relay/jobs'
+const sharedCleanup = '等待共享临时目录统一清理'
 const target = { accountId: 'main', id: 'films', ready: true, name: '电影', targetCID: '123', targetPath: '/电影' }
 const magnet = 'magnet:?xt=urn:btih:' + 'a'.repeat(40)
 const ed2k = 'ed2k://|file|测试影片.mkv|1073741824|' + '1'.repeat(32) + '|/'
@@ -119,13 +120,18 @@ async function mock(route) {
 }
 
 async function layouts(page, section, prefix) {
-  for (const width of [1440, 1024, 768, 390, 320]) {
+  for (const width of [1440, 1024, 768, 390, 375, 320]) {
     await page.setViewportSize({ width, height: 960 })
     for (const dark of [false, true]) {
       await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark)
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), prefix + ' 页面溢出 ' + width)
       assert(await section.evaluate(el => el.scrollWidth <= el.clientWidth + 1), prefix + ' 面板溢出 ' + width)
+      if (prefix === 'jobs') {
+        const hint = section.locator('p.secondary').filter({ hasText: sharedCleanup })
+        assert(await hint.isVisible(), '待清理提示未显示 ' + width)
+        assert(await hint.evaluate(el => el.scrollWidth <= el.clientWidth), '待清理提示溢出 ' + width)
+      }
       if (process.env.SCREENSHOT_DIR && [1440, 390].includes(width)) {
         await section.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, `${prefix}-${width}-${dark}.png`) })
       }
@@ -422,17 +428,20 @@ async function testCloud(page) {
   await button('重试 / 核对').click()
   await panel.locator('h3:focus').filter({ hasText: '失败文件.mkv' }).waitFor()
   assert.equal(await panel.locator('.warning').count(), 0)
+  const fallbackCleanup = panel.getByText('等待清理小号临时文件', { exact: true })
+  await fallbackCleanup.waitFor()
   Object.assign(jobs[1], { cleanupState: 'done', primaryTargetPath: '/归档' })
   await page.clock.fastForward(4100)
   await panel.getByText('/归档').waitFor()
+  assert.equal(await fallbackCleanup.count(), 0)
   const doneCount = reads.length
   await page.clock.fastForward(31000)
   assert.equal(reads.length, doneCount)
   jobs.push(
     { ...job, id: 'long', name: '过长'.repeat(50) + '.mkv', primaryTargetPath: '/' + 'X'.repeat(100), status: 'attention', message: '检查原任务' },
     { ...job, id: 'cancel', name: '取消.mkv', status: 'cancelled' },
-    { ...job, id: 'done', name: '完成.mkv' },
-    { ...job, id: 'done2', name: '已归档.mkv' },
+    { ...job, id: 'done', name: '完成.mkv', status: 'completed', cleanupState: 'pending', cleanupMessage: sharedCleanup },
+    { ...job, id: 'done2', name: '已归档.mkv', status: 'completed', cleanupState: 'none' },
   )
   jobs.push(jobs.shift())
   Object.assign(job, { status: 'running', executorKind: 'primary' })
@@ -444,6 +453,8 @@ async function testCloud(page) {
   await panel.getByText('已取消').waitFor()
   await panel.getByText('需处理').waitFor()
   await panel.getByText('检查原任务').waitFor()
+  await panel.getByRole('listitem').filter({ hasText: '完成.mkv' }).getByText(sharedCleanup, { exact: true }).waitFor()
+  assert.equal(await fallbackCleanup.count(), 0)
   assert.equal(await button('重试 / 核对').count(), 1)
   assert.doesNotMatch(await page.locator('#magnet-panel').innerText(), /切换来源|任务号|[a-f0-9]{32}|主账号直下|主账号文件已核验/)
   await layouts(page, panel, 'jobs')

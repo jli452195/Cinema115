@@ -302,7 +302,19 @@ func (s *Store) RelayVerifiedSHA1(ctx context.Context, key string) (string, erro
 }
 
 func (s *Store) SaveED2KRelayJob(ctx context.Context, j model.ED2KRelayJob) (int64, error) {
+	if wakeRelayDir(j) {
+		if err := s.SaveED2KRelayBatch(ctx, []*model.ED2KRelayJob{&j}); err != nil {
+			return 0, err
+		}
+		return j.Revision + 1, nil
+	}
 	return saveRelayJob(ctx, s.db, j)
+}
+
+// 任务结束或转入待核对时立即唤醒目录，提前清理自身的检查点不重复唤醒。
+func wakeRelayDir(j model.ED2KRelayJob) bool {
+	return j.TempDirGroupID != "" && !j.Attempt.TaskRemoved &&
+		(j.Status == "completed" || j.Status == "failed" || j.Status == "cancelled" || j.Status == "attention")
 }
 
 // 同一批的占位、目录绑定和发包意图分别原子提交，任一版本冲突都不会留下部分检查点。
@@ -315,6 +327,11 @@ func (s *Store) SaveED2KRelayBatch(ctx context.Context, jobs []*model.ED2KRelayJ
 	for _, j := range jobs {
 		if _, err := saveRelayJob(ctx, tx, *j); err != nil {
 			return err
+		}
+		if wakeRelayDir(*j) {
+			if _, err := tx.ExecContext(ctx, `UPDATE ed2k_relay_dirs SET cleanup_next_at=0 WHERE id=? AND state!='closed' AND cleanup_next_at!=0`, j.TempDirGroupID); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -509,10 +526,10 @@ func (s *Store) ListED2KRelayJobsByDirGroup(ctx context.Context, groupID string)
 	return s.listRelay(ctx, `WHERE temp_dir_group_id=? ORDER BY rowid`, groupID)
 }
 
-// 旧清理队列有独立的状态和调度期限，目录同步不能将它提前结束。
+// 旧清理队列独立调度，已提前清理的任务也不再跟随目录变更状态。
 func syncRelayDirJobs(ctx context.Context, tx *sql.Tx, now int64, groupID, state, message string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET updated_at=?,cleanup_state=?,cleanup_message=?,cleanup_next_at=0
-		WHERE temp_dir_group_id=? AND cleanup_json IN ('[]','null')`, now, state, message, groupID)
+		WHERE temp_dir_group_id=? AND cleanup_state!='done' AND cleanup_json IN ('[]','null')`, now, state, message, groupID)
 	return err
 }
 

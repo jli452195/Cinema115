@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"strm115/backend/internal/client/p115"
@@ -246,39 +247,185 @@ func holdsRelayDirectory(j model.ED2KRelayJob, id string) bool {
 	return false
 }
 
-// cleanupSharedDir 在同目录任务结束后统一校验、批量删任务记录并一次删目录。
+// 与分配共用同一把锁，先封口并确定本轮范围，再释放锁访问网盘。
+func (s *ED2KRelayService) planSharedCleanup(ctx context.Context, d *model.ED2KRelayDir) ([]model.ED2KRelayJob, bool, error) {
+	mu := s.uidLock("alloc:" + d.UID)
+	mu.Lock()
+	defer mu.Unlock()
+	jobs, err := s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	heldIDs, heldHashes := make(map[string]bool), make(map[string]bool)
+	attention := false
+	for _, j := range jobs {
+		if !holdsRelayDirectory(j, d.ID) {
+			continue
+		}
+		attention = attention || j.Status == "attention"
+		heldHashes[j.ED2KHash] = true
+		if id := j.Attempt.TempFileID; id != "" {
+			heldIDs[id] = true
+		}
+		if id := j.Attempt.ResultID; id != "" && id != d.DirCID {
+			heldIDs[id] = true
+		}
+	}
+	if len(heldHashes) > 0 {
+		now := time.Now()
+		d.CleanupNextAt = now.Add(time.Minute).UnixMilli()
+		if d.State == "open" && (attention || !s.canReuseSharedDir(*d)) {
+			d.State = "closing"
+		}
+		if d.State == "open" {
+			d.CleanupNextAt = time.UnixMilli(d.CreatedAt).Add(s.sharedDirReuseWindow()).UnixMilli()
+		}
+		var early []model.ED2KRelayJob
+		for _, j := range jobs {
+			a := j.Attempt
+			if j.Status != "completed" || j.CleanupState != "pending" || len(j.Cleanup) != 0 ||
+				a.ExecutorKind != "pool" || a.ExecutorUID != d.UID || a.TempFileID == "" ||
+				heldIDs[a.TempFileID] || heldIDs[a.ResultID] || heldHashes[j.ED2KHash] {
+				continue
+			}
+			due := time.UnixMilli(j.UpdatedAt).Add(s.earlyCleanupDelay())
+			if due.After(now) {
+				d.CleanupNextAt = min(d.CleanupNextAt, due.UnixMilli())
+			} else if d.DirCID != "" {
+				early = append(early, j)
+			}
+		}
+		return early, false, s.saveRelayDir(ctx, d)
+	}
+	// 短暂等待下一波待选号任务，不让其他长时间下载的任务阻塞清理。
+	if s.canReuseSharedDir(*d) && len(jobs) < relayMaxJobsPerSharedDir && time.Since(time.UnixMilli(d.UpdatedAt)) < 5*time.Second {
+		pending, err := s.store.HasRelayJobsAwaitingAccount(ctx)
+		if err != nil || pending {
+			return nil, false, err
+		}
+	}
+	if d.State != "closing" {
+		d.State = "closing"
+		if d.CleanupState == "none" {
+			d.CleanupState = "pending"
+			d.CleanupMessage = "等待清理共享临时目录"
+		}
+		err = s.saveRelayDir(ctx, d)
+	}
+	return jobs, true, err
+}
+
+// 已在规划时保存下次检查时间，网盘临时失败只留待下轮复核，不改变交付状态。
+func (s *ED2KRelayService) cleanupEarlyEntries(ctx context.Context, d model.ED2KRelayDir, jobs []model.ED2KRelayJob) error {
+	account, ok := s.sharedDirExecutor(d)
+	if !ok || !organizeID(d.DirCID) || d.DirCID == "0" {
+		return nil
+	}
+	dir, files, err := s.drive.ReadDirectoryFiles(ctx, d.DirCID, account.Cookie)
+	if err != nil || dir.CID != d.DirCID || dir.ParentCID != "0" || dir.Name != d.DirName {
+		return nil
+	}
+	entries := make(map[string]p115.ShareFile, len(files))
+	for _, f := range files {
+		entries[f.ID] = f
+	}
+	var selected []*model.ED2KRelayJob
+	var ids, hashes []string
+	for i := range jobs {
+		j := &jobs[i]
+		a := j.Attempt
+		var id string
+		if f, found := entries[a.TempFileID]; found {
+			if f.Directory || f.Size != j.Size {
+				continue
+			}
+			id = f.ID
+		} else if f, found := entries[a.ResultID]; found && a.ResultID != "" && a.ResultID != d.DirCID {
+			child, matched, err := s.resultChild(ctx, d.DirCID, f, account.Cookie)
+			if err != nil || !matched || child.ID != a.TempFileID || child.Size != j.Size {
+				continue
+			}
+			id = f.ID
+		}
+		// 条目已消失时只需收尾任务记录，不再按文件名寻找替代项。
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+		if !a.TaskRemoved && !slices.Contains(hashes, j.ED2KHash) {
+			hashes = append(hashes, j.ED2KHash)
+		}
+		selected = append(selected, j)
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	defer s.invalidateSharedDirCache(d.UID, d.DirCID)
+	if len(hashes) > 0 {
+		const taskDeleteChunkSize = 40
+		for start := 0; start < len(hashes); start += taskDeleteChunkSize {
+			if _, ok := s.sharedDirExecutor(d); !ok {
+				return nil
+			}
+			chunk := hashes[start:min(start+taskDeleteChunkSize, len(hashes))]
+			if err := s.deleteTasksBatch(ctx, account.Cookie, chunk); err != nil {
+				return nil
+			}
+			s.invalidateTaskCache(d.UID)
+			// 按已成功分包保存任务已移除检查点，后续分包或删文件失败时不重删前序哈希。
+			var updated []*model.ED2KRelayJob
+			for _, j := range selected {
+				if !j.Attempt.TaskRemoved && slices.Contains(chunk, j.ED2KHash) {
+					j.Attempt.TaskRemoved = true
+					updated = append(updated, j)
+				}
+			}
+			if len(updated) > 0 {
+				if err := s.saveRelayBatch(ctx, updated); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(ids) > 0 {
+		batch, canBatch := s.drive.(relayBatchDeleteDrive)
+		for len(ids) > 0 {
+			if _, ok := s.sharedDirExecutor(d); !ok {
+				return nil
+			}
+			n := min(len(ids), p115.DriveMutationBatchLimit)
+			if canBatch {
+				err = batch.DeleteEntriesBatch(ctx, d.DirCID, ids[:n], account.Cookie)
+			} else {
+				n = 1
+				err = s.drive.DeleteDirectory(ctx, ids[0], account.Cookie)
+			}
+			if err != nil {
+				return nil
+			}
+			ids = ids[n:]
+		}
+	}
+	for _, j := range selected {
+		j.CleanupState, j.CleanupMessage, j.CleanupNextAt = "done", "临时文件已提前清理", 0
+	}
+	return s.saveRelayBatch(ctx, selected)
+}
+
+// 同组仍有慢任务时只回收已核验的完成项，全部结束后再统一删目录。
 func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2KRelayDir) error {
 	ctx, cancel := context.WithTimeout(s.cloud.WithRequestGate(s.members.RelayBackground(parent)), 45*time.Second)
 	defer cancel()
 	defer s.members.PersistPoolCooling()
 
-	jobs, err := s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
+	jobs, final, err := s.planSharedCleanup(ctx, d)
 	if err != nil {
 		return err
 	}
-	hasAttention := false
-	for _, j := range jobs {
-		if !holdsRelayDirectory(j, d.ID) {
-			continue
-		}
-		if j.Status != "attention" {
+	if !final {
+		if len(jobs) == 0 {
 			return nil
 		}
-		hasAttention = true
-	}
-	if hasAttention {
-		if d.State == "open" {
-			d.State = "closing"
-		}
-		d.CleanupNextAt = time.Now().Add(30 * time.Second).UnixMilli()
-		return s.saveRelayDir(parent, d)
-	}
-	// 短暂等待下一波待选号任务，不让其他长时间下载的任务阻塞清理。
-	if d.State == "open" && len(jobs) < relayMaxJobsPerSharedDir && time.Since(time.UnixMilli(d.UpdatedAt)) < 5*time.Second {
-		pending, err := s.store.HasRelayJobsAwaitingAccount(ctx)
-		if err != nil || pending {
-			return err
-		}
+		return s.cleanupEarlyEntries(ctx, *d, jobs)
 	}
 
 	markAttention := func(msg string) error {
@@ -305,34 +452,6 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 		s.mu.Unlock()
 		return nil
 	}
-
-	// 进入关闭清理流程，阻止并发分配再复用该目录。
-	mu := s.uidLock("alloc:" + d.UID)
-	mu.Lock()
-	// 加锁后复查一次是否有新任务刚刚接入。
-	jobs, err = s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
-	if err != nil {
-		mu.Unlock()
-		return err
-	}
-	for _, j := range jobs {
-		if holdsRelayDirectory(j, d.ID) {
-			mu.Unlock()
-			return nil
-		}
-	}
-	if d.State != "closing" {
-		d.State = "closing"
-		if d.CleanupState == "none" {
-			d.CleanupState = "pending"
-			d.CleanupMessage = "等待清理共享临时目录"
-		}
-		if err := s.saveRelayDir(parent, d); err != nil {
-			mu.Unlock()
-			return err
-		}
-	}
-	mu.Unlock()
 
 	account, ok := s.sharedDirExecutor(*d)
 	if !ok {
@@ -417,7 +536,7 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 			if j.Attempt.TempFileID == "" {
 				addRelayFileNames(expectedNames, j)
 			}
-			if _, ok := seenHash[j.ED2KHash]; !ok {
+			if _, ok := seenHash[j.ED2KHash]; !ok && !j.Attempt.TaskRemoved {
 				seenHash[j.ED2KHash] = struct{}{}
 				hashesToDelete = append(hashesToDelete, j.ED2KHash)
 			}

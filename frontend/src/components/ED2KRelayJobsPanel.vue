@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { IconAlertTriangle, IconChevronLeft, IconChevronRight, IconFolder, IconRefresh, IconRepeat, IconTransfer, IconX } from '@tabler/icons-vue'
+import { IconAlertTriangle, IconChevronLeft, IconChevronRight, IconClock, IconFolder, IconRefresh, IconRepeat, IconTransfer, IconX } from '@tabler/icons-vue'
 import { canRetryRelay, useED2KRelayJobs } from '../composables/useED2KRelayJobs'
 import type { ED2KRelayJob, RelayStatus } from '../types/ed2kRelay'
 import { ed2kSize } from '../utils/ed2kSTRM'
@@ -87,7 +87,10 @@ defineExpose({ refreshLatest: () => show() })
           <p v-if="job.status === 'failed' || job.status === 'attention' || (job.status === 'queued' && job.message)" :data-status="job.status" class="mt-1 text-xs leading-5">
             {{ job.message || '请核对原任务后再重试。' }}
           </p>
-          <p v-if="job.cleanupState === 'attention'" class="warning mt-1 flex items-start gap-1 text-xs leading-5">
+          <p v-if="job.status === 'completed' && job.cleanupState === 'pending'" class="secondary mt-1 flex items-start gap-1.5 text-xs leading-5">
+            <IconClock class="mt-0.5 shrink-0" :size="15" aria-hidden="true" /><span>{{ job.cleanupMessage || '等待清理小号临时文件' }}</span>
+          </p>
+          <p v-else-if="job.cleanupState === 'attention'" class="warning mt-1 flex items-start gap-1 text-xs leading-5">
             <IconAlertTriangle class="mt-0.5 shrink-0" :size="15" aria-hidden="true" /><span>临时目录清理需核对{{ job.cleanupMessage ? '，' + job.cleanupMessage : '' }}</span>
           </p>
         </div>

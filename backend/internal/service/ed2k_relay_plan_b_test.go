@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,8 @@ type batchRelayStub struct {
 	listCalls      int
 	batchDel       int
 	deletedHash    []string
+	entryDeletes   [][]string
+	entryDeleteErr error
 	uploadOverride func(context.Context, *p115.DownloadInfo, string, string, string) (*p115.InstantUploadResult, error)
 }
 
@@ -92,6 +95,18 @@ func (b *batchRelayStub) DeleteTasksKeepFiles(_ context.Context, cookie string, 
 		b.deletedHash = append(b.deletedHash, h)
 		b.removed++
 	}
+	return nil
+}
+
+func (b *batchRelayStub) DeleteEntriesBatch(_ context.Context, cid string, ids []string, cookie string) error {
+	if p115.CookieUserID(cookie) != "2" || !validShortRelayDirName(b.dirs[cid].Name) || len(ids) == 0 || len(ids) > p115.DriveMutationBatchLimit || b.batchDel == 0 {
+		b.t.Fatal("提前清理的账号、目录、数量或顺序错误")
+	}
+	b.entryDeletes = append(b.entryDeletes, slices.Clone(ids))
+	if b.entryDeleteErr != nil {
+		return b.entryDeleteErr
+	}
+	b.files[cid] = slices.DeleteFunc(b.files[cid], func(f p115.ShareFile) bool { return slices.Contains(ids, f.ID) })
 	return nil
 }
 
@@ -688,7 +703,7 @@ func TestED2KRelayBatchSubmitAndCleanup(t *testing.T) {
 	if err := s.cleanupSharedDir(ctx, &d); err != nil {
 		t.Fatal(err)
 	}
-	if b.listCalls != 2 || b.batchDel != 1 || len(b.deletedHash) != 5 || b.deleted != 1 || d.State != "closed" || s.Excluded("2", "", d.DirCID) {
+	if b.listCalls != 2 || b.batchDel != 1 || len(b.deletedHash) != 5 || b.deleted != 1 || len(b.entryDeletes) != 0 || d.State != "closed" || s.Excluded("2", "", d.DirCID) {
 		t.Fatal("未合并对账或清理", b.listCalls, b.batchDel, len(b.deletedHash), b.deleted, d)
 	}
 	for _, j := range jobs {
@@ -696,6 +711,173 @@ func TestED2KRelayBatchSubmitAndCleanup(t *testing.T) {
 		if err != nil || got.Status != "completed" || got.CleanupState != "done" {
 			t.Fatal("交付清理未完成", got, err)
 		}
+	}
+}
+
+func TestED2KRelaySharedDirReuseWindow(t *testing.T) {
+	ctx := context.Background()
+	s, b := newBatchRelayStub(t)
+	if s.sharedDirReuseWindow() != 15*time.Second || s.earlyCleanupDelay() != time.Minute {
+		t.Fatal("共享目录默认时间不符")
+	}
+	slow := relayJob(t, s, "slow")
+	relayUntil(t, s, &slow, "relay_wait")
+	d, err := s.store.GetED2KRelayDir(ctx, slow.TempDirGroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.dirReuseWindow = time.Nanosecond
+	next := submitRelayNamedHash(t, s, "next.mkv", fmt.Sprintf("%032x", 1001), "next")
+	relayUntil(t, s, &next, "completed")
+	if b.creates != 2 || next.TempDirGroupID == d.ID {
+		t.Fatal("后续任务复用了已过期目录", next)
+	}
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.State != "closing" || d.CleanupNextAt <= time.Now().UnixMilli() {
+		t.Fatal("慢任务目录未封口或未退避", d, err)
+	}
+	// 即使仍有任务等待选号，过期目录也不再聚批。
+	submitRelayNamedHash(t, s, "queued.mkv", fmt.Sprintf("%032x", 1002), "queued")
+	if err := s.cleanup(ctx, &next); err != nil || next.CleanupState != "done" || b.deleted != 1 || !s.Excluded("2", "", d.DirCID) {
+		t.Fatal("新目录未独立收尾或慢任务目录被误删", next, err)
+	}
+}
+
+func setupSlowRelayBatch(t *testing.T, count int) (*ED2KRelayService, *relaySubmitBatchStub, []model.ED2KRelayJob, model.ED2KRelayDir) {
+	t.Helper()
+	s, b, jobs := setupRelaySubmitBatch(t, count, 100)
+	runRelaySubmitRound(t, s, jobs)
+	hash := jobs[count-1].ED2KHash
+	task := b.taskMap["2"][hash]
+	task.State = "downloading"
+	b.taskMap["2"][hash] = task
+	runRelaySubmitRound(t, s, jobs)
+	runRelaySubmitRound(t, s, jobs)
+	if jobs[count-1].Stage != "relay_wait" || jobs[0].Status != "completed" {
+		t.Fatal("未形成快慢混合批次", jobs)
+	}
+	d, err := s.store.GetED2KRelayDir(context.Background(), jobs[0].TempDirGroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.dirReuseWindow = time.Nanosecond
+	return s, b, jobs, d
+}
+
+func TestED2KRelayEarlyCleanupAndWake(t *testing.T) {
+	ctx := context.Background()
+	s, b, jobs, d := setupSlowRelayBatch(t, 3)
+	reads := b.temps
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || b.temps != reads || b.batchDel != 0 || d.CleanupNextAt <= time.Now().UnixMilli() {
+		t.Fatal("未满提前清理时限就访问了网盘或未退避", d, err)
+	}
+	s.cleanupDelay = time.Nanosecond
+	if err := s.cleanupSharedDir(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.State != "closing" || b.deleted != 0 || b.batchDel != 1 || len(b.entryDeletes) != 1 ||
+		!slices.Equal(b.entryDeletes[0], []string{"881", "882"}) || !slices.Equal(b.deletedHash, []string{jobs[0].ED2KHash, jobs[1].ED2KHash}) ||
+		len(b.files[d.DirCID]) != 1 || b.files[d.DirCID][0].ID != "883" || !s.Excluded("2", "", d.DirCID) {
+		t.Fatal("提前清理范围不符", d, b.entryDeletes, b.deletedHash)
+	}
+	for _, j := range jobs[:2] {
+		got, err := s.Get(ctx, j.ID)
+		if err != nil || got.Status != "completed" || got.CleanupState != "done" || got.CleanupMessage != "临时文件已提前清理" || !got.Attempt.TaskRemoved || s.Excluded("2", got.Attempt.TempFileID, "") {
+			t.Fatal("提前清理检查点或排除集不符", got, err)
+		}
+	}
+	if due, err := s.store.DueED2KRelayDirCleanups(ctx, time.Now(), 8); err != nil || len(due) != 0 {
+		t.Fatal("慢任务仍在运行时不应频繁轮询", due, err)
+	}
+	slow := &jobs[2]
+	task := b.taskMap["2"][slow.ED2KHash]
+	task.State = "completed"
+	b.taskMap["2"][slow.ED2KHash] = task
+	relayUntil(t, s, slow, "completed")
+	due, err := s.store.DueED2KRelayDirCleanups(ctx, time.Now(), 8)
+	if err != nil || len(due) != 1 || due[0].ID != d.ID {
+		t.Fatal("慢任务完成后未立即唤醒目录", due, err)
+	}
+	if err := s.cleanupSharedDir(ctx, &due[0]); err != nil || due[0].State != "closed" || b.batchDel != 2 || len(b.deletedHash) != 3 ||
+		b.deletedHash[2] != slow.ED2KHash || b.deleted != 1 || len(b.entryDeletes) != 1 {
+		t.Fatal("目录收尾遗漏或重复删除", err, due, b.deletedHash)
+	}
+}
+
+func TestED2KRelayEarlyCleanupIsolated(t *testing.T) {
+	ctx := context.Background()
+	s, b, jobs, d := setupSlowRelayBatch(t, 2)
+	s.cleanupDelay = time.Nanosecond
+	if err := s.cleanupSharedDir(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.attention(ctx, &jobs[1], "等待人工核对"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || b.deleted != 0 {
+		t.Fatal("待核对任务仍占用目录", err)
+	}
+	if _, err := s.Dismiss(ctx, jobs[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	due, err := s.store.DueED2KRelayDirCleanups(ctx, time.Now(), 8)
+	if err != nil || len(due) != 1 {
+		t.Fatal("取消任务后目录未唤醒", err, due)
+	}
+	// 忽略后未核验的剩余文件仍阻止整目录删除。
+	if err := s.cleanupSharedDir(ctx, &due[0]); err != nil || due[0].CleanupState != "attention" || b.deleted != 0 {
+		t.Fatal("目录异常未隔离", err, due)
+	}
+	if got, err := s.Get(ctx, jobs[0].ID); err != nil || got.Status != "completed" || got.CleanupState != "done" || got.CleanupMessage != "临时文件已提前清理" {
+		t.Fatal("目录异常覆盖了已清理任务", got, err)
+	}
+}
+
+func TestED2KRelayEarlyCleanupRetry(t *testing.T) {
+	ctx := context.Background()
+	s, b, jobs, d := setupSlowRelayBatch(t, 3)
+	s.cleanupDelay = time.Nanosecond
+	// 第一条为单文件结果子目录，第二条的文件已消失。
+	leaf := b.files[d.DirCID][0]
+	wrapper := p115.ShareFile{ID: "500", Name: "result", Directory: true}
+	b.dirs[wrapper.ID] = p115.DriveDirectory{CID: wrapper.ID, ParentCID: d.DirCID, Name: wrapper.Name}
+	b.files[wrapper.ID] = []p115.ShareFile{leaf}
+	b.files[d.DirCID] = []p115.ShareFile{wrapper, b.files[d.DirCID][2]}
+	jobs[0].Attempt.ResultID = wrapper.ID
+	if err := s.save(ctx, &jobs[0]); err != nil {
+		t.Fatal(err)
+	}
+	b.entryDeleteErr = context.DeadlineExceeded
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.CleanupNextAt <= time.Now().UnixMilli() || d.CleanupState == "attention" {
+		t.Fatal("提前删除失败未独立退避", err, d)
+	}
+	got, err := s.Get(ctx, jobs[0].ID)
+	if err != nil || got.Status != "completed" || got.CleanupState != "pending" || !got.Attempt.TaskRemoved {
+		t.Fatal("删除任务后的检查点未保存", err, got)
+	}
+	b.entryDeleteErr = nil
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || b.batchDel != 1 || len(b.deletedHash) != 2 || len(b.entryDeletes) != 2 ||
+		!slices.Equal(b.entryDeletes[1], []string{wrapper.ID}) || b.deleted != 0 {
+		t.Fatal("重试重复删任务或误删条目", err, b.deletedHash, b.entryDeletes)
+	}
+	for _, j := range jobs[:2] {
+		if got, err := s.Get(ctx, j.ID); err != nil || got.CleanupState != "done" {
+			t.Fatal("重试后未完成提前清理", err, got)
+		}
+	}
+}
+
+func TestED2KRelayEarlyCleanupSkipsConflicts(t *testing.T) {
+	ctx := context.Background()
+	s, b, jobs, d := setupSlowRelayBatch(t, 4)
+	s.cleanupDelay = time.Nanosecond
+	jobs[3].Attempt.ResultID = jobs[0].Attempt.TempFileID
+	jobs[3].Attempt.TempFileID = jobs[1].Attempt.TempFileID
+	if err := s.attention(ctx, &jobs[3], "等待核对"); err != nil {
+		t.Fatal(err)
+	}
+	b.files[d.DirCID][2].Size++
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.State != "closing" || b.batchDel != 0 || len(b.entryDeletes) != 0 || b.deleted != 0 {
+		t.Fatal("提前清理误删冲突文件或大小不符的条目", err, d)
 	}
 }
 
