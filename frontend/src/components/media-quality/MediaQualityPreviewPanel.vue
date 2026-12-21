@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   IconAlertTriangle,
   IconAward,
   IconChevronRight,
-  IconDatabase,
   IconFileText,
   IconFolderOpen,
   IconInfoCircle,
@@ -12,13 +11,12 @@ import {
   IconShieldCheck,
   IconX,
 } from '@tabler/icons-vue'
+import SettingSwitch from '../SettingSwitch.vue'
 import SegmentedControl from '../SegmentedControl.vue'
 import MediaQualityCandidateDetails from './MediaQualityCandidateDetails.vue'
 import MediaQualitySharePickerDialog from './MediaQualitySharePickerDialog.vue'
 import {
   MEDIA_QUALITY_MAX_CANDIDATES,
-  MEDIA_QUALITY_MAX_ED2K_BYTES,
-  MEDIA_QUALITY_MAX_NAME_BYTES,
   canSuggestTvScopeForSlot,
   formatDecimalBitrate,
   formatDecimalBytes,
@@ -63,7 +61,6 @@ const props = defineProps<{
   previewResult?: MediaQualityPreviewResponse
   previewUsedDraft: boolean
   previewStale: boolean
-  dirty: boolean
   policy: MediaQualityPolicy
   catalog: readonly MediaQualityGroupDefinition[]
   disabled?: boolean
@@ -81,6 +78,11 @@ const emit = defineEmits<{
 }>()
 
 const sharePickerOpen = ref(false)
+const initiallyExpanded = Boolean(props.comparisonKind || props.workDraft.enabled)
+const advanced = ref<HTMLDetailsElement>()
+watch([() => props.comparisonKind, () => props.workDraft.enabled], ([kind, enabled]) => {
+  if (advanced.value && (kind || enabled)) advanced.value.open = true
+})
 
 const workKindOptions = [
   { value: 'movie' as const, label: '电影' },
@@ -249,17 +251,10 @@ function confirmSameEpisodeAndRerun() {
 
 <template>
   <section class="mq-preview" aria-label="版本对比与保留预览" :aria-busy="previewing">
-    <header class="mq-preview-header">
-      <div>
-        <h2>版本对比与保留预览</h2>
-        <p>{{ dirty ? '当前将使用未保存草稿评估，仅只读预览不修改媒体' : '当前随服务端已保存配置评估，仅只读预览不修改媒体' }}</p>
-      </div>
-      <button type="button" class="mq-link" :disabled="disabled" @click="emit('fillSample')">填入示例</button>
-    </header>
-
     <div class="mq-input-block">
       <div class="mq-input-label-row">
         <label for="mq-candidates-input">候选文件名或完整 ED2K（每行一个）</label>
+        <button type="button" class="mq-link" :disabled="disabled" @click="emit('fillSample')">填入示例</button>
         <button
           type="button"
           class="mq-share-trigger"
@@ -285,7 +280,6 @@ function confirmSameEpisodeAndRerun() {
           {{ parsedCandidates.count }} / {{ MEDIA_QUALITY_MAX_CANDIDATES }} 项
           <template v-if="parsedCandidates.ed2kCount"> · {{ parsedCandidates.ed2kCount }} 条 ED2K</template>
           <template v-if="parsedCandidates.shareCount"> · {{ parsedCandidates.shareCount }} 个 115 分享</template>
-          · 文件名 ≤{{ MEDIA_QUALITY_MAX_NAME_BYTES }}B / ED2K ≤{{ MEDIA_QUALITY_MAX_ED2K_BYTES }}B
         </span>
         <button
           type="button"
@@ -321,34 +315,30 @@ function confirmSameEpisodeAndRerun() {
         </ul>
       </div>
 
-      <div class="mq-compare-kind">
-        <div class="mq-compare-kind-row">
-          <span class="mq-field-label">同作品对比范围（可选）</span>
-          <SegmentedControl
-            :model-value="comparisonKind"
-            label="同作品对比范围"
-            density="compact"
-            :options="comparisonKindOptions"
-            :disabled="disabled"
-            @update:model-value="value => emit('update:comparisonKind', value)"
-          />
-        </div>
-        <p class="mq-emby-hint">仅在确认候选属于同一部电影或同一集（如同一集的中英文文件名对比）、且文件名缺少作品或季集证据时指定；整季或多集请保持“自动”。</p>
-      </div>
-
-      <details class="mq-emby-box" :open="workDraft.enabled">
+      <details ref="advanced" class="mq-emby-box" :open="initiallyExpanded">
         <summary>
           <IconChevronRight class="mq-chevron" :size="14" aria-hidden="true" />
-          <IconDatabase :size="14" aria-hidden="true" />
-          <span>对比 Emby 在库版本（可选）</span>
+          <span>高级选项（对比范围 / Emby 在库）</span>
+          <span v-if="comparisonKind" class="mq-emby-summary-pill">{{ comparisonKind === 'movie' ? '同部电影' : '同一集' }}</span>
           <span v-if="workSummaryBadge" class="mq-emby-summary-pill">{{ workSummaryBadge }}</span>
         </summary>
         <div class="mq-emby-body">
+          <div class="mq-compare-kind">
+            <div class="mq-compare-kind-row">
+              <span class="mq-field-label">同作品对比范围（可选）</span>
+              <SegmentedControl
+                :model-value="comparisonKind"
+                label="同作品对比范围"
+                density="compact"
+                :options="comparisonKindOptions"
+                :disabled="disabled"
+                @update:model-value="value => emit('update:comparisonKind', value)"
+              />
+            </div>
+            <p class="mq-emby-hint">仅在确认候选属于同一部电影或同一集（如同一集的中英文文件名对比）、且文件名缺少作品或季集证据时指定；整季或多集请保持“自动”。</p>
+          </div>
           <div class="mq-emby-top">
-            <label class="mq-checkbox">
-              <input v-model="workDraft.enabled" type="checkbox" :disabled="disabled" />
-              <span>查询指定 TMDB 作品的在库版本一并排名</span>
-            </label>
+            <SettingSwitch v-model="workDraft.enabled" trailing label="对比 Emby 在库版本" :disabled="disabled" />
             <button v-if="workDraft.enabled || workDraft.tmdbId" type="button" class="mq-link" :disabled="disabled" @click="emit('clearWork')">清除</button>
           </div>
 
@@ -740,25 +730,7 @@ function confirmSameEpisodeAndRerun() {
 </template>
 
 <style scoped>
-.mq-preview {
-  min-width: 0;
-  overflow: hidden;
-  border: 1px solid rgb(var(--color-slate-200) / .85);
-  border-radius: 12px;
-  background: rgb(255 255 255 / .78);
-}
-.mq-preview-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
-  border-bottom: 1px solid rgb(var(--color-slate-200) / .8);
-  background: rgb(var(--color-slate-50) / .55);
-}
-.mq-preview-header h2 { font-size: 13px; font-weight: 600; color: rgb(var(--color-slate-800)); }
-.mq-preview-header p { margin-top: 3px; font-size: 11px; color: rgb(var(--color-slate-500)); }
-
+.mq-preview { min-width: 0; padding-bottom: env(safe-area-inset-bottom); }
 .mq-link {
   display: inline-flex;
   align-items: center;
@@ -778,7 +750,7 @@ function confirmSameEpisodeAndRerun() {
 .mq-input-block {
   display: grid;
   gap: 10px;
-  padding: 13px 14px;
+  padding-bottom: 16px;
   border-bottom: 1px solid rgb(var(--color-slate-200) / .8);
 }
 .mq-input-label-row {
@@ -788,7 +760,7 @@ function confirmSameEpisodeAndRerun() {
   flex-wrap: wrap;
   gap: 8px;
 }
-.mq-input-label-row > label { font-size: 12px; font-weight: 500; color: rgb(var(--color-slate-700)); }
+.mq-input-label-row > label { flex: 1 1 auto; font-size: 14px; font-weight: 500; color: rgb(var(--color-slate-700)); }
 .mq-share-trigger {
   display: inline-flex;
   align-items: center;
@@ -886,6 +858,7 @@ function confirmSameEpisodeAndRerun() {
 }
 .mq-emby-box summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-height: 38px;
@@ -915,14 +888,7 @@ function confirmSameEpisodeAndRerun() {
   border-top: 1px solid rgb(var(--color-slate-200) / .7);
 }
 .mq-emby-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.mq-checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: rgb(var(--color-slate-700));
-  cursor: pointer;
-}
+.mq-emby-top > div { flex: 1; }
 .mq-emby-fields { display: grid; gap: 10px; }
 .mq-field { display: grid; gap: 5px; min-width: 0; }
 .mq-field-label { font-size: 11px; color: rgb(var(--color-slate-500)); }
@@ -971,7 +937,7 @@ function confirmSameEpisodeAndRerun() {
 .mq-results {
   display: grid;
   gap: 12px;
-  padding: 13px 14px;
+  padding-top: 16px;
   align-content: start;
 }
 .mq-result-status { font-size: 12px; color: rgb(var(--color-slate-500)); padding: 14px 4px; }
@@ -1121,8 +1087,8 @@ function confirmSameEpisodeAndRerun() {
   background: rgb(37 99 235 / .03);
 }
 .mq-candidate-card.is-protected {
-  border-color: rgb(16 185 129 / .38);
-  background: rgb(16 185 129 / .04);
+  border-color: rgb(var(--action-primary) / .38);
+  background: rgb(var(--action-primary) / .04);
 }
 .mq-candidate-card.is-unclassified {
   border-color: rgb(245 158 11 / .35);
@@ -1145,7 +1111,8 @@ function confirmSameEpisodeAndRerun() {
 .mq-badge-fallback, .mq-ret-status-fallback { background: rgb(14 165 233 / .14); color: #0369a1; }
 .mq-badge-extra, .mq-ret-status-muted, .mq-slot-status-muted { background: rgb(var(--color-slate-200) / .65); color: rgb(var(--color-slate-600)); }
 .mq-slot-status-disabled, .mq-slot-status-skipped { background: rgb(var(--color-slate-200) / .55); color: rgb(var(--color-slate-500)); }
-.mq-badge-emby, .mq-ret-status-protected { background: rgb(16 185 129 / .14); color: #047857; }
+.mq-badge-emby { background: rgb(var(--line-default) / .65); color: rgb(var(--content-secondary)); }
+.mq-ret-status-protected { background: rgb(var(--action-primary) / .14); color: rgb(var(--action-link)); }
 .mq-badge-share { background: rgb(37 99 235 / .1); color: #1d4ed8; }
 .mq-badge-source { background: rgb(var(--color-slate-200) / .55); color: rgb(var(--color-slate-600)); font-weight: 500; }
 .mq-badge-conflict { background: rgb(245 158 11 / .16); color: #b45309; }
@@ -1175,10 +1142,10 @@ function confirmSameEpisodeAndRerun() {
 }
 
 .mq-protected-section {
-  border: 1px solid rgb(16 185 129 / .35);
+  border: 1px solid rgb(var(--action-primary) / .35);
   border-radius: 10px;
   overflow: hidden;
-  background: rgb(16 185 129 / .04);
+  background: rgb(var(--action-primary) / .04);
 }
 .mq-protected-header {
   display: flex;
@@ -1186,9 +1153,9 @@ function confirmSameEpisodeAndRerun() {
   align-items: flex-start;
   gap: 8px;
   padding: 9px 11px;
-  border-bottom: 1px solid rgb(16 185 129 / .22);
-  background: rgb(16 185 129 / .08);
-  color: #047857;
+  border-bottom: 1px solid rgb(var(--action-primary) / .22);
+  background: rgb(var(--action-primary) / .08);
+  color: rgb(var(--action-link));
 }
 .mq-protected-title { display: flex; align-items: flex-start; gap: 7px; }
 .mq-protected-title svg { flex-shrink: 0; margin-top: 2px; }
@@ -1232,12 +1199,10 @@ function confirmSameEpisodeAndRerun() {
 .mq-unclassified-header p { margin-top: 2px; font-size: 11px; color: #a16207; line-height: 1.5; }
 .mq-unclassified-reason { font-size: 11px; color: #92400e; line-height: 1.55; }
 
-.dark .mq-preview { border-color: rgb(var(--color-slate-700) / .7); background: rgb(var(--color-slate-900) / .62); }
-.dark .mq-preview-header { border-color: rgb(var(--color-slate-700) / .7); background: rgb(var(--color-slate-950) / .3); }
-.dark .mq-preview-header h2, .dark .mq-cand-score, .dark .mq-excluded-header h3 { color: rgb(var(--color-slate-100)); }
-.dark .mq-preview-header p, .dark .mq-input-meta, .dark .mq-field-label, .dark .mq-emby-hint, .dark .mq-result-meta, .dark .mq-slot-count, .dark .mq-cand-facts, .dark .mq-share-item-size, .dark .mq-share-selected-head, .dark .mq-excluded-header p { color: rgb(var(--color-slate-400)); }
+.dark .mq-cand-score, .dark .mq-excluded-header h3 { color: rgb(var(--color-slate-100)); }
+.dark .mq-input-meta, .dark .mq-field-label, .dark .mq-emby-hint, .dark .mq-result-meta, .dark .mq-slot-count, .dark .mq-cand-facts, .dark .mq-share-item-size, .dark .mq-share-selected-head, .dark .mq-excluded-header p { color: rgb(var(--color-slate-400)); }
 .dark .mq-input-block { border-color: rgb(var(--color-slate-700) / .7); }
-.dark .mq-input-label-row > label, .dark .mq-emby-box summary, .dark .mq-checkbox, .dark .mq-slot-title, .dark .mq-cand-name, .dark .mq-share-item-name, .dark .mq-cand-reason, .dark .mq-winner-reason { color: rgb(var(--color-slate-200)); }
+.dark .mq-input-label-row > label, .dark .mq-emby-box summary, .dark .mq-slot-title, .dark .mq-cand-name, .dark .mq-share-item-name, .dark .mq-cand-reason, .dark .mq-winner-reason { color: rgb(var(--color-slate-200)); }
 .dark .mq-input-block textarea, .dark .mq-field input { border-color: rgb(var(--color-slate-700)); background: rgb(var(--color-slate-950) / .35); color: rgb(var(--color-slate-100)); }
 .dark .mq-share-trigger { border-color: rgb(96 165 250 / .35); background: rgb(37 99 235 / .14); color: #93c5fd; }
 .dark .mq-share-selected, .dark .mq-emby-box, .dark .mq-slot-section, .dark .mq-excluded-section { border-color: rgb(var(--color-slate-700) / .7); background: rgb(var(--color-slate-950) / .25); }
@@ -1253,12 +1218,11 @@ function confirmSameEpisodeAndRerun() {
 .dark .mq-slot-scope-btn { background: rgb(var(--color-slate-900) / .65); }
 .dark .mq-candidate-card { border-color: rgb(var(--color-slate-700) / .7); background: rgb(var(--color-slate-900) / .75); }
 .dark .mq-candidate-card.is-recommended { border-color: rgb(96 165 250 / .4); background: rgb(37 99 235 / .1); }
-.dark .mq-candidate-card.is-protected { border-color: rgb(52 211 153 / .4); background: rgb(16 185 129 / .1); }
-.dark .mq-protected-header { color: #6ee7b7; background: rgb(16 185 129 / .14); border-color: rgb(16 185 129 / .28); }
+.dark .mq-candidate-card.is-protected { border-color: rgb(var(--action-link) / .4); background: rgb(var(--action-primary) / .1); }
+.dark .mq-protected-header { color: rgb(var(--action-link)); background: rgb(var(--action-primary) / .14); border-color: rgb(var(--action-primary) / .28); }
 .dark .mq-link { color: #93c5fd; }
 .dark .mq-emby-summary-pill, .dark .mq-badge-rec, .dark .mq-badge-share, .dark .mq-ret-status-selected, .dark .mq-slot-status-selected, .dark .mq-slot-custom { background: rgb(96 165 250 / .16); color: #93c5fd; }
 .dark .mq-badge-extra, .dark .mq-badge-source, .dark .mq-badge-mode, .dark .mq-ret-status-muted, .dark .mq-slot-status-muted, .dark .mq-slot-status-disabled, .dark .mq-slot-status-skipped { background: rgb(var(--color-slate-800)); color: rgb(var(--color-slate-300)); }
-.dark .mq-badge-emby, .dark .mq-ret-status-protected { background: rgb(16 185 129 / .18); color: #6ee7b7; }
 .dark .mq-badge-inferred-ranked, .dark .mq-badge-fallback, .dark .mq-ret-status-fallback, .dark .mq-slot-fallback { background: rgb(56 189 248 / .16); color: #7dd3fc; }
 .dark .mq-score-ref { color: rgb(var(--color-slate-400)); }
 .dark .mq-slot-dv { background: rgb(167 139 250 / .16); color: #c4b5fd; }
@@ -1275,7 +1239,7 @@ function confirmSameEpisodeAndRerun() {
 }
 
 @media (max-width: 639px) {
-  .mq-preview-header, .mq-input-block, .mq-results { padding-inline: 11px; }
+  .mq-input-label-row > label { flex-basis: 100%; }
   .mq-input-block textarea, .mq-field input { font-size: 16px; }
   .mq-run-btn { width: 100%; min-height: 42px; }
   .mq-link { min-height: 36px; }

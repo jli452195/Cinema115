@@ -38,6 +38,66 @@ const sampleCatalog = [
   },
 ]
 
+const presetCatalog = [
+  ...sampleCatalog,
+  { id: 'videoCodec', label: '视频编码', items: [{ id: 'hevc', label: 'HEVC' }] },
+  { id: 'bitDepth', label: '位深', items: [] },
+  { id: 'audio', label: '音轨', items: [{ id: 'mandarin', label: '国语音轨' }] },
+  { id: 'subtitles', label: '字幕', items: [] },
+  { id: 'fileSize', label: '文件大小', items: [] },
+  { id: 'videoBitrate', label: '视频码率', items: [] },
+]
+
+test('评分预设使用服务端目录和默认分值，仅替换评分组并保留两种洗版规则', () => {
+  const defaults = mq.normalizePolicyForCatalog(undefined, presetCatalog)
+  defaults.groups.forEach((group, index) => { group.weight = [5, 5, 2, 1, 2, 2, 2, 2][index] })
+  defaults.groups[2].items[0].points = 8
+  const presets = mq.buildScoringPresets(defaults, presetCatalog)
+  const draft = mq.cloneMediaQualityPolicy(defaults)
+  draft.slots[0].capacity = 4
+  draft.retention = mq.buildDefaultRetentionFromSlots(draft.slots)
+  Object.assign(draft.retention, { mode: 'priority', allowedRanges: ['hdr'], preserve: ['zh'], fallbackEnabled: true })
+  draft.retention.priorities.reverse()
+  const original = structuredClone(draft)
+  assert.equal(mq.identifyScoringPreset(draft, presets), 'quality')
+  for (const [name, weights] of [
+    ['balanced', [5, 3, 3, 1, 2, 3, 0, 1]],
+    ['chinese', [4, 3, 2, 0, 6, 6, 1, 1]],
+    ['quality', [5, 5, 2, 1, 2, 2, 2, 2]],
+  ]) {
+    const next = mq.applyScoringPreset(draft, presets, name)
+    assert.deepEqual(next.groups.map(group => group.weight), weights)
+    assert.deepEqual(next.retention, original.retention)
+    assert.deepEqual(next.slots, original.slots)
+    assert.deepEqual(mq.validateMediaQualityPolicy(next, presetCatalog), [])
+    assert.equal(mq.identifyScoringPreset(next, presets), name)
+    assert.equal(next.groups[2].items[0].points, 8)
+    if (name === 'quality') assert.deepEqual(next.groups, defaults.groups)
+    if (name === 'balanced') assert.equal(next.groups[1].items[1].points, 9)
+    if (name === 'chinese') assert.equal(next.groups[4].items[0].points, 10)
+    next.groups[0].weight++
+    assert.equal(mq.identifyScoringPreset(next, presets), 'custom')
+    next.groups[0].weight--
+    next.groups[0].items[0].points--
+    assert.equal(mq.identifyScoringPreset(next, presets), 'custom')
+  }
+  assert.deepEqual(draft, original)
+  assert.deepEqual(presets.quality, defaults.groups)
+})
+
+test('评分重心按权重排序，同权重沿用目录顺序，不纳入零权重', () => {
+  const policy = mq.normalizePolicyForCatalog(undefined, presetCatalog)
+  const focus = () => mq.scoringFocus(policy, presetCatalog)
+  assert.equal(focus(), '当前所有维度均未计分')
+  policy.groups[1].weight = 5
+  assert.equal(focus(), '当前侧重：片源')
+  policy.groups[0].weight = 5
+  assert.equal(focus(), '当前侧重：分辨率 · 片源')
+  policy.groups[4].weight = 6
+  policy.groups[5].weight = 6
+  assert.equal(focus(), '当前侧重：音轨 · 字幕')
+})
+
 test('normalizePolicyForCatalog preserves catalog order and fills complete fields', () => {
   const normalized = mq.normalizePolicyForCatalog(
     {

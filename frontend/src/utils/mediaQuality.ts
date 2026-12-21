@@ -476,6 +476,59 @@ export function normalizePolicyForCatalog(
   return normalized
 }
 
+export type ScoringPreset = 'quality' | 'balanced' | 'chinese'
+
+const presetWeights: Record<ScoringPreset, Record<string, number>> = {
+  quality: {},
+  balanced: { resolution: 5, source: 3, videoCodec: 3, bitDepth: 1, audio: 2, subtitles: 3, fileSize: 0, videoBitrate: 1 },
+  chinese: { resolution: 4, source: 3, videoCodec: 2, bitDepth: 0, audio: 6, subtitles: 6, fileSize: 1, videoBitrate: 1 },
+}
+
+// 只覆盖目录中已有的权重和档位，新维度和未指定的分值跟随服务端默认值。
+export function buildScoringPresets(defaults: MediaQualityPolicy, catalog: readonly MediaQualityGroupDefinition[]) {
+  const groups = normalizePolicyForCatalog(defaults, catalog).groups
+  function build(preset: ScoringPreset, points: Record<string, Record<string, number>>) {
+    return groups.map(group => ({
+      id: group.id,
+      weight: presetWeights[preset][group.id] ?? group.weight,
+      items: group.items.map(item => ({ id: item.id, points: points[group.id]?.[item.id] ?? item.points })),
+    }))
+  }
+  return {
+    quality: groups,
+    balanced: build('balanced', { resolution: { '2160p': 10, '1080p': 9 }, source: { webdl: 9 } }),
+    chinese: build('chinese', { audio: { mandarin: 10 } }),
+  }
+}
+
+type ScoringPresets = ReturnType<typeof buildScoringPresets>
+
+export function applyScoringPreset(policy: MediaQualityPolicy, presets: ScoringPresets, preset: ScoringPreset) {
+  const groups = presets[preset].map(group => ({ ...group, items: group.items.map(item => ({ ...item })) }))
+  return { ...policy, groups }
+}
+
+export function identifyScoringPreset(policy: MediaQualityPolicy, presets: ScoringPresets): ScoringPreset | 'custom' {
+  const groups = new Map(policy.groups.map(group => [group.id, group]))
+  for (const name of ['quality', 'balanced', 'chinese'] as const) {
+    if (presets[name].length === policy.groups.length && presets[name].every(group => {
+      const actual = groups.get(group.id)
+      return actual?.weight === group.weight && actual.items.length === group.items.length
+        && group.items.every(item => actual.items.find(entry => entry.id === item.id)?.points === item.points)
+    })) return name
+  }
+  return 'custom'
+}
+
+export function scoringFocus(policy: MediaQualityPolicy, catalog: readonly MediaQualityGroupDefinition[]) {
+  const weights = new Map(policy.groups.map(group => [group.id, group.weight]))
+  const top = catalog.map(group => ({ label: group.label, weight: weights.get(group.id) ?? 0 }))
+    .filter(group => group.weight > 0)
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 2)
+  return top.length ? '当前侧重：' + top.map(group => group.label).join(' · ') : '当前所有维度均未计分'
+}
+
 function retentionSignaturePayload(retention?: MediaQualityRetentionPolicy) {
   if (!retention) return null
   const serializeRules = (rules: readonly MediaQualityRetentionRule[]) =>
