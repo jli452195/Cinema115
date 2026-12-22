@@ -121,7 +121,8 @@ func (s *ShareTasks) notifyBatchSuccess(ctx context.Context, taskID string, requ
 	inputs := make([]GenerateInput, len(requests))
 	for i := range requests {
 		inputs[i] = requests[i].Input
-		if outcomes[i].Result != nil {
+		var waiting *ShareReviewRetryError
+		if outcomes[i].Result != nil && !errors.As(outcomes[i].Err, &waiting) {
 			written += outcomes[i].Result.Written
 		}
 	}

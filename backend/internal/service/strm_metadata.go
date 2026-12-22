@@ -37,15 +37,19 @@ func parseMetadataExtensions(raw string, videos map[string]bool) (map[string]boo
 	return extensions, nil
 }
 
-// copyMetadata 将配套文件按原后缀保存。单个文件失败不妨碍其余文件继续尝试。
+// 单个文件失败只记警告，取消、超时和账号校验失败直接中断生成。
 func (g *STRMGenerator) copyMetadata(ctx context.Context, share *p115.ShareInfo, cookie, directory string, result *GenerationResult, reserved map[string]bool) error {
 	if len(result.MetadataFiles) == 0 {
 		return nil
 	}
+	warn := func(err error) {
+		logGeneration(ctx, "WARNING", fmt.Sprintf("STRM 已生成，元数据部分失败（%d/%d）；再次提交同一分享会继续重试：%v", result.MetadataFailed, len(result.MetadataFiles), err))
+	}
 	reader, ok := g.Client.(shareMetadataReader)
 	if !ok {
 		result.MetadataFailed = len(result.MetadataFiles)
-		return fmt.Errorf("当前分享客户端不支持读取元数据")
+		warn(errors.New("当前分享客户端不支持读取元数据"))
+		return nil
 	}
 	failures := make([]error, 0, min(len(result.MetadataFiles), 10))
 	recordFailure := func(err error) {
@@ -56,10 +60,13 @@ func (g *STRMGenerator) copyMetadata(ctx context.Context, share *p115.ShareInfo,
 	}
 	for i := range result.MetadataFiles {
 		file := &result.MetadataFiles[i]
-		if err := ctx.Err(); err != nil {
+		if err := checkGenerationAccount(ctx); err != nil {
 			return err
 		}
 		data, err := reader.ReadMetadata(ctx, share, file.ID, cookie)
+		if checkErr := checkGenerationAccount(ctx); checkErr != nil {
+			return checkErr
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
@@ -94,5 +101,8 @@ func (g *STRMGenerator) copyMetadata(ctx context.Context, share *p115.ShareInfo,
 	if omitted := result.MetadataFailed - len(failures); omitted > 0 {
 		failures = append(failures, fmt.Errorf("另有 %d 个元数据失败，详见失败数量", omitted))
 	}
-	return errors.Join(failures...)
+	if len(failures) > 0 {
+		warn(errors.Join(failures...))
+	}
+	return nil
 }

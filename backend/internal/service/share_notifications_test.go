@@ -92,6 +92,42 @@ func TestShareLegacyTelegramReviewRetrySendsIndependentSuccessNotification(t *te
 	}
 }
 
+func TestDirectSharePartialReviewNotifiesOnlyAfterRetry(t *testing.T) {
+	s, db, input := setupShareTasks(t, nil)
+	input.Mode = "direct"
+	s.Settings.value.TelegramEnabled, s.Settings.value.BotID = true, "test-bot"
+	review := true
+	client := shareListFunc(func(_ context.Context, _ *p115.ShareInfo, _ string, offset int, _ string) (*p115.SharePage, error) {
+		if review && offset == 1 {
+			return nil, p115.ErrShareUnderReview
+		}
+		id := []string{"1", "2"}[offset]
+		return &p115.SharePage{Count: 2, Offset: offset, Files: []p115.ShareFile{{ID: id, Name: id + ".mkv", Size: 2 << 20, SHA1: "0123456789ABCDEF0123456789ABCDEF01234567"}}}, nil
+	})
+	s.Generator = &STRMGenerator{Root: s.Settings.root, Cookie: s.Cookie, Client: client}
+	var ids []string
+	s.Notifier = notificationFunc(func(_ context.Context, _ string, id string, _ GenerateInput, r *GenerationResult, err error) error {
+		ids = append(ids, id)
+		if err != nil || r.Written != 2 {
+			t.Error("审核期间误发成功通知", err)
+		}
+		return nil
+	})
+	ctx := context.Background()
+	r, err := s.Generate(ctx, input)
+	task := taskHistory(t, db)[0]
+	if !errors.Is(err, p115.ErrShareUnderReview) || r.Written != 1 || task.Status != "waiting_review" || task.NextRetryAt == nil || len(ids) != 0 {
+		t.Fatal("部分写入后等待审核时未保持静默", err, task.Status, ids)
+	}
+	review = false
+	if err := s.retryDue(ctx, *task.NextRetryAt); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != task.ID || taskHistory(t, db)[0].Status != "success" {
+		t.Fatal("审核重试成功未使用原任务键通知一次", ids)
+	}
+}
+
 type shareReplyRecorder struct {
 	notificationFunc
 	replies []ShareTelegramReply

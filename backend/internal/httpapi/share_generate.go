@@ -164,7 +164,7 @@ func (a *ShareAPI) runGenerate(c *gin.Context, streaming bool) {
 	if input.BaseURL == "" {
 		input.BaseURL = a.generationBaseURL(c)
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), service.ShareGenerationTimeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), service.DirectShareGenerationTimeout)
 	defer cancel()
 	respond := func(code int, data gin.H) { c.JSON(code, data) }
 	if streaming {
@@ -178,7 +178,7 @@ func (a *ShareAPI) runGenerate(c *gin.Context, streaming bool) {
 			}
 			c.Writer.Flush()
 		}
-		emit("progress", service.GenerationProgress{Stage: "starting", Message: "任务已接收，正在准备；单次处理最多 20 分钟"})
+		emit("progress", service.GenerationProgress{Stage: "starting", Message: "任务已接收，正在准备。单次生成最多 6 小时，云端转存阶段最多 20 分钟"})
 		ctx = service.WithGenerationProgress(ctx, func(progress service.GenerationProgress) { emit("progress", progress) })
 		respond = func(code int, data gin.H) {
 			if code >= 400 {
@@ -232,5 +232,5 @@ func (a *ShareAPI) runGenerate(c *gin.Context, streaming bool) {
 		respond(code, response)
 		return
 	}
-	respond(http.StatusOK, gin.H{"directory": result.Directory, "count": result.Written, "metadataCount": result.MetadataWritten, "metadataFailed": result.MetadataFailed, "conflictRenamed": result.ConflictRenamed, "skipped": result.Skipped, "total": len(result.Files), "reshareUrl": result.ReshareURL, "tempDirectoryID": result.TempDirectoryID, "cleaned": result.Cleaned})
+	respond(http.StatusOK, gin.H{"directory": result.Directory, "count": result.Written, "metadataCount": result.MetadataWritten, "metadataFailed": result.MetadataFailed, "conflictRenamed": result.ConflictRenamed, "skipped": result.Skipped, "total": result.TotalFiles(), "reshareUrl": result.ReshareURL, "tempDirectoryID": result.TempDirectoryID, "cleaned": result.Cleaned})
 }

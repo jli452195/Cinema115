@@ -264,7 +264,7 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 	task.Elapsed += elapsed.Seconds()
 	task.NextRetryAt = nil
 	if result != nil {
-		task.Written, task.Total = result.Written, len(result.Files)
+		task.Written, task.Total = result.Written, result.TotalFiles()
 		if result.ReshareURL != "" {
 			task.ShareURL = result.ReshareURL
 		}
@@ -314,13 +314,14 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 	}
 	if req.TelegramReply != nil {
 		s.notifyShareReply(saveCtx, task, req, result)
-	} else {
+	} else if task.Status != "waiting_review" {
+		// 流式生成可能在后续分页才遇到审核，保留通知键给重试终态。
 		s.notifySuccess(saveCtx, task.ID, req.Input, result, err)
 	}
 	return result, err
 }
 
-// Run 由主进程管理生命周期；每个重试仍有独立的五分钟上限。
+// Run 由主进程管理生命周期，每次重试按处理阶段设置独立时限。
 func (s *ShareTasks) Run(ctx context.Context) error {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -402,7 +403,11 @@ func (s *ShareTasks) retryDue(ctx context.Context, now time.Time) error {
 		if !claimed {
 			continue
 		}
-		retryCtx, cancel := context.WithTimeout(ctx, ShareGenerationTimeout)
+		timeout := DirectShareGenerationTimeout
+		if req.Download != nil || req.DirectoryLogID != "" || len(req.OwnRootIDs) > 0 {
+			timeout = ShareGenerationTimeout
+		}
+		retryCtx, cancel := context.WithTimeout(ctx, timeout)
 		_, runErr := s.execute(context.WithValue(retryCtx, generationCookieKey{}, cookie), &task, req)
 		cancel()
 		// 业务失败已保存在任务中；若最终状态仍未落盘，结束工作循环防止丢失检查点。

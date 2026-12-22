@@ -133,11 +133,12 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 		return nil, &HTTPError{Status: resp.StatusCode, Method: req.Method, Endpoint: req.URL.Host + req.URL.Path, RetryAfter: retry}
 	}
 	var envelope shareResponse
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	const maxResponseBytes = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取 115 响应: %w", err)
 	}
-	if len(raw) > 4<<20 {
+	if len(raw) > maxResponseBytes {
 		return nil, fmt.Errorf("115 响应过大")
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -195,7 +196,7 @@ func (c *ShareClient) list(ctx context.Context, share *ShareInfo, cid string, of
 	if offset < 0 {
 		return nil, fmt.Errorf("分页偏移不能为负数")
 	}
-	query := url.Values{"share_code": {share.Code}, "receive_code": {share.Password}, "cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {"100"}}
+	query := url.Values{"share_code": {share.Code}, "receive_code": {share.Password}, "cid": {cid}, "offset": {strconv.Itoa(offset)}, "limit": {"1000"}}
 	response, err := c.requestEnvelope(ctx, http.MethodGet, c.WebURL+"/share/snap?"+query.Encode(), cookie, nil)
 	if err != nil {
 		return nil, err

@@ -111,16 +111,16 @@ func formatShareReply(input service.GenerateInput, settings service.AutomationSe
 			}
 			text.WriteString(result.ReshareURL)
 		}
-		if err == nil || result.Written+result.Failed+result.MetadataWritten+result.MetadataFailed+result.ConflictRenamed > 0 || len(result.Files)+len(result.MetadataFiles) > 0 {
+		if err == nil || result.TotalFiles()+result.TotalMetadata()+result.ConflictRenamed > 0 {
 			fmt.Fprintf(&text, "\n\n📁 生成 STRM：成功 %d 个，失败 %d 个\n📦 元数据：成功 %d 个，失败 %d 个", result.Written, result.Failed, result.MetadataWritten, result.MetadataFailed)
 		}
 		if result.ConflictRenamed > 0 {
 			fmt.Fprintf(&text, "\n🛡 同名内容不同：已保留旧文件，另存 %d 个", result.ConflictRenamed)
 		}
-		if remaining := len(result.Files) - result.Written - result.Failed; remaining > 0 {
+		if remaining := result.TotalFiles() - result.Written - result.Failed; remaining > 0 {
 			fmt.Fprintf(&text, "\n⏸ STRM 未处理：%d 个", remaining)
 		}
-		if remaining := len(result.MetadataFiles) - result.MetadataWritten - result.MetadataFailed; remaining > 0 {
+		if remaining := result.TotalMetadata() - result.MetadataWritten - result.MetadataFailed; remaining > 0 {
 			fmt.Fprintf(&text, "\n⏸ 元数据未处理：%d 个", remaining)
 		}
 		if result.Cached && result.Cleaned {

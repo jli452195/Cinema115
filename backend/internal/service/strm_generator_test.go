@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -22,6 +23,113 @@ func (f shareListFunc) List(ctx context.Context, share *p115.ShareInfo, cid stri
 func generationOptions(t *testing.T) GenerateInput {
 	t.Helper()
 	return GenerateInput{URL: "https://115.com/s/demo?password=old", Password: "abcd", BaseURL: "http://192.168.0.24:3002", OutputDir: "strm", MinSizeMB: 1, Recursive: true}
+}
+
+func TestDirectShareKeepsPartialWritesOnErrorOrCancellation(t *testing.T) {
+	for _, cause := range []error{errors.New("下一页读取失败"), context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			input := generationOptions(t)
+			root := t.TempDir()
+			dir := filepath.Join(root, input.OutputDir)
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			old := filepath.Join(dir, "movie.strm")
+			if err := os.WriteFile(old, []byte("保留"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			client := shareListFunc(func(ctx context.Context, _ *p115.ShareInfo, _ string, offset int, _ string) (*p115.SharePage, error) {
+				if offset == 2 {
+					if cause == context.Canceled {
+						cancel()
+						return nil, ctx.Err()
+					}
+					return nil, cause
+				}
+				name := []string{"movie.mkv", "movie (2).mkv"}[offset]
+				return &p115.SharePage{Count: 3, Offset: offset, Files: []p115.ShareFile{{ID: strconv.Itoa(offset + 1), Name: name, Size: 2 << 20, SHA1: strings.Repeat("a", 40)}}}, nil
+			})
+			g := &STRMGenerator{Client: client, Root: root, Cookie: func() string { return "test" }}
+			result, err := g.Generate(ctx, input)
+			if !errors.Is(err, cause) || result == nil || result.Written != 1 || result.TotalFiles() != 2 || result.Failed != 0 || result.ConflictRenamed != 0 {
+				t.Fatal("中断时未返回已完成部分或原始错误", err)
+			}
+			if data, err := os.ReadFile(old); err != nil || string(data) != "保留" {
+				t.Fatal("覆盖了原有文件")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "movie (3).strm")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("分页中断时不应提前写入冲突文件")
+			}
+			file := result.Files[1]
+			if data, err := os.ReadFile(filepath.Join(dir, "movie (2).strm")); err != nil || string(data) != file.Content {
+				t.Fatal("中断前的完整文件丢失", err)
+			}
+		})
+	}
+}
+
+func TestShareSnapshotStillValidatesBeforeWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		size, count, pages int
+		want               string
+	}{
+		{"缺页", 1, 2, 1, "缺少目录页"},
+		{"超过页数", 1, 501, 501, "500 页"},
+		{"超过视频数", 1000, 11000, 11, "10000 个视频"},
+		{"超过条目数", 1000, 21000, 21, "20000 个条目"},
+		{"缺少选定来源", 1, 1, 1, "缺少本来源"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := generationSnapshot{ShareCode: "demo", RootCID: "0", Pages: map[generationSnapshotPageKey]*p115.SharePage{}}
+			for page := range tc.pages {
+				offset := page * tc.size
+				p := &p115.SharePage{Offset: offset, Count: tc.count}
+				for index := range tc.size {
+					id := strconv.Itoa(offset + index + 1)
+					f := p115.ShareFile{ID: id, Name: id + ".mkv", SHA1: strings.Repeat("A", 40), Size: 2 << 20}
+					if tc.count > 20000 && id != "1" {
+						f.Name = "skip.txt"
+					}
+					p.Files = append(p.Files, f)
+				}
+				snap.Pages[generationSnapshotPageKey{CID: "0", Offset: offset}] = p
+			}
+			ctx := context.WithValue(context.Background(), generationSnapshotKey{}, snap)
+			if tc.count == 1 {
+				ctx = context.WithValue(ctx, generationRootIDsKey{}, []string{"1", "2"})
+			}
+			g := &STRMGenerator{Root: t.TempDir(), Cookie: func() string { return "test" }}
+			input := generationOptions(t)
+			input.Mode = "direct"
+			if result, err := g.Generate(ctx, input); err == nil || !strings.Contains(err.Error(), tc.want) || result != nil {
+				t.Fatal("转存快照校验未生效", err)
+			}
+			if _, err := os.Stat(filepath.Join(g.Root, input.OutputDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("快照校验失败前写入了文件")
+			}
+		})
+	}
+}
+
+func TestDirectSharePathLargeRoot(t *testing.T) {
+	list := func(_ context.Context, _ string, offset int) (*p115.SharePage, error) {
+		p := &p115.SharePage{Count: 21001, Offset: offset, Files: make([]p115.ShareFile, min(1000, 21001-offset))}
+		if offset == 21000 {
+			p.Files[0] = p115.ShareFile{ID: "123", Name: "电影", Directory: true}
+		}
+		return p, nil
+	}
+	in := GenerateInput{Mode: "direct", SharePath: "/电影"}
+	if out, err := resolveSharePath(context.Background(), in, list); err != nil || out.CID != "123" {
+		t.Fatal("未定位大目录下的分享路径", err)
+	}
+	in.Mode = "reshare"
+	if _, err := resolveSharePath(context.Background(), in, list); !errors.Is(err, ErrGenerationInput) {
+		t.Fatal("转存定位上限被放开", err)
+	}
 }
 
 func TestEmptyPasswordGenerationRejectedBeforeCloud(t *testing.T) {

@@ -190,8 +190,8 @@ async function generate() {
   const activeController = controller
   const startedAt = Date.now()
   const elapsedTimer = window.setInterval(() => { generationSeconds.value = Math.floor((Date.now() - startedAt) / 1000) }, 1000)
-  // 服务端限制 20 分钟，浏览器再留 30 秒接收最终结果，网络异常也会恢复按钮。
-  const timeout = window.setTimeout(() => activeController.abort('generation-timeout'), 20 * 60 * 1000 + 30000)
+  // 普通分享及自有分享直扫允许最长 6 小时（实际转存由后端独立限制 20 分钟），浏览器再留 30 秒接收最终结果。
+  const timeout = window.setTimeout(() => activeController.abort('generation-timeout'), 6 * 60 * 60 * 1000 + 30000)
   try {
     const options = taskSettings()
     // 仅记住生成选项，不把分享链接、提取码或 Cookie 写入本地配置。

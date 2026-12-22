@@ -29,6 +29,71 @@ type batchTransferFake struct {
 	afterReceive             func()
 }
 
+func checkShareDeadline(t *testing.T, ctx context.Context, want time.Duration) {
+	t.Helper()
+	deadline, ok := ctx.Deadline()
+	if left := time.Until(deadline); !ok || left < want-time.Minute || left > want {
+		t.Errorf("分享阶段剩余时间 %v，预期 %v", left, want)
+	}
+}
+
+type deadlineShareClient struct {
+	*batchTransferFake
+	t *testing.T
+}
+
+func (f *deadlineShareClient) ListForTransfer(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
+	if offset > 0 {
+		// 非自有来源第二页进入审核，不能缩短同批后续自有分享的时限。
+		checkShareDeadline(f.t, ctx, 20*time.Minute)
+		return nil, p115.ErrShareUnderReview
+	}
+	page, err := f.batchTransferFake.ListForTransfer(ctx, share, cid, offset, cookie)
+	if share.Code == "review" && err == nil {
+		page.Count = 2
+	}
+	return page, err
+}
+
+func (f *deadlineShareClient) ReceiveShare(ctx context.Context, share *p115.ShareInfo, ids []string, cid, cookie string) error {
+	checkShareDeadline(f.t, ctx, 20*time.Minute)
+	return f.batchTransferFake.ReceiveShare(ctx, share, ids, cid, cookie)
+}
+
+func TestTelegramShareBatchTimeoutByPhase(t *testing.T) {
+	s, db, input := setupShareTasks(t, nil)
+	client := &deadlineShareClient{batchTransferFake: &batchTransferFake{owners: map[string]string{"mine": "42"}}, t: t}
+	gen := generateFunc(func(ctx context.Context, in GenerateInput) (*GenerationResult, error) {
+		if _, verified := ctx.Value(generationSnapshotKey{}).(generationSnapshot); verified {
+			checkShareDeadline(t, ctx, 20*time.Minute)
+		} else {
+			checkShareDeadline(t, ctx, 6*time.Hour)
+		}
+		return &GenerationResult{Written: 1}, nil
+	})
+	s.Generator = NewShareWorkflow(client, gen, s.Cookie, s.Settings, s.Settings.root, db)
+	root, cancel := context.WithCancel(context.Background())
+	runs := NewShareRuns(root, s)
+	runShareWorker(t, runs, cancel)
+	inputs := []GenerateInput{input, input, input, input}
+	for i, code := range []string{"review", "mine", "direct", "other"} {
+		inputs[i].Mode, inputs[i].URL = "reshare", "https://115.com/s/"+code
+	}
+	inputs[2].Mode = "direct"
+	out, err := runs.GenerateBatch(WithGenerationSource(root, "Telegram"), inputs)
+	if err != nil || len(out) != len(inputs) || !errors.Is(out[0].Err, p115.ErrShareUnderReview) {
+		t.Fatal("批次未隔离审核来源", err)
+	}
+	for _, item := range out[1:] {
+		if item.Err != nil || item.Result == nil || item.Result.Written != 1 {
+			t.Fatal("同批来源未完成", item.Err)
+		}
+	}
+	if out[1].Result.Mode != "direct" || out[2].Result.Mode != "direct" || strings.Join(client.received, ",") != "other" {
+		t.Fatal("自有分享或直扫分享参与了转存")
+	}
+}
+
 func (f *batchTransferFake) ListForTransfer(_ context.Context, share *p115.ShareInfo, _ string, _ int, cookie string) (*p115.SharePage, error) {
 	if cookie != "UID=42_A; SEID=private-cookie" {
 		return nil, errors.New("未使用本次登录 Cookie")
@@ -356,6 +421,7 @@ func TestMergedOwnShareRetryKeepsSourceCIDAndDoesNotRecreateShare(t *testing.T) 
 		if in.Mode != "direct" || in.CID != "0" || ctx.Value(generationRootIDsKey{}).([]string)[0] != retryRoot || !strings.Contains(in.URL, "/own?") {
 			t.Fatal("重试没有限定到原合并分享的来源目录", in.CID)
 		}
+		checkShareDeadline(t, ctx, 20*time.Minute)
 		return &GenerationResult{Written: 1}, nil
 	})
 	if err := s.retryDue(context.Background(), time.Now().Add(time.Hour)); err != nil {

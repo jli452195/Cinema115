@@ -93,7 +93,7 @@ func (b *Telegram) processBatchLink(ctx context.Context, state *telegramState) e
 	input.URL = item.URL
 	input.Password = item.Password
 	input.Mode = batch.Mode
-	taskCtx, cancel := context.WithTimeout(ctx, service.ShareGenerationTimeout)
+	taskCtx, cancel := context.WithTimeout(ctx, service.DirectShareGenerationTimeout)
 	defer cancel()
 	taskCtx = service.WithGenerationSource(decorate(taskCtx), "Telegram")
 	taskCtx = service.WithGenerationBatch(taskCtx, batch.UpdateID, index+1, len(batch.Items))

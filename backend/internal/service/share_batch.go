@@ -60,7 +60,7 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 	if cookie == "" {
 		return outcomes, generationInputError("请在分享基础设置中选择已登录的 115 账号配置")
 	}
-	ctx, cancel := context.WithTimeout(ctx, ShareGenerationTimeout)
+	ctx, cancel := context.WithTimeout(ctx, DirectShareGenerationTimeout)
 	defer cancel()
 	prepared := make([]preparedShare, 0, len(inputs))
 	for i, input := range inputs {
@@ -114,7 +114,10 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			outcomes[i].Result, outcomes[i].Err = w.generateOriginal(ctx, input, cookie, first)
 			continue
 		}
-		manifest, roots, files, err := w.scanDirectory(context.WithValue(ctx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, fmt.Sprintf("正在检查批次原分享 %d/%d", i+1, len(inputs)), w.sourcePages(share, input.CID, cookie, first))
+		// 仅限制当前非自有来源的核验，后续自有分享仍可直扫。
+		scanCtx, stopScan := context.WithTimeout(ctx, ShareGenerationTimeout)
+		manifest, roots, files, err := w.scanDirectory(context.WithValue(scanCtx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, fmt.Sprintf("正在检查批次原分享 %d/%d", i+1, len(inputs)), w.sourcePages(share, input.CID, cookie, first))
+		stopScan()
 		if err != nil {
 			if errors.Is(err, p115.ErrShareUnderReview) {
 				err = errors.Join(err, errSourceShareReview)
@@ -162,7 +165,9 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 	}
 	jobInput.URL = strings.Join(links, "\n")
 	generationFailed := false
-	combined, batchErr := w.resharePrepared(ctx, settings, jobInput, cookie, password, manifest, sourceFiles,
+	transferCtx, stopTransfer := context.WithTimeout(ctx, ShareGenerationTimeout)
+	defer stopTransfer()
+	combined, batchErr := w.resharePrepared(transferCtx, settings, jobInput, cookie, password, manifest, sourceFiles,
 		func(ctx context.Context, directories []p115.ShareFile, verified map[string][]p115.ShareFile) ([]p115.ShareFile, []string, error) {
 			files := make([]p115.ShareFile, 0)
 			expected := make([]string, 0)
@@ -250,12 +255,12 @@ func addBatchResult(total, result *GenerationResult) {
 	if result == nil {
 		return
 	}
+	total.FileCount = total.TotalFiles() + result.TotalFiles()
+	total.MetadataCount = total.TotalMetadata() + result.TotalMetadata()
 	total.Written += result.Written
 	total.Failed += result.Failed
 	total.Skipped += result.Skipped
 	total.MetadataWritten += result.MetadataWritten
 	total.MetadataFailed += result.MetadataFailed
 	total.ConflictRenamed += result.ConflictRenamed
-	total.Files = append(total.Files, result.Files...)
-	total.MetadataFiles = append(total.MetadataFiles, result.MetadataFiles...)
 }

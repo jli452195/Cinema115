@@ -94,6 +94,10 @@ func (a *ShareAPI) files(c *gin.Context) {
 		c.JSON(502, gin.H{"error": err.Error()})
 		return
 	}
+	// 网页预览仍按每页 100 条切换，扫描接口的大页不能使相邻预览重复。
+	if len(page.Files) > 100 {
+		page.Files = page.Files[:100]
+	}
 	c.JSON(200, page)
 }
 

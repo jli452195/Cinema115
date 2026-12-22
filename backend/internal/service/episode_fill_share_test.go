@@ -359,6 +359,25 @@ func TestEpisodeFillShareBatchContinuesPastReview(t *testing.T) {
 	}
 }
 
+func TestEpisodeFillShareLargeSnapPage(t *testing.T) {
+	var c fillShareCache
+	for offset := 0; offset < 3000; offset += 1000 {
+		page := &p115.SharePage{Count: 3000, Offset: offset, Files: make([]p115.ShareFile, 1000)}
+		for i := range page.Files {
+			page.Files[i].ID = fmt.Sprint(offset + i + 1)
+		}
+		c.put("large", generationSnapshotPageKey{CID: "0", Offset: offset}, page, nil)
+		view := c.get("large").view()
+		want := min(offset+1000, fillSharePageLimit*100)
+		if len(view.leaves) != want || view.leaves[want-1].ID != fmt.Sprint(want) || !view.incomplete {
+			t.Fatal("大分页导致补集缓存遗漏或超出容量", len(view.leaves))
+		}
+		if offset == 0 && view.next.Offset != 1000 {
+			t.Fatal("下一页偏移错误", view.next)
+		}
+	}
+}
+
 func TestEpisodeFillShareRetryCache(t *testing.T) {
 	var c fillShareCache
 	root := generationSnapshotPageKey{CID: "0"}

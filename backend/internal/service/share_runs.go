@@ -27,6 +27,8 @@ var ErrShareRunMissing = errors.New("后台任务不存在或服务已重启，�
 var ErrShareRunBusy = errors.New("后台生成队列已满，请稍后重试")
 var shareRunIDPattern = regexp.MustCompile("^[a-f0-9]{32}$")
 
+const shareRunCacheMaxFiles = 5000
+
 // ShareRunResult 仅保留页面需要的结果，避免轮询传输完整文件清单。
 type ShareRunResult struct {
 	Cached          bool   `json:"cached,omitempty"`
@@ -34,6 +36,7 @@ type ShareRunResult struct {
 	Count           int    `json:"count"`
 	Failed          int    `json:"failed,omitempty"`
 	Total           int    `json:"total,omitempty"`
+	Skipped         int    `json:"skipped,omitempty"`
 	MetadataCount   int    `json:"metadataCount"`
 	MetadataFailed  int    `json:"metadataFailed,omitempty"`
 	MetadataTotal   int    `json:"metadataTotal,omitempty"`
@@ -45,11 +48,11 @@ type ShareRunResult struct {
 }
 
 func summarizeGenerationResult(r *GenerationResult) *ShareRunResult {
-	return &ShareRunResult{Cached: r.Cached, Mode: r.Mode, Count: r.Written, Failed: r.Failed, Total: len(r.Files), MetadataCount: r.MetadataWritten, MetadataFailed: r.MetadataFailed, MetadataTotal: len(r.MetadataFiles), ConflictRenamed: r.ConflictRenamed, Directory: r.Directory, ReshareURL: r.ReshareURL, TempDirectoryID: r.TempDirectoryID, Cleaned: r.Cleaned}
+	return &ShareRunResult{Cached: r.Cached, Mode: r.Mode, Count: r.Written, Failed: r.Failed, Total: r.TotalFiles(), Skipped: r.Skipped, MetadataCount: r.MetadataWritten, MetadataFailed: r.MetadataFailed, MetadataTotal: r.TotalMetadata(), ConflictRenamed: r.ConflictRenamed, Directory: r.Directory, ReshareURL: r.ReshareURL, TempDirectoryID: r.TempDirectoryID, Cleaned: r.Cleaned}
 }
 
 func (r *ShareRunResult) generationResult() *GenerationResult {
-	return &GenerationResult{Cached: r.Cached, Mode: r.Mode, Written: r.Count, Failed: r.Failed, Files: make([]GeneratedSTRM, r.Total), MetadataWritten: r.MetadataCount, MetadataFailed: r.MetadataFailed, MetadataFiles: make([]GeneratedMetadata, r.MetadataTotal), ConflictRenamed: r.ConflictRenamed, Directory: r.Directory, ReshareURL: r.ReshareURL, TempDirectoryID: r.TempDirectoryID, Cleaned: r.Cleaned}
+	return &GenerationResult{Cached: r.Cached, Mode: r.Mode, Written: r.Count, Failed: r.Failed, FileCount: r.Total, Skipped: r.Skipped, MetadataWritten: r.MetadataCount, MetadataFailed: r.MetadataFailed, MetadataCount: r.MetadataTotal, ConflictRenamed: r.ConflictRenamed, Directory: r.Directory, ReshareURL: r.ReshareURL, TempDirectoryID: r.TempDirectoryID, Cleaned: r.Cleaned}
 }
 
 // 队列仅向调用方展示脱敏后的原因，同时保留审核错误链。
@@ -226,7 +229,7 @@ func cloneShareRun(view ShareRunView) ShareRunView {
 }
 
 func cachedRunFilesExist(root string, paths []string) bool {
-	if len(paths) == 0 {
+	if len(paths) == 0 || len(paths) > shareRunCacheMaxFiles {
 		return false
 	}
 	root, err := filepath.Abs(root)
@@ -259,17 +262,26 @@ func cachedRunFilesExist(root string, paths []string) bool {
 }
 
 func successfulRunCachePaths(root string, outcomes []BatchOutcome) ([]string, bool) {
+	total := 0
+	for _, outcome := range outcomes {
+		result := outcome.Result
+		if outcome.Err != nil || result == nil || result.Failed != 0 || result.MetadataFailed != 0 || len(result.Files) == 0 ||
+			len(result.Files) != result.TotalFiles() || len(result.MetadataFiles) != result.TotalMetadata() {
+			return nil, false
+		}
+		total += len(result.Files) + len(result.MetadataFiles)
+		if total > shareRunCacheMaxFiles {
+			return nil, false
+		}
+	}
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, false
 	}
-	paths := make([]string, 0)
+	paths := make([]string, 0, total)
 	seen := make(map[string]bool)
 	for _, outcome := range outcomes {
 		result := outcome.Result
-		if outcome.Err != nil || result == nil || result.Failed != 0 || result.MetadataFailed != 0 || len(result.Files) == 0 {
-			return nil, false
-		}
 		for _, item := range result.Files {
 			paths = appendCachedRunPath(paths, seen, root, result.Directory, item.Path)
 			if paths == nil {
@@ -720,7 +732,8 @@ func (s *ShareRuns) execute(run *shareRun) {
 		run.view.Items[i].Message = "正在后台生成 STRM"
 	}
 	s.mu.Unlock()
-	itemCtx, cancel := context.WithTimeout(run.ctx, ShareGenerationTimeout)
+	source, _ := run.ctx.Value(generationSourceKey{}).(string)
+	itemCtx, cancel := context.WithTimeout(run.ctx, DirectShareGenerationTimeout)
 	pinned, _ := run.ctx.Value(telegramGenerationPinnedKey{}).(bool)
 	if !pinned && s.tasks.AccountCookie != nil && len(run.requests) > 0 {
 		// Queueing pins ownership and options; execution takes the latest login
@@ -781,7 +794,6 @@ func (s *ShareRuns) execute(run *shareRun) {
 			}
 		}
 		taskID := run.view.ID
-		source, _ := run.ctx.Value(generationSourceKey{}).(string)
 		s.mu.Unlock()
 		if cacheable {
 			if err := s.saveSuccessfulRun(run.fingerprint, cacheView, outcomes); err != nil && s.tasks.Logs != nil {

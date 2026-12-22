@@ -4,10 +4,56 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+func TestShareListLargePages(t *testing.T) {
+	name := strings.Repeat("影", 1500) + ".mkv"
+	hash := strings.Repeat("A", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		offset, err := strconv.Atoi(q.Get("offset"))
+		if err != nil || q.Get("limit") != "1000" || r.URL.Path != "/share/snap" {
+			t.Error("分享分页参数错误")
+		}
+		if offset == 1206 {
+			fmt.Fprint(w, strings.Repeat(" ", 8<<20+1))
+			return
+		}
+		fmt.Fprint(w, `{"state":true,"data":{"count":1206,"list":[`)
+		for i := offset; i < min(offset+1000, 1206); i++ {
+			if i > offset {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"fid":%d,"n":"%s","sha":"%s"}`, i+1, name, hash)
+		}
+		fmt.Fprint(w, "]}}")
+	}))
+	defer server.Close()
+	client := newTestShareClient()
+	client.WebURL = server.URL
+	offset := 0
+	for _, want := range []int{1000, 206} {
+		page, err := client.List(context.Background(), &ShareInfo{Code: "test"}, "0", offset, "test")
+		if err != nil || page.Count != 1206 || page.Offset != offset || len(page.Files) != want {
+			t.Fatalf("offset=%d 分页错误: %v", offset, err)
+		}
+		for i, f := range page.Files {
+			if f.Name != name || f.SHA1 != hash || f.ID != strconv.Itoa(offset+i+1) {
+				t.Fatalf("第 %d 条不完整", offset+i)
+			}
+		}
+		offset += len(page.Files)
+	}
+	if _, err := client.List(context.Background(), &ShareInfo{Code: "test"}, "0", offset, "test"); err == nil || !strings.Contains(err.Error(), "响应过大") {
+		t.Fatal("未拒绝超过 8 MiB 的响应", err)
+	}
+}
 
 func TestReadShareBeforeClassifyingReview(t *testing.T) {
 	for _, tc := range []struct {
@@ -31,7 +77,7 @@ func TestReadShareBeforeClassifyingReview(t *testing.T) {
 			calls := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
-				if r.Header.Get("Cookie") != "UID=42_A1_100" || r.URL.Query().Get("limit") != "100" {
+				if r.Header.Get("Cookie") != "UID=42_A1_100" || r.URL.Query().Get("limit") != "1000" {
 					t.Error("未直接使用 Cookie 读取列表")
 				}
 				w.Write([]byte(tc.body))

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,99 @@ import (
 
 	"strm115/backend/internal/client/p115"
 )
+
+func TestDirectShareLargeLibraryStreamsWithoutCache(t *testing.T) {
+	s, db, input := setupShareTasks(t, nil)
+	input.Mode = "direct"
+	const pages, videos, skipped = 501, 10, 30
+	const total = pages * videos
+	dir := filepath.Join(s.Settings.root, input.OutputDir)
+	client := shareListFunc(func(ctx context.Context, _ *p115.ShareInfo, cid string, offset int, _ string) (*p115.SharePage, error) {
+		const size = videos + skipped
+		if offset == 0 {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < DirectShareGenerationTimeout-time.Minute {
+				return nil, errors.New("后台普通分享被内层短超时截断")
+			}
+		} else if offset == size {
+			if _, err := os.Stat(filepath.Join(dir, "video-1.strm")); err != nil {
+				return nil, fmt.Errorf("翻页前未落盘: %w", err)
+			}
+		}
+		page := &p115.SharePage{Offset: offset, Count: pages * size}
+		for i := range size {
+			id := strconv.Itoa(offset + i + 1)
+			f := p115.ShareFile{ID: id, Name: "skip.txt"}
+			if i < videos {
+				f.Name, f.SHA1, f.Size = "video-"+id+".mkv", strings.Repeat("A", 40), 2<<20
+			}
+			page.Files = append(page.Files, f)
+		}
+		return page, nil
+	})
+	g := &STRMGenerator{Root: s.Settings.root, Cookie: s.Cookie, Client: client}
+	var generated *GenerationResult
+	s.Generator = NewShareWorkflow(nil, generateFunc(func(ctx context.Context, in GenerateInput) (*GenerationResult, error) {
+		result, err := g.Generate(ctx, in)
+		generated = result
+		return result, err
+	}), s.Cookie, s.Settings, s.Settings.root, nil)
+	root, cancel := context.WithCancel(context.Background())
+	runs := NewShareRuns(root, s)
+	runShareWorker(t, runs, cancel)
+	inputs := []GenerateInput{input}
+	view, err := runs.Submit(root, strings.Repeat("c", 32), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(root, 2*time.Minute)
+	defer stop()
+	view, err = runs.Wait(ctx, view.ID)
+	if err != nil || view.Status != "success" {
+		t.Fatal("大库生成失败", view, err)
+	}
+	if generated.Files != nil || generated.FileCount != total || generated.Written != total || generated.Skipped != pages*skipped || generated.Failed != 0 {
+		t.Fatal("大库仍保留明细或计数不正确")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != total {
+		t.Fatal("落盘数错误", len(files), err)
+	}
+	result := view.Items[0].Result
+	if result.Total != total || result.Count != total || result.Skipped != pages*skipped || result.generationResult().TotalFiles() != total || result.generationResult().Files != nil {
+		t.Fatal("后台摘要不完整或重建了空明细", result)
+	}
+	task := taskHistory(t, db)[0]
+	if task.Written != total || task.Total != total || task.Status != "success" {
+		t.Fatal("任务计数错误", task.Written, task.Total, task.Status)
+	}
+	key, err := shareRunFingerprint(s.Settings.ShareValue(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := db.LoadShareRunCache(ctx, key); err != nil || found {
+		t.Fatal("超限快照不应写入 SQLite", err)
+	}
+}
+
+func TestShareCacheBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	result := &GenerationResult{Directory: dir, Written: shareRunCacheMaxFiles, Files: make([]GeneratedSTRM, shareRunCacheMaxFiles)}
+	for i := range result.Files {
+		result.Files[i].Path = strconv.Itoa(i) + ".strm"
+	}
+	out := []BatchOutcome{{Result: result}}
+	if paths, ok := successfulRunCachePaths(dir, out); !ok || len(paths) != shareRunCacheMaxFiles {
+		t.Fatal("恰好达到上限应允许缓存")
+	}
+	result.MetadataFiles = []GeneratedMetadata{{Path: "sub.srt"}}
+	if _, ok := successfulRunCachePaths(dir, out); ok {
+		t.Fatal("未将元数据计入缓存上限")
+	}
+	result.MetadataFiles = nil
+	if _, ok := successfulRunCachePaths(dir, append(out, out...)); ok {
+		t.Fatal("未应用整个批次的缓存上限")
+	}
+}
 
 func TestShareRunsReviewRetryRetainsCauseAndReply(t *testing.T) {
 	cause := errors.Join(errSourceShareReview, p115.ErrShareUnderReview, p115.ErrShareSnapshotPending)
@@ -344,6 +439,39 @@ func TestBackgroundShutdownAndMissingAccount(t *testing.T) {
 	s.AccountCookie = func(string) string { return "" }
 	if _, err := fresh.Submit(context.Background(), strings.Repeat("d", 32), []GenerateInput{input}); !errors.Is(err, ErrGenerationInput) {
 		t.Fatal("未选账号自动回退", err)
+	}
+}
+
+func TestShareRunsReuseActiveGenerationAcrossSources(t *testing.T) {
+	for _, first := range []string{"网页", "Telegram"} {
+		t.Run(first, func(t *testing.T) {
+			root, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, db, input := setupShareTasks(t, nil)
+			runs := NewShareRuns(root, s)
+			second := "Telegram"
+			if first == second {
+				second = "网页"
+			}
+			submit := func(source, id, mode string) string {
+				t.Helper()
+				input.Mode = mode
+				view, err := runs.Submit(WithGenerationSource(root, source), strings.Repeat(id, 32), []GenerateInput{input})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return view.ID
+			}
+			a := submit(first, "1", "direct")
+			b := submit(second, "2", "direct")
+			if a != b || submit(first, "3", "") != a || len(taskHistory(t, db)) != 1 {
+				t.Fatal("普通分享跨入口重复入队")
+			}
+			c := submit(first, "5", "reshare")
+			if c == a || c != submit(second, "6", "reshare") || len(taskHistory(t, db)) != 2 {
+				t.Fatal("转存请求应跨入口复用且与普通分享隔离")
+			}
+		})
 	}
 }
 

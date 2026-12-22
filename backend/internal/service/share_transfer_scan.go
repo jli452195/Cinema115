@@ -10,9 +10,9 @@ import (
 	"strm115/backend/internal/client/p115"
 )
 
-// ShareGenerationTimeout leaves room for source enumeration, asynchronous
-// receiving and snapshot verification. Successful stages never wait out a budget.
+// 实际云端转存、ED2K 发布等阶段使用短时限。分享生成外层须给自有分享直扫留足时间。
 const ShareGenerationTimeout = 20 * time.Minute
+const DirectShareGenerationTimeout = 6 * time.Hour
 
 func transferWaitBudget(files int) time.Duration {
 	if files > 1000 {
@@ -88,8 +88,7 @@ func (w *ShareWorkflow) transferPages(list transferPageLister, verified ...map[s
 				if waitErr := waitTransfer(ctx, w.PollInterval*time.Duration(1<<attempt)); waitErr != nil {
 					return nil, errors.Join(waitErr, err)
 				}
-				// Only a directory already observed changing and larger than one
-				// page uses probes. Stable directories have no extra calls/delay.
+				// 仅探测已变化的多页转存目录。这里读取网盘 /files，每页仍为 100 条。
 				if lastCount > 100 {
 					var probeErr error
 					first, probeErr = w.probeTransferDirectory(ctx, cid, lastCount, list)

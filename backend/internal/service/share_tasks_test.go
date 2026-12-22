@@ -13,6 +13,35 @@ import (
 	"strm115/backend/internal/storage"
 )
 
+func TestDirectShareRetryTimeout(t *testing.T) {
+	attempts := 0
+	s, db, input := setupShareTasks(t, generateFunc(func(ctx context.Context, _ GenerateInput) (*GenerationResult, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, p115.ErrShareUnderReview
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < DirectShareGenerationTimeout-time.Minute {
+			t.Error("普通分享重试仍使用短超时")
+		}
+		return &GenerationResult{Written: 6000, FileCount: 6000}, nil
+	}))
+	input.Mode = "direct"
+	ctx := context.Background()
+	if _, err := s.Generate(ctx, input); !errors.Is(err, p115.ErrShareUnderReview) {
+		t.Fatal(err)
+	}
+	task := taskHistory(t, db)[0]
+	if task.NextRetryAt == nil {
+		t.Fatal("未安排审核重试")
+	}
+	if err := s.retryDue(ctx, *task.NextRetryAt); err != nil {
+		t.Fatal(err)
+	}
+	if task = taskHistory(t, db)[0]; attempts != 2 || task.Status != "success" || task.Total != 6000 {
+		t.Fatal("重试结果错误", attempts, task.Status, task.Total)
+	}
+}
+
 func setupShareTasks(t *testing.T, gen MediaGenerator) (*ShareTasks, *storage.Store, GenerateInput) {
 	t.Helper()
 	root := t.TempDir()
@@ -193,11 +222,12 @@ func TestSourceReviewSchedulesWithoutCloudMutation(t *testing.T) {
 
 func TestReviewRetryReusesOwnShare(t *testing.T) {
 	calls := 0
-	s, db, input := setupShareTasks(t, generateFunc(func(_ context.Context, in GenerateInput) (*GenerationResult, error) {
+	s, db, input := setupShareTasks(t, generateFunc(func(ctx context.Context, in GenerateInput) (*GenerationResult, error) {
 		calls++
 		if calls == 1 {
 			return &GenerationResult{ReshareURL: "https://115cdn.com/s/own?password=new1", TempDirectoryID: "123"}, p115.ErrShareUnderReview
 		}
+		checkShareDeadline(t, ctx, 6*time.Hour)
 		if in.Mode != "direct" || in.URL != "https://115cdn.com/s/own?password=new1" || in.Password != "" || in.CID != "0" {
 			t.Fatal("重试没有复用新分享，可能重复转存")
 		}

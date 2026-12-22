@@ -35,7 +35,7 @@ func (b *Telegram) processMergedBatchPart(ctx context.Context, state *telegramSt
 	if err := b.saveBatchCheckpoint(state, end, interrupted); err != nil {
 		return fmt.Errorf("记录 Telegram 合并任务: %w", err)
 	}
-	taskCtx, cancel := context.WithTimeout(ctx, service.ShareGenerationTimeout)
+	taskCtx, cancel := context.WithTimeout(ctx, service.DirectShareGenerationTimeout)
 	defer cancel()
 	taskCtx = service.WithGenerationBatch(service.WithGenerationSource(decorate(taskCtx), "Telegram"), batch.UpdateID, start+1, len(batch.Items))
 	taskCtx = b.shareReplyContext(taskCtx, batch, start, end)

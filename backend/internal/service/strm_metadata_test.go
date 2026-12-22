@@ -31,6 +31,89 @@ func (f *metadataClientFake) ReadMetadata(_ context.Context, share *p115.ShareIn
 	return f.content, f.err
 }
 
+func TestDirectShareMetadataAccountChange(t *testing.T) {
+	for _, beforeRead := range []bool{true, false} {
+		t.Run(map[bool]string{true: "下载前", false: "下载后落盘前"}[beforeRead], func(t *testing.T) {
+			client := &metadataClientFake{content: []byte("字幕")}
+			input := generationOptions(t)
+			input.Password, input.MetadataExtensions = "new1", "srt"
+			g := &STRMGenerator{Root: t.TempDir(), Client: client, Cookie: func() string { return "test-cookie" }}
+			changed := errors.New("原账号已变更")
+			ctx := context.WithValue(context.Background(), generationAccountCheckKey{}, func() error {
+				if client.reads > 0 {
+					return changed
+				}
+				if beforeRead {
+					if _, err := os.Stat(filepath.Join(g.Root, input.OutputDir, "剧集", "第1集.strm")); err == nil {
+						return changed
+					}
+				}
+				return nil
+			})
+			result, err := g.Generate(ctx, input)
+			if !errors.Is(err, changed) || result == nil || result.Written != 1 || result.MetadataWritten != 0 || result.MetadataFailed != 0 {
+				t.Fatal("换号错误被吞掉或当作普通字幕失败", err)
+			}
+			if client.reads != map[bool]int{true: 0, false: 1}[beforeRead] {
+				t.Fatal("下载次数错误", client.reads)
+			}
+			if _, err := os.Stat(filepath.Join(result.Directory, "剧集", "第1集.zh.srt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("换号后写入了字幕")
+			}
+		})
+	}
+}
+
+type pagedShareMetadataClient struct {
+	shareListFunc
+	metadata *metadataClientFake
+}
+
+func (f pagedShareMetadataClient) ReadMetadata(ctx context.Context, share *p115.ShareInfo, id, cookie string) ([]byte, error) {
+	return f.metadata.ReadMetadata(ctx, share, id, cookie)
+}
+
+func TestDirectShareConflictPreservesLaterVideoAndSubtitle(t *testing.T) {
+	root := t.TempDir()
+	input := generationOptions(t)
+	input.Password, input.MetadataExtensions = "new1", "srt"
+	dir := filepath.Join(root, input.OutputDir)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "movie.strm"), []byte("原内容"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := pagedShareMetadataClient{metadata: &metadataClientFake{content: []byte("字幕")}}
+	client.shareListFunc = func(_ context.Context, _ *p115.ShareInfo, _ string, offset int, _ string) (*p115.SharePage, error) {
+		video := p115.ShareFile{ID: "1", Name: "movie.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 2 << 20}
+		if offset == 0 {
+			return &p115.SharePage{Count: 3, Files: []p115.ShareFile{video}}, nil
+		}
+		if _, err := os.Stat(filepath.Join(dir, "movie (2).strm")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("翻页前抢占了后续视频的路径")
+		}
+		video.ID, video.Name = "3", "movie (2).mkv"
+		return &p115.SharePage{Count: 3, Offset: offset, Files: []p115.ShareFile{video, {ID: "2", Name: "movie (2).srt"}}}, nil
+	}
+	g := &STRMGenerator{Root: root, Client: client, Cookie: func() string { return "test-cookie" }}
+	result, err := g.Generate(context.Background(), input)
+	if err != nil || result.Written != 2 || result.ConflictRenamed != 1 || result.MetadataWritten != 1 ||
+		result.Files[0].Path != "movie (3).strm" || result.Files[1].Path != "movie (2).strm" {
+		t.Fatal("跨页冲突或字幕统计错误", err)
+	}
+	for name, want := range map[string]string{
+		"movie.strm":     "原内容",
+		"movie (2).strm": result.Files[1].Content,
+		"movie (2).srt":  "字幕",
+		"movie (3).strm": result.Files[0].Content,
+	} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != want {
+			t.Fatal("文件错配", name, err)
+		}
+	}
+}
+
 func TestMetadataKeepsBytesPathsAndSTRMCounts(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "留空禁用", true: "字幕下载"}[enabled], func(t *testing.T) {

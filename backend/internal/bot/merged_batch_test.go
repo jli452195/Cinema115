@@ -30,6 +30,34 @@ func (g mergedTestGenerator) GenerateBatch(ctx context.Context, inputs []service
 	return g.merged(ctx, inputs)
 }
 
+func TestTelegramShareGenerationTimeout(t *testing.T) {
+	for _, mode := range []string{"direct", "reshare"} {
+		t.Run(mode, func(t *testing.T) {
+			var remaining time.Duration
+			record := func(ctx context.Context) *service.GenerationResult {
+				deadline, _ := ctx.Deadline()
+				remaining = time.Until(deadline)
+				return &service.GenerationResult{Written: 1}
+			}
+			b := newBatchTestBot(t, mergedTestGenerator{
+				single: func(ctx context.Context, _ service.GenerateInput) (*service.GenerationResult, error) {
+					return record(ctx), nil
+				},
+				merged: func(ctx context.Context, _ []service.GenerateInput) ([]service.BatchOutcome, error) {
+					return []service.BatchOutcome{{Result: record(ctx)}}, nil
+				},
+			})
+			state := telegramState{Batch: &messageBatch{Mode: mode, ShareSettings: shareTestSnapshot(t, b), UpdateID: 1, ChatID: 42, Items: []messageShare{{URL: "https://115.com/s/mine"}}}}
+			if err := b.processBatchLink(context.Background(), &state); err != nil {
+				t.Fatal(err)
+			}
+			if remaining < 6*time.Hour-time.Minute || remaining > 6*time.Hour {
+				t.Fatalf("Bot 外层时限错误，剩余 %v", remaining)
+			}
+		})
+	}
+}
+
 func TestMergedBatchCheckpointAndRepliesSurviveRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

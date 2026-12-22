@@ -140,7 +140,7 @@ func (c *fillShareCache) putAt(key string, k generationSnapshotPageKey, page *p1
 	}
 	var cp p115.SharePage
 	if !expired && !retry {
-		if err != nil || page == nil || page.Offset != k.Offset || len(page.Files) > 100 || page.Count < k.Offset+len(page.Files) || len(page.Files) == 0 && page.Count > k.Offset {
+		if err != nil || page == nil || page.Offset != k.Offset || len(page.Files) > 1000 || page.Count < k.Offset+len(page.Files) || len(page.Files) == 0 && page.Count > k.Offset {
 			return
 		}
 		cp = *page
@@ -188,7 +188,17 @@ func (c *fillShareCache) putAt(key string, k generationSnapshotPageKey, page *p1
 		} else {
 			v.pages = make(map[generationSnapshotPageKey]*p115.SharePage)
 		}
-		v.pages[k] = &cp
+		// 分享扫描页扩大到 1000 条，补集缓存仍以每 100 条占一页计算容量。
+		for start := 0; ; start += 100 {
+			part := cp
+			part.Offset += start
+			part.Files = cp.Files[start:min(start+100, len(cp.Files))]
+			k.Offset = part.Offset
+			v.pages[k] = &part
+			if start+100 >= len(cp.Files) || len(v.pages) >= fillSharePageLimit {
+				break
+			}
+		}
 	}
 	if el != nil {
 		el.Value = v

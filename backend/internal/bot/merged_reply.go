@@ -51,7 +51,7 @@ func formatMergedReply(inputs []service.GenerateInput, outcomes []service.BatchO
 			metadata += r.MetadataWritten
 			metadataFailed += r.MetadataFailed
 			conflictRenamed += r.ConflictRenamed
-			remaining += max(0, len(r.Files)-r.Written-r.Failed)
+			remaining += max(0, r.TotalFiles()-r.Written-r.Failed)
 			if r.ReshareURL != "" {
 				newURL = r.ReshareURL
 			}

@@ -272,7 +272,7 @@ func (s *ShareTasks) cleanupDownloadShare(ctx context.Context, task *model.Share
 		result.Mode, result.ReshareURL, result.TempDirectoryID = "direct", task.ShareURL, d.DirectoryID
 		result.Cleaned = false
 		d.Generated = summarizeGenerationResult(result)
-		task.Written, task.Total = result.Written, len(result.Files)
+		task.Written, task.Total = result.Written, result.TotalFiles()
 		if err := s.save(ctx, task, *req); err != nil {
 			return &shareCheckpointError{err}
 		}

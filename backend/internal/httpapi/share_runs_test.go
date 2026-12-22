@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/service"
 	"strm115/backend/internal/storage"
 )
@@ -19,6 +21,51 @@ type backgroundGenerator func(context.Context, service.GenerateInput) (*service.
 
 func (f backgroundGenerator) Generate(ctx context.Context, in service.GenerateInput) (*service.GenerationResult, error) {
 	return f(ctx, in)
+}
+
+func TestDirectShareLargeSummaryHTTP(t *testing.T) {
+	api := NewShareAPI(func() string { return "test" })
+	api.Workflow = backgroundGenerator(func(ctx context.Context, _ service.GenerateInput) (*service.GenerationResult, error) {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < 6*time.Hour-time.Minute || time.Until(deadline) > 6*time.Hour {
+			t.Error("同步生成未使用 6 小时外层时限")
+		}
+		return &service.GenerationResult{FileCount: 5010, Written: 5010, Skipped: 123}, nil
+	})
+	router := gin.New()
+	api.Register(router, router.Group("/api/admin"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/admin/p115/share/generate", strings.NewReader(`{"mode":"direct","url":"https://115.com/s/demo"}`)))
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != 200 || body["total"] != float64(5010) || body["count"] != float64(5010) || body["skipped"] != float64(123) || len(response.Body.Bytes()) > 1024 {
+		t.Fatal("大库摘要错误", response.Code, err)
+	}
+}
+
+func TestSharePreviewKeepsPageSize(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") != "100" {
+			t.Error("预览偏移错误")
+		}
+		fmt.Fprint(w, `{"state":true,"data":{"count":1100,"list":[`)
+		for id := 101; id <= 1100; id++ {
+			if id > 101 {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"fid":%d,"n":"movie.mkv"}`, id)
+		}
+		fmt.Fprint(w, "]}}")
+	}))
+	defer upstream.Close()
+	api := NewShareAPI(func() string { return "test" })
+	api.Client.WebURL = upstream.URL
+	router := gin.New()
+	api.Register(router, router.Group("/api/admin"))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/admin/p115/share/files", strings.NewReader(`{"url":"https://115.com/s/demo","offset":100}`)))
+	var page p115.SharePage
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || response.Code != 200 || page.Offset != 100 || page.Count != 1100 || len(page.Files) != 100 || page.Files[99].ID != "200" {
+		t.Fatal("预览分页与前端步长不一致", response.Code, err)
+	}
 }
 
 func TestBackgroundSubmissionAndCancellationHTTP(t *testing.T) {

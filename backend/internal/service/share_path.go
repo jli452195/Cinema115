@@ -39,6 +39,10 @@ func resolveSharePath(ctx context.Context, input GenerateInput, list func(contex
 		return input, nil
 	}
 	cid, pages := "0", 0
+	maxPages, maxOffset := 500, 20_000
+	if input.Mode == "direct" {
+		maxPages, maxOffset = directShareMaxPages, directShareMaxEntries
+	}
 	for _, name := range strings.Split(path[1:], "/") {
 		found := ""
 		for offset := 0; ; {
@@ -46,7 +50,7 @@ func resolveSharePath(ctx context.Context, input GenerateInput, list func(contex
 				return input, err
 			}
 			pages++
-			if pages > 500 || offset > 20000 {
+			if pages > maxPages || offset > maxOffset {
 				return input, generationInputError("分享路径目录过大，请缩小范围")
 			}
 			page, err := list(ctx, cid, offset)

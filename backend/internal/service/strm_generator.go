@@ -25,6 +25,12 @@ import (
 const DefaultVideoExtensions = "mp4,mkv,ts,iso,rmvb,avi,mov,mpeg,mpg,wmv,3gp,asf,m4v,m2ts,webm"
 const DefaultMetadataExtensions = "srt,ass,ssa"
 
+const (
+	directShareMaxPages   = 50_000
+	directShareMaxEntries = 500_000
+	directShareMaxVideos  = 200_000
+)
+
 var ErrGenerationInput = errors.New("生成配置无效")
 var ErrNoMedia = errors.New("没有符合条件的视频，请检查分享目录、视频后缀和最小文件大小")
 
@@ -75,6 +81,8 @@ type GenerationResult struct {
 	TempDirectoryID string
 	Cleaned         bool
 	Directory       string
+	FileCount       int `json:"-"`
+	MetadataCount   int `json:"-"`
 	Files           []GeneratedSTRM
 	Skipped         int
 	Written         int
@@ -83,6 +91,15 @@ type GenerationResult struct {
 	MetadataWritten int
 	MetadataFailed  int
 	ConflictRenamed int
+}
+
+// 大库和后台摘要不保留路径明细，统计不能依赖切片长度。
+func (r *GenerationResult) TotalFiles() int {
+	return max(r.FileCount, len(r.Files), r.Written+r.Failed)
+}
+
+func (r *GenerationResult) TotalMetadata() int {
+	return max(r.MetadataCount, len(r.MetadataFiles), r.MetadataWritten+r.MetadataFailed)
 }
 
 var generatedFileWriteMu sync.Mutex
@@ -103,7 +120,11 @@ func (p *strmWriteProgress) report(ctx context.Context, now time.Time, written, 
 		return
 	}
 	p.last = now
-	logGeneration(ctx, "INFO", fmt.Sprintf("STRM 生成进度：%d/%d", written, total))
+	message := fmt.Sprintf("STRM 生成进度：%d/%d", written, total)
+	if total == 0 {
+		message = fmt.Sprintf("正在扫描分享，已写入 %d 个 STRM", written)
+	}
+	reportGenerationWithLevel(ctx, "INFO", "writing", message)
 }
 
 func generationInputError(message string) error {
@@ -302,6 +323,9 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 	if cookie == "" {
 		return nil, generationInputError("请在分享基础设置中选择已登录的 115 账号配置")
 	}
+	if input.Mode == "" {
+		input.Mode = "direct"
+	}
 	input, err = resolveSharePath(ctx, input, func(ctx context.Context, cid string, offset int) (*p115.SharePage, error) {
 		return g.Client.List(ctx, share, cid, offset, cookie)
 	})
@@ -313,12 +337,19 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 	}
 	result := &GenerationResult{Files: make([]GeneratedSTRM, 0)}
 	started := time.Now()
+	var writtenPaths []string
 	defer func() {
+		// 流式遍历结束后才知道总量，仅小任务保留逐文件调试日志。
+		if result.FileCount <= 100 {
+			for _, name := range writtenPaths {
+				logGeneration(ctx, "DEBUG", "STRM 生成成功："+filepath.ToSlash(filepath.Join(directory, filepath.FromSlash(name))))
+			}
+		}
 		label := "STRM 生成完成！"
 		remainder := ""
 		if err != nil {
 			label = "STRM 生成中断！"
-			remainder = fmt.Sprintf("，未处理：%d", len(result.Files)-result.Written-result.Failed)
+			remainder = fmt.Sprintf("，未处理：%d", result.TotalFiles()-result.Written-result.Failed)
 		}
 		logGeneration(ctx, "DEBUG", fmt.Sprintf("%s成功：%d，失败：%d%s，耗时 %.2f 秒", label, result.Written, result.Failed, remainder, time.Since(started).Seconds()))
 	}()
@@ -329,12 +360,72 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 	firstPageUsed := false
 	snapshot, hasSnapshot := ctx.Value(generationSnapshotKey{}).(generationSnapshot)
 	hasSnapshot = hasSnapshot && snapshot.ShareCode == share.Code && snapshot.RootCID == cid
+	// 合并转存的重试即便没有快照，也必须先确认所选根条目齐全。
+	streaming := !hasSnapshot && !scoped && input.Mode != "reshare"
+	maxPages, maxEntries, maxVideos := 500, 20_000, 10_000
+	if streaming {
+		maxPages, maxEntries, maxVideos = directShareMaxPages, directShareMaxEntries, directShareMaxVideos
+		defer func() {
+			result.MetadataCount = len(result.MetadataFiles)
+			if result.FileCount+result.MetadataCount > shareRunCacheMaxFiles {
+				result.MetadataFiles = nil
+			}
+		}()
+	}
 	selectedRoots := make(map[string]bool, len(rootIDs))
 	for _, id := range rootIDs {
 		selectedRoots[id] = false
 	}
 	entries, pages := 0, 0
 	filteredDetails := 0
+	progress := strmWriteProgress{last: started}
+	writeVideo := func(file *GeneratedSTRM, deferConflict bool) error {
+		if err := checkGenerationAccount(ctx); err != nil {
+			return err
+		}
+		if result.Directory == "" {
+			result.Directory = directory
+			if err := ensureSTRMDirectory(directory); err != nil {
+				return fmt.Errorf("创建生成目录: %w", err)
+			}
+		}
+		originalPath := file.Path
+		delete(usedPaths, strings.ToLower(originalPath))
+		actualPath, renamed, err := writeGeneratedFileWithPolicy(ctx, directory, originalPath, file.Content, usedPaths, deferConflict)
+		if err == errDeferSTRMConflict {
+			usedPaths[strings.ToLower(originalPath)] = true
+			return err
+		}
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				result.Failed++
+			}
+			return fmt.Errorf("写入 STRM: %w", err)
+		}
+		file.Path = actualPath
+		usedPaths[strings.ToLower(actualPath)] = true
+		if renamed {
+			usedPaths[strings.ToLower(originalPath)] = true
+			result.ConflictRenamed++
+			logGeneration(ctx, "WARNING", fmt.Sprintf("同名目标内容不同，已保留旧文件并改名：%s -> %s", originalPath, actualPath))
+		}
+		result.Written++
+		if result.FileCount <= 100 {
+			writtenPaths = append(writtenPaths, actualPath)
+		}
+		total := result.FileCount
+		if streaming {
+			total = 0
+		}
+		progress.report(ctx, time.Now(), result.Written, total)
+		return nil
+	}
+	// 每页先校验文件、预留同名路径，再按目录顺序写入或下钻，翻页即释放正文。
+	type pageItem struct {
+		folderID string
+		file     GeneratedSTRM
+		index    int
+	}
 	// 使用计数和深度上限防止异常分享目录导致无限分页或无限递归。
 	var walk func(string, string, int) error
 	walk = func(folderID, parent string, depth int) error {
@@ -346,13 +437,15 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 		}
 		visited[folderID] = true
 		seen := make(map[string]bool)
+		nextSuffix := make(map[string]int)
+		var deferredConflicts []pageItem
 		for offset := 0; ; {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			pages++
-			if pages > 500 {
-				return fmt.Errorf("分享扫描超过 500 页，请缩小生成范围")
+			if pages > maxPages {
+				return fmt.Errorf("分享扫描超过 %d 页，请缩小生成范围", maxPages)
 			}
 			var page *p115.SharePage
 			var err error
@@ -376,11 +469,15 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 			if len(page.Files) == 0 && offset < page.Count {
 				return fmt.Errorf("分享分页不完整，请重试")
 			}
-			logGeneration(ctx, "DEBUG", fmt.Sprintf("读取分享目录第 %d 页，本页 %d 项", pages, len(page.Files)))
+			reportGeneration(ctx, "scanning", fmt.Sprintf("读取分享目录第 %d 页，本页 %d 项", pages, len(page.Files)))
+			var pending []pageItem
 			for _, file := range page.Files {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				entries++
-				if entries > 20000 {
-					return fmt.Errorf("分享超过 20000 个条目，请缩小生成范围")
+				if entries > maxEntries {
+					return fmt.Errorf("分享超过 %d 个条目，请缩小生成范围", maxEntries)
 				}
 				key := strconv.FormatBool(file.Directory) + ":" + file.ID
 				if file.ID == "" || seen[key] {
@@ -418,12 +515,15 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 					name = safeSTRMName(strings.TrimSuffix(file.Name, path.Ext(file.Name))) + ".strm"
 				}
 				relative := path.Join(parent, name)
-				for suffix := 2; usedPaths[strings.ToLower(relative)]; suffix++ {
+				// 清洗后同名的文件可能跨页出现，沿用上次序号，避免每次从头查找。
+				pathKey := strings.ToLower(relative)
+				for suffix := max(2, nextSuffix[pathKey]); usedPaths[strings.ToLower(relative)]; suffix++ {
 					ext := path.Ext(name)
 					if file.Directory {
 						ext = ""
 					}
 					relative = path.Join(parent, strings.TrimSuffix(name, ext)+" ("+strconv.Itoa(suffix)+")"+ext)
+					nextSuffix[pathKey] = suffix + 1
 				}
 				usedPaths[strings.ToLower(relative)] = true
 				// 先为其他来源的同名根条目保留名称，使分来源生成和重试的路径一致。
@@ -431,7 +531,9 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 					continue
 				}
 				if file.Directory {
-					if err := walk(file.ID, relative, depth+1); err != nil {
+					if streaming {
+						pending = append(pending, pageItem{folderID: file.ID, file: GeneratedSTRM{Path: relative}})
+					} else if err := walk(file.ID, relative, depth+1); err != nil {
 						return err
 					}
 					continue
@@ -443,24 +545,53 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 					result.MetadataFiles = append(result.MetadataFiles, GeneratedMetadata{Path: relative, ID: file.ID, Size: file.Size})
 					continue
 				}
-				if len(result.Files) >= 10000 {
-					return fmt.Errorf("单次生成最多支持 10000 个视频，请缩小范围")
+				if result.FileCount >= maxVideos {
+					return fmt.Errorf("单次生成最多支持 %d 个视频，请缩小范围", maxVideos)
 				}
 				relativeURL, err := strm.SharePath(strm.Share{Code: share.Code, SHA1: file.SHA1, Password: share.Password, FileID: file.ID})
 				if err != nil {
 					return fmt.Errorf("生成 STRM %s: %w", safeSTRMName(file.Name), err)
 				}
-				content := base + relativeURL + "\n"
-				result.Files = append(result.Files, GeneratedSTRM{Path: relative, Content: content})
+				video := GeneratedSTRM{Path: relative, Content: base + relativeURL + "\n"}
+				if streaming {
+					pending = append(pending, pageItem{file: video, index: result.FileCount})
+				}
+				result.FileCount++
+				if !streaming || result.FileCount <= shareRunCacheMaxFiles {
+					result.Files = append(result.Files, video)
+				} else {
+					result.Files = nil
+				}
 			}
 			offset += len(page.Files)
-			if offset >= page.Count {
+			hasMore := offset < page.Count
+			// 后续页可能包含真实的同名编号视频和字幕，等本目录预留完所有路径再改名。
+			if !hasMore {
+				pending = append(pending, deferredConflicts...)
+			}
+			for _, item := range pending {
+				if item.folderID != "" {
+					if err := walk(item.folderID, item.file.Path, depth+1); err != nil {
+						return err
+					}
+				} else if err := writeVideo(&item.file, hasMore); err == errDeferSTRMConflict {
+					deferredConflicts = append(deferredConflicts, item)
+				} else if err != nil {
+					return err
+				} else if result.Files != nil {
+					result.Files[item.index] = item.file
+				}
+			}
+			if !hasMore {
 				break
 			}
 		}
 		return nil
 	}
 	if err := walk(cid, "", 0); err != nil {
+		if result.Directory != "" {
+			return result, err
+		}
 		return nil, err
 	}
 	if filteredDetails > 100 {
@@ -471,63 +602,31 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 			return nil, fmt.Errorf("新分享缺少本来源的根条目，已停止生成")
 		}
 	}
-	if len(result.Files) == 0 {
+	if !streaming {
+		for i := range result.Files {
+			if err := writeVideo(&result.Files[i], false); err != nil {
+				return result, err
+			}
+		}
+	}
+	if result.Written == 0 && result.Failed == 0 {
 		return nil, ErrNoMedia
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return result, err
 	}
-	result.Directory = directory
-	if err := ensureSTRMDirectory(directory); err != nil {
-		return result, fmt.Errorf("创建生成目录: %w", err)
-	}
-	reservedPaths := make(map[string]bool, len(result.Files)+len(result.MetadataFiles))
-	for _, file := range result.Files {
-		reservedPaths[strings.ToLower(file.Path)] = true
-	}
-	for _, file := range result.MetadataFiles {
-		reservedPaths[strings.ToLower(file.Path)] = true
-	}
-	progress := strmWriteProgress{last: time.Now()}
-	for i := range result.Files {
-		file := &result.Files[i]
-		if err := checkGenerationAccount(ctx); err != nil {
-			return result, err
-		}
-		delete(reservedPaths, strings.ToLower(file.Path))
-		originalPath := file.Path
-		actualPath, renamed, err := writeGeneratedFile(ctx, directory, file.Path, file.Content, reservedPaths)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				result.Failed++
-			}
-			return result, fmt.Errorf("写入 STRM: %w", err)
-		}
-		file.Path = actualPath
-		reservedPaths[strings.ToLower(actualPath)] = true
-		if renamed {
-			result.ConflictRenamed++
-			logGeneration(ctx, "WARNING", fmt.Sprintf("同名目标内容不同，已保留旧文件并改名：%s -> %s", originalPath, actualPath))
-		}
-		result.Written++
-		// Keep small jobs' file detail; large jobs must not evict scan diagnostics.
-		if len(result.Files) <= 100 {
-			logGeneration(ctx, "DEBUG", "STRM 生成成功："+filepath.ToSlash(filepath.Join(directory, filepath.FromSlash(actualPath))))
-		}
-		progress.report(ctx, time.Now(), result.Written, len(result.Files))
-	}
-	logGeneration(ctx, "DEBUG", fmt.Sprintf("STRM 生成完成：新增 %d", result.Written))
-	if metadataErr := g.copyMetadata(ctx, share, cookie, directory, result, reservedPaths); metadataErr != nil {
-		if errors.Is(metadataErr, context.Canceled) || errors.Is(metadataErr, context.DeadlineExceeded) {
-			return result, metadataErr
-		}
-		logGeneration(ctx, "WARNING", fmt.Sprintf("STRM 已生成，元数据部分失败（%d/%d）；再次提交同一分享会继续重试：%v", result.MetadataFailed, len(result.MetadataFiles), metadataErr))
-	}
-	return result, nil
+	reportGeneration(ctx, "writing", fmt.Sprintf("STRM 生成完成：新增 %d", result.Written))
+	return result, g.copyMetadata(ctx, share, cookie, directory, result, usedPaths)
 }
+
+var errDeferSTRMConflict = errors.New("等待当前目录完成分页后再改名")
 
 // writeGeneratedFile 保留内容不同的已有文件；相同内容直接复用，否则选择稳定的数字后缀。
 func writeGeneratedFile(ctx context.Context, directory, relative, content string, reserved map[string]bool) (string, bool, error) {
+	return writeGeneratedFileWithPolicy(ctx, directory, relative, content, reserved, false)
+}
+
+func writeGeneratedFileWithPolicy(ctx context.Context, directory, relative, content string, reserved map[string]bool, deferConflict bool) (string, bool, error) {
 	generatedFileWriteMu.Lock()
 	defer generatedFileWriteMu.Unlock()
 	for suffix := 1; suffix <= 10000; suffix++ {
@@ -567,6 +666,9 @@ func writeGeneratedFile(ctx context.Context, directory, relative, content string
 			if string(existing) == content {
 				return candidate, candidate != relative, nil
 			}
+		}
+		if deferConflict {
+			return "", false, errDeferSTRMConflict
 		}
 	}
 	return "", false, fmt.Errorf("同名输出超过 10000 个：%s", relative)
