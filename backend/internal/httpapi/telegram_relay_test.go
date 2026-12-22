@@ -25,7 +25,8 @@ type telegramRelayAPIFake struct {
 	avatarPeer, avatarPhoto string
 }
 
-func (*telegramRelayAPIFake) View() tguser.View { return tguser.View{HasSession: true} }
+func (*telegramRelayAPIFake) View() tguser.View   { return tguser.View{HasSession: true} }
+func (*telegramRelayAPIFake) RelayOwnerID() int64 { return 42 }
 func (*telegramRelayAPIFake) SavedRelayPeers() []tguser.RelayPeer {
 	return []tguser.RelayPeer{{ID: "channel:100", AvatarID: "999", Kind: "channel", Source: true}}
 }
@@ -137,6 +138,22 @@ func TestTelegramRelayAdminAPIAndNoSendingFromConfiguration(t *testing.T) {
 		t.Fatal("create failed", created.Code, created.Body.String())
 	}
 	id := response.Rule.ID
+	var list struct {
+		OwnerID int64 `json:"ownerId"`
+	}
+	if w := request("GET", "", "", true); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || list.OwnerID != 42 {
+		t.Fatal("转发列表缺少当前账号", w.Code, w.Body.String())
+	}
+	const second = `{"sourceId":"channel:100","targetId":"channel:201","enabled":true,"linkTypes":["115"]}`
+	if w := request("POST", "/rules", second, true); w.Code != http.StatusOK {
+		t.Fatal("同源新增目标失败", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/rules", second, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "此来源与目标已有转发规则") {
+		t.Fatal("重复目标提示不符", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/rules", `{"sourceId":"channel:201","targetId":"channel:100","linkTypes":["115"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "形成转发循环") {
+		t.Fatal("循环转发未被拒绝", w.Code, w.Body.String())
+	}
 	for _, operation := range []struct {
 		method, path string
 		status       int

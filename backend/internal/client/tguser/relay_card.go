@@ -12,7 +12,7 @@ var ErrRelayCardTooLong = errors.New("资源链接过长，无法完整投递到
 
 // RelayResource shares the search extractor but does not query Telegram or 115.
 func RelayResource(message *tg.Message, channel Channel) (ChannelResource, bool) {
-	if message == nil || message.Noforwards || message.Out {
+	if message == nil || message.Noforwards {
 		return ChannelResource{}, false
 	}
 	return channelMessage(message, channel, "")
@@ -33,7 +33,16 @@ func RelayCardText(resource ChannelResource, links []ChannelLink) ([]string, err
 	})
 	body = strings.TrimSpace(body)
 	if body == "" {
-		body = resource.Title
+		body = strings.TrimSpace(resource.Title)
+	}
+	// 链式转发时仅移除末尾独占一行的旧标题，保留正文中的同名文字。
+	for body != "" {
+		start := strings.LastIndexByte(body, '\n') + 1
+		line := strings.TrimSpace(body[start:])
+		if line != "资源链接：" && line != "资源链接:" {
+			break
+		}
+		body = strings.TrimSpace(body[:start])
 	}
 	cards := make([]string, 0, 1)
 	var cardError error

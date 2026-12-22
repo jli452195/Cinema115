@@ -29,6 +29,7 @@ var ErrTelegramRelayInput = errors.New("转发规则无效")
 // not call Bot automation, resource search, 115, subscriptions or STRM services.
 type TelegramRelayTransport interface {
 	View() tguser.View
+	RelayOwnerID() int64
 	ListRelayPeers(context.Context, string) (tguser.RelayPeerPage, error)
 	SavedRelayPeers() []tguser.RelayPeer
 	RelayAvatar(context.Context, string, string) ([]byte, string, error)
@@ -63,6 +64,7 @@ type TelegramRelayRuleInput struct {
 }
 
 type TelegramRelayView struct {
+	OwnerID int64                     `json:"ownerId,omitempty"`
 	Rules   []model.TelegramRelayRule `json:"rules"`
 	Peers   []tguser.RelayPeer        `json:"peers"`
 	Status  TelegramRelayStatus       `json:"status"`
@@ -160,10 +162,16 @@ func (s *TelegramRelay) List(ctx context.Context) (TelegramRelayView, error) {
 		rules = append(rules, value.rule)
 	}
 	status := TelegramRelayStatus{Error: s.lastError, Warning: s.lastWarning}
+	owner := s.ownerID
 	s.mu.Unlock()
 	slices.SortFunc(rules, func(a, b model.TelegramRelayRule) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	result := TelegramRelayView{Rules: rules, Peers: s.transport.SavedRelayPeers(), Status: status, Account: s.transport.View()}
-	if !result.Account.HasSession {
+	if result.Account.HasSession {
+		result.OwnerID = owner
+		if result.OwnerID == 0 {
+			result.OwnerID = s.transport.RelayOwnerID()
+		}
+	} else {
 		result.Status.Warning = ""
 	}
 	result.Status.Connected = s.transport.RelayConnected()
@@ -242,20 +250,27 @@ func (s *TelegramRelay) Save(ctx context.Context, input TelegramRelayRuleInput) 
 		return model.TelegramRelayRule{}, fmt.Errorf("%w：最多保存100条转发规则", ErrTelegramRelayInput)
 	}
 	for id, other := range s.rules {
-		if id != rule.ID && other.rule.OwnerID == rule.OwnerID && other.rule.SourceID == rule.SourceID {
+		if id != rule.ID && other.rule.OwnerID == rule.OwnerID && other.rule.SourceID == rule.SourceID && other.rule.TargetID == rule.TargetID {
 			s.mu.Unlock()
-			return model.TelegramRelayRule{}, fmt.Errorf("%w：此频道已有转发规则，请编辑原规则", ErrTelegramRelayInput)
+			return model.TelegramRelayRule{}, fmt.Errorf("%w：此来源与目标已有转发规则，请编辑原规则", ErrTelegramRelayInput)
 		}
 	}
-	if relayHasCycle(s.rules, rule) {
+	sameEdge := exists && old.OwnerID == rule.OwnerID && old.SourceID == rule.SourceID && old.TargetID == rule.TargetID
+	depth := relayGraphDepth(s.rules, rule.OwnerID, &rule)
+	if depth < 0 {
 		s.mu.Unlock()
 		return model.TelegramRelayRule{}, fmt.Errorf("%w：来源与目标形成转发循环", ErrTelegramRelayInput)
+	}
+	// 旧库可能已有超长链，允许原地停用其中的规则以恢复监听。
+	if depth > maxRelayHops && !(sameEdge && !rule.Enabled) {
+		s.mu.Unlock()
+		return model.TelegramRelayRule{}, fmt.Errorf("%w：转发链路最多支持 %d 级", ErrTelegramRelayInput, maxRelayHops)
 	}
 	s.mu.Unlock()
 	now := time.Now().UTC()
 	rule.UpdatedAt = now
 	rule.StartedAt = now
-	if exists && previous.rule.OwnerID == rule.OwnerID && previous.rule.SourceID == rule.SourceID && previous.rule.TargetID == rule.TargetID {
+	if sameEdge {
 		rule.StartedAt = previous.rule.StartedAt
 	}
 	if rule.Name == "" {
@@ -267,32 +282,68 @@ func (s *TelegramRelay) Save(ctx context.Context, input TelegramRelayRuleInput) 
 	}
 	s.mu.Lock()
 	s.rules[rule.ID] = compiled
+	s.checkActiveGraphLocked()
 	s.mu.Unlock()
 	s.notify()
 	s.logs.Append("Telegram", rule.ID, "频道转发", "INFO", "已保存转发规则："+rule.Name)
 	return rule, nil
 }
 
-func relayHasCycle(rules map[string]compiledRelayRule, proposed model.TelegramRelayRule) bool {
-	visited := map[string]bool{}
-	for peer := proposed.TargetID; peer != ""; {
-		if peer == proposed.SourceID {
-			return true
-		}
-		if visited[peer] {
-			return false
-		}
-		visited[peer] = true
-		next := ""
-		for id, entry := range rules {
-			if id != proposed.ID && entry.rule.OwnerID == proposed.OwnerID && entry.rule.SourceID == peer {
-				next = entry.rule.TargetID
-				break
-			}
-		}
-		peer = next
+const maxRelayHops = 5
+const relayGraphWarning = "转发链路超过 5 级或存在循环，请停用或调整规则后再恢复"
+
+// 保存时替换旧边并检查全部规则（含暂停规则），运行时只检查启用规则。负值表示成环。
+func relayGraphDepth(rules map[string]compiledRelayRule, owner int64, proposed *model.TelegramRelayRule) int {
+	edges := make(map[string][]string)
+	if proposed != nil {
+		edges[proposed.SourceID] = []string{proposed.TargetID}
 	}
-	return false
+	for id, entry := range rules {
+		r := entry.rule
+		if r.OwnerID != owner || (proposed == nil && !r.Enabled) || (proposed != nil && id == proposed.ID) {
+			continue
+		}
+		edges[r.SourceID] = append(edges[r.SourceID], r.TargetID)
+	}
+	// -1 表示当前递归路径上的节点，其余值缓存该节点到最远目标的跳数。
+	depth := make(map[string]int)
+	var visit func(string) int
+	visit = func(peer string) int {
+		if n, ok := depth[peer]; ok {
+			return n
+		}
+		depth[peer] = -1
+		longest := 0
+		for _, target := range edges[peer] {
+			n := visit(target)
+			if n < 0 {
+				return -1
+			}
+			longest = max(longest, n+1)
+		}
+		depth[peer] = longest
+		return longest
+	}
+	longest := 0
+	for source := range edges {
+		n := visit(source)
+		if n < 0 {
+			return -1
+		}
+		longest = max(longest, n)
+	}
+	return longest
+}
+
+func (s *TelegramRelay) checkActiveGraphLocked() bool {
+	if depth := relayGraphDepth(s.rules, s.ownerID, nil); depth < 0 || depth > maxRelayHops {
+		s.lastWarning = relayGraphWarning
+		return false
+	}
+	if s.lastWarning == relayGraphWarning {
+		s.lastWarning = ""
+	}
+	return true
 }
 
 func (s *TelegramRelay) Delete(ctx context.Context, id string) error {
@@ -306,6 +357,7 @@ func (s *TelegramRelay) Delete(ctx context.Context, id string) error {
 	}
 	s.mu.Lock()
 	delete(s.rules, id)
+	s.checkActiveGraphLocked()
 	s.mu.Unlock()
 	s.notify()
 	s.logs.Append("Telegram", id, "频道转发", "INFO", "已删除转发规则及未发送消息")
@@ -315,13 +367,17 @@ func (s *TelegramRelay) Delete(ctx context.Context, id string) error {
 // Receive commits new resource identities and the outgoing card together. An
 // edited post only queues newly introduced links; ordinary text edits are inert.
 func (s *TelegramRelay) receive(ctx context.Context, ownerID int64, message *tg.Message) error {
+	s.mu.Lock()
+	if s.ownerID != ownerID {
+		s.lastWarning = ""
+	}
+	s.ownerID = ownerID
+	s.lastError = ""
+	if !s.checkActiveGraphLocked() {
+		s.mu.Unlock()
+		return nil
+	}
 	if message == nil {
-		s.mu.Lock()
-		if s.ownerID != ownerID {
-			s.lastWarning = ""
-		}
-		s.ownerID = ownerID
-		s.lastError = ""
 		s.mu.Unlock()
 		select {
 		case s.wakeSend <- struct{}{}:
@@ -331,43 +387,50 @@ func (s *TelegramRelay) receive(ctx context.Context, ownerID int64, message *tg.
 	}
 	peer, ok := message.PeerID.(*tg.PeerChannel)
 	if !ok {
+		s.mu.Unlock()
 		return nil
 	}
 	source := "channel:" + strconv.FormatInt(peer.ChannelID, 10)
-	s.mu.Lock()
-	if s.ownerID != ownerID {
-		s.lastWarning = ""
-	}
-	s.ownerID = ownerID
-	s.lastError = ""
-	var entry compiledRelayRule
-	for _, candidate := range s.rules {
+	var ids []string
+	var title string
+	for id, candidate := range s.rules {
 		if candidate.rule.OwnerID == ownerID && candidate.rule.SourceID == source {
-			entry = candidate
-			break
+			ids = append(ids, id)
+			title = candidate.rule.SourceTitle
 		}
 	}
 	s.mu.Unlock()
-	if entry.rule.ID == "" {
+	if len(ids) == 0 {
 		return nil
 	}
-	lock := s.ruleLock(entry.rule.ID)
-	lock.Lock()
-	defer lock.Unlock()
-	s.mu.Lock()
-	entry = s.rules[entry.rule.ID]
-	s.mu.Unlock()
-	rule := entry.rule
-	if !rule.Enabled || rule.OwnerID != ownerID || rule.SourceID != source || message.Date < int(rule.StartedAt.Unix()) {
-		return nil
-	}
-	resource, ok := tguser.RelayResource(message, tguser.Channel{ID: strconv.FormatInt(peer.ChannelID, 10), Title: rule.SourceTitle})
+	resource, ok := tguser.RelayResource(message, tguser.Channel{ID: strconv.FormatInt(peer.ChannelID, 10), Title: title})
 	if !ok {
 		return nil
 	}
 	text := resource.Text
 	for _, link := range resource.Links {
 		text += "\n" + link.URL
+	}
+	// 每次只持有一把规则锁；部分提交后重放时，已处理的规则按消息链接去重。
+	slices.Sort(ids)
+	for _, id := range ids {
+		if err := s.receiveRule(ctx, ownerID, source, id, message, resource, text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *TelegramRelay) receiveRule(ctx context.Context, ownerID int64, source, id string, message *tg.Message, resource tguser.ChannelResource, text string) error {
+	lock := s.ruleLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	s.mu.Lock()
+	entry := s.rules[id]
+	s.mu.Unlock()
+	rule := entry.rule
+	if !rule.Enabled || rule.OwnerID != ownerID || rule.SourceID != source || message.Date < int(rule.StartedAt.Unix()) {
+		return nil
 	}
 	if entry.include != nil && !entry.include.MatchString(text) || entry.exclude != nil && entry.exclude.MatchString(text) {
 		return nil
@@ -586,6 +649,15 @@ func (s *TelegramRelay) sendLoop(ctx context.Context) error {
 }
 
 func (s *TelegramRelay) sendDue(ctx context.Context, ownerID int64) error {
+	// 出队前固定本轮投递身份，避免慢发送期间已删除的旧任务被绑定到新目标。
+	s.mu.Lock()
+	expected := make(map[string]model.TelegramRelayRule, len(s.rules))
+	for id, entry := range s.rules {
+		if entry.rule.OwnerID == ownerID && entry.rule.Enabled {
+			expected[id] = entry.rule
+		}
+	}
+	s.mu.Unlock()
 	jobs, err := s.store.DueTelegramRelayJobs(ctx, ownerID, time.Now(), 100)
 	if err != nil {
 		return err
@@ -594,10 +666,8 @@ func (s *TelegramRelay) sendDue(ctx context.Context, ownerID int64) error {
 	group, ctx := errgroup.WithContext(ctx)
 	group.SetLimit(2)
 	for _, job := range jobs {
-		s.mu.Lock()
-		rule := s.rules[job.RuleID].rule
-		s.mu.Unlock()
-		if seen[rule.TargetID] {
+		rule, ok := expected[job.RuleID]
+		if !ok || seen[rule.TargetID] {
 			continue
 		}
 		seen[rule.TargetID] = true

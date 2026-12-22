@@ -5,11 +5,14 @@ import FloatingDialog from '../FloatingDialog.vue'
 import SettingSwitch from '../SettingSwitch.vue'
 import TelegramAvatar from '../TelegramAvatar.vue'
 import TelegramRelayPeerPicker from '../TelegramRelayPeerPicker.vue'
-import type { TelegramRelayInput, TelegramRelayPeer } from '../../types/telegramRelay'
+import type { TelegramRelayInput, TelegramRelayPeer, TelegramRelayRule } from '../../types/telegramRelay'
+import { matchesRelayOwner, relayRouteError } from '../../utils/telegramRelay'
 
 const props = defineProps<{
   token: string
   input: TelegramRelayInput
+  ownerId?: number
+  rules?: readonly TelegramRelayRule[]
   peers: ReadonlyMap<string, TelegramRelayPeer>
   loading: boolean
   busy: boolean
@@ -22,7 +25,29 @@ const delayValid = computed(() => {
   const seconds = Number(draft.value.delaySeconds ?? 0)
   return Number.isInteger(seconds) && seconds >= 0 && seconds <= 300
 })
-const canSave = computed(() => !!draft.value.sourceId && !!draft.value.targetId && draft.value.sourceId !== draft.value.targetId && !!draft.value.linkTypes.length && delayValid.value && !props.busy)
+const sourceCounts = computed(() => {
+  const counts = new Map<string, number>()
+  const ownerId = draft.value.ownerId || props.ownerId
+  for (const rule of props.rules ?? []) {
+    if (matchesRelayOwner(rule, ownerId)) counts.set(rule.sourceId, (counts.get(rule.sourceId) ?? 0) + 1)
+  }
+  return counts
+})
+const routeError = computed(() => relayRouteError(props.rules ?? [], draft.value, props.ownerId))
+const canSave = computed(() => !!draft.value.sourceId && !!draft.value.targetId && !routeError.value && !!draft.value.linkTypes.length && delayValid.value && !props.busy && !props.loading)
+let automaticName = ''
+
+// 按完整码点截取，同时为输入框长度及服务端 UTF-8 字节限制留出余量。
+function limitAutomaticName(title: string) {
+  const encoder = new TextEncoder()
+  let name = '', bytes = 0
+  for (const char of title) {
+    bytes += encoder.encode(char).length
+    if (bytes > 200 || name.length + char.length > 80) break
+    name += char
+  }
+  return name
+}
 
 function choose(peer: TelegramRelayPeer, selectionToken: string) {
   if (!picker.value) return
@@ -31,11 +56,17 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
     draft.value.sourceId = peer.id
     draft.value.sourceTitle = peer.title
     draft.value.sourceSelectionToken = selectionToken
-    if (!draft.value.name) draft.value.name = peer.title
   } else {
     draft.value.targetId = peer.id
     draft.value.targetTitle = peer.title
     draft.value.targetSelectionToken = selectionToken
+  }
+  const rule = draft.value
+  if (!rule.id && rule.sourceId && (!rule.name.trim() || rule.name === automaticName)) {
+    const title = sourceCounts.value.has(rule.sourceId) && rule.targetId
+      ? `${rule.sourceTitle} → ${rule.targetTitle}` : rule.sourceTitle
+    automaticName = limitAutomaticName(title)
+    rule.name = automaticName
   }
   picker.value = undefined
   emit('change')
@@ -45,7 +76,7 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
 <template>
   <FloatingDialog :title="draft.id ? '编辑转发规则' : '添加转发规则'" close-label="关闭规则编辑" :close-disabled="busy" class="relay-editor" @close="emit('close')">
     <form id="relay-rule-form" class="relay-form" :inert="busy" :aria-busy="busy" @submit.prevent="canSave && emit('save', draft)">
-      <label>规则名称<input v-model="draft.name" maxlength="100" placeholder="选择来源后自动填写" /></label>
+      <label>规则名称<input v-model="draft.name" maxlength="100" placeholder="选择来源后自动填写" @input="automaticName = ''" /></label>
       <div class="relay-pair">
         <div>
           <span>来源频道</span>
@@ -64,6 +95,7 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
           </button>
         </div>
       </div>
+      <p v-if="routeError" role="alert" class="relay-error">{{ routeError }}</p>
       <fieldset class="relay-types">
         <legend>识别链接</legend>
         <label><input v-model="draft.linkTypes" type="checkbox" value="115" />115 分享</label>
@@ -80,7 +112,6 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
         <label>排除条件<input v-model="draft.excludePattern" maxlength="1000" spellcheck="false" placeholder="正则表达式，匹配后不转发" /></label>
       </details>
       <SettingSwitch v-model="draft.enabled" label="启用这条规则" :disabled="loading || busy" />
-      <p v-if="draft.sourceId && draft.sourceId === draft.targetId" role="alert" class="relay-error">来源和目标不能是同一个频道。</p>
       <p v-if="!draft.linkTypes.length" role="alert" class="relay-error">至少选择一种链接。</p>
       <p v-if="error" role="alert" class="relay-error">{{ error }}</p>
       <p class="relay-help">消息投递不代表目标机器人已下载或转存成功。不会主动发送测试消息。</p>
@@ -92,7 +123,8 @@ function choose(peer: TelegramRelayPeer, selectionToken: string) {
       </div>
     </template>
   </FloatingDialog>
-  <TelegramRelayPeerPicker v-if="picker" :token="token" :role="picker" :excluded-id="picker === 'source' ? draft.targetId : draft.sourceId" @close="picker = undefined" @select="choose" />
+  <TelegramRelayPeerPicker v-if="picker" :token="token" :role="picker" :source-counts="sourceCounts"
+    :excluded-id="picker === 'source' ? draft.targetId : draft.sourceId" @close="picker = undefined" @select="choose" />
 </template>
 
 <style scoped src="./relayControls.css" />

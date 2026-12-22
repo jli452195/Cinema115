@@ -35,6 +35,8 @@ type RelayPhoto struct {
 
 type relayConnection struct {
 	client      *telegram.Client
+	manager     *updates.Manager
+	state       *relayState
 	ctx         context.Context
 	cancel      context.CancelFunc
 	ready, done chan struct{}
@@ -230,6 +232,8 @@ func (c *Client) RunRelay(ctx context.Context, store RelayStateStore, handle fun
 		}
 		c.mu.Lock()
 		connection.client = client
+		connection.manager = manager
+		connection.state = state
 		c.mu.Unlock()
 		return manager.Run(ctx, relayUpdatesAPI{Client: client.API(), state: state, handle: handle}, owner, updates.AuthOptions{OnStart: func(ctx context.Context) {
 			c.mu.Lock()
@@ -263,6 +267,27 @@ func (c *Client) RunRelay(ctx context.Context, store RelayStateStore, handle fun
 		return failed
 	}
 	return relayPublicError(err)
+}
+
+// 发送回执和实时推送走同一个频道同步器。短回执缺少正文和禁止转发标志，
+// 只提示同步器补拉该频道的差异，不能用发送前的文本伪造一条可转发消息。
+func (conn *relayConnection) handleSent(peer tg.InputPeerClass, result tg.UpdatesClass) {
+	if conn == nil || conn.manager == nil || result == nil || conn.ctx.Err() != nil {
+		return
+	}
+	if sent, ok := result.(*tg.UpdateShortSentMessage); ok {
+		channel, ok := peer.(*tg.InputPeerChannel)
+		if !ok {
+			return
+		}
+		result = &tg.UpdateShort{Date: sent.Date, Update: &tg.UpdateChannelTooLong{ChannelID: channel.ChannelID}}
+	}
+	// 投递已经成功。同步队列阻塞或出错时由连接重启补差，不能重发卡片。
+	ctx, cancel := context.WithTimeout(conn.ctx, 5*time.Second)
+	defer cancel()
+	if err := conn.manager.Handle(ctx, conn.state.filter(result)); err != nil && conn.ctx.Err() == nil {
+		conn.state.fail(err)
+	}
 }
 
 func (c *Client) RelaySend(ctx context.Context, ownerID int64, targetID string, payload RelayPayload, randomID int64) error {
@@ -308,8 +333,9 @@ func (c *Client) RelaySend(ctx context.Context, ownerID int64, targetID string, 
 			return ErrLogin
 		}
 		if photo := payload.Photo; photo != nil && photo.ID != 0 && len(utf16.Encode([]rune(payload.Text))) <= 1024 {
-			_, err := client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{Peer: peer, Media: &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference}}, Message: payload.Text, RandomID: randomID})
+			result, err := client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{Peer: peer, Media: &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference}}, Message: payload.Text, RandomID: randomID})
 			if err == nil {
+				connection.handleSent(peer, result)
 				return nil
 			}
 			// Expired original thumbnails are optional. A rejected media send did
@@ -318,7 +344,10 @@ func (c *Client) RelaySend(ctx context.Context, ownerID int64, targetID string, 
 				return err
 			}
 		}
-		_, err := client.API().MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{Peer: peer, Message: payload.Text, RandomID: randomID, NoWebpage: true})
+		result, err := client.API().MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{Peer: peer, Message: payload.Text, RandomID: randomID, NoWebpage: true})
+		if err == nil {
+			connection.handleSent(peer, result)
+		}
 		return err
 	}
 	// A queued card must never borrow a replacement login's connection after

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,7 +34,14 @@ type relayTransportFake struct {
 	sent         chan struct{}
 }
 
-func (f *relayTransportFake) View() tguser.View                 { return tguser.View{HasSession: true} }
+func (f *relayTransportFake) View() tguser.View {
+	return tguser.View{HasSession: f.RelayOwnerID() != 0}
+}
+func (f *relayTransportFake) RelayOwnerID() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.owner
+}
 func (*relayTransportFake) SavedRelayPeers() []tguser.RelayPeer { return nil }
 func (f *relayTransportFake) ListRelayPeers(context.Context, string) (tguser.RelayPeerPage, error) {
 	return tguser.RelayPeerPage{}, nil
@@ -270,8 +278,8 @@ func TestTelegramRelayValidationFilteringAndOwnerIsolation(t *testing.T) {
 	input.ExcludePattern = "广告"
 	input.LinkTypes = []string{"115"}
 	rule := saveRelayRule(t, s, input)
-	if _, err := s.Save(ctx, relayRuleInput("channel:100", "user:201")); !errors.Is(err, ErrTelegramRelayInput) {
-		t.Fatal("duplicate source accepted", err)
+	if _, err := s.Save(ctx, relayRuleInput("channel:100", "channel:200")); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "此来源与目标已有转发规则") {
+		t.Fatal("未拦截重复来源和目标", err)
 	}
 	if _, err := s.Save(ctx, relayRuleInput("channel:200", "channel:100")); !errors.Is(err, ErrTelegramRelayInput) {
 		t.Fatal("relay cycle accepted", err)
@@ -281,7 +289,7 @@ func TestTelegramRelayValidationFilteringAndOwnerIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, variant := range []string{"owner", "old", "protected", "outgoing", "other-channel"} {
+	for _, variant := range []string{"owner", "old", "protected", "other-channel"} {
 		m := relayMessage(2, "影片 1080p https://115.com/s/abc123")
 		owner := int64(42)
 		switch variant {
@@ -291,8 +299,6 @@ func TestTelegramRelayValidationFilteringAndOwnerIsolation(t *testing.T) {
 			m.Date = int(rule.StartedAt.Unix()) - 1
 		case "protected":
 			m.Noforwards = true
-		case "outgoing":
-			m.Out = true
 		case "other-channel":
 			m.PeerID = &tg.PeerChannel{ChannelID: 999}
 		}
@@ -311,6 +317,221 @@ func TestTelegramRelayValidationFilteringAndOwnerIsolation(t *testing.T) {
 	}
 	if len(relayRecords(t, s, rule.ID)) != 1 {
 		t.Fatal("matching message missing")
+	}
+}
+
+func TestTelegramRelayFanOutAndReplay(t *testing.T) {
+	s, db, f := relayFixture(t)
+	ctx := context.Background()
+	first := relayRuleInput("channel:100", "user:201")
+	first.IncludePattern, first.LinkTypes = "动漫", []string{"115"}
+	a := saveRelayRule(t, s, first)
+	second := relayRuleInput("channel:100", "user:202")
+	second.IncludePattern, second.LinkTypes, second.DelaySeconds = "蓝光", []string{"ed2k"}, 60
+	b := saveRelayRule(t, s, second)
+	paused := relayRuleInput("channel:100", "user:203")
+	paused.Enabled = false
+	c := saveRelayRule(t, s, paused)
+	const links = "https://115.com/s/abc123\ned2k://|file|A.mkv|123|0123456789ABCDEF0123456789ABCDEF|/"
+	m := relayMessage(5, "动漫 蓝光\n"+links)
+	m.Out = true
+	if _, err := db.inspect.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON telegram_relay_jobs
+ WHEN (SELECT count(*) FROM telegram_relay_jobs)=1 BEGIN SELECT RAISE(ABORT,'second'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.receive(ctx, 42, m); err == nil {
+		t.Fatal("第二条规则持久化失败未上报")
+	}
+	committed := append(relayRecords(t, s, a.ID), relayRecords(t, s, b.ID)...)
+	if len(committed) != 1 {
+		t.Fatal("第一条已提交的投递应保留", committed)
+	}
+	if _, err := db.inspect.Exec("DROP TRIGGER fail_second"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.receive(ctx, 42, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aa, bb := relayRecords(t, s, a.ID), relayRecords(t, s, b.ID)
+	if len(aa) != 1 || len(bb) != 1 || len(relayRecords(t, s, c.ID)) != 0 {
+		t.Fatal("扇出重放或暂停隔离异常", aa, bb)
+	}
+	if !strings.Contains(aa[0].Payload, "115cdn.com") || strings.Contains(aa[0].Payload, "ed2k://") ||
+		!strings.Contains(bb[0].Payload, "ed2k://") || strings.Contains(bb[0].Payload, "115cdn.com") ||
+		bb[0].Due.Sub(aa[0].Due) < 55*time.Second {
+		t.Fatal("链接类型或延迟未按规则隔离", aa, bb)
+	}
+	if err := s.sendDue(ctx, 42); err != nil || len(f.deliveries) != 1 || f.deliveries[0].target != first.TargetID {
+		t.Fatal("立即投递目标错误", err, f.deliveries)
+	}
+	if _, err := db.inspect.Exec("UPDATE telegram_relay_jobs SET due=0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sendDue(ctx, 42); err != nil || len(f.deliveries) != 2 || f.deliveries[1].target != second.TargetID {
+		t.Fatal("延迟投递目标错误", err, f.deliveries)
+	}
+	if err := s.receive(ctx, 42, relayMessage(6, "动漫\n"+links)); err != nil ||
+		len(relayRecords(t, s, a.ID)) != 1 || len(relayRecords(t, s, b.ID)) != 0 {
+		t.Fatal("关键词筛选未独立生效", err)
+	}
+}
+
+func TestTelegramRelayGraphBranchesAndDepth(t *testing.T) {
+	s, _, f := relayFixture(t)
+	ctx := context.Background()
+	saveRelayRule(t, s, relayRuleInput("A", "B"))
+	branch := relayRuleInput("A", "C")
+	branch.Enabled = false
+	saveRelayRule(t, s, branch)
+	saveRelayRule(t, s, relayRuleInput("C", "D"))
+	if _, err := s.Save(ctx, relayRuleInput("D", "A")); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "形成转发循环") {
+		t.Fatal("未检测到暂停分支上的环", err)
+	}
+	saveRelayRule(t, s, relayRuleInput("B", "D"))
+	saveRelayRule(t, s, relayRuleInput("D", "E"))
+	saveRelayRule(t, s, relayRuleInput("E", "F"))
+	last := saveRelayRule(t, s, relayRuleInput("F", "G"))
+	for _, edge := range [][2]string{{"G", "H"}, {"Z", "A"}} {
+		if _, err := s.Save(ctx, relayRuleInput(edge[0], edge[1])); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "最多支持 5 级") {
+			t.Fatal("未阻止第六跳", edge, err)
+		}
+	}
+	edit := relayRuleInput("G", "F")
+	edit.ID = last.ID
+	saveRelayRule(t, s, edit)
+	f.owner = 43
+	saveRelayRule(t, s, relayRuleInput("D", "A"))
+}
+
+func TestTelegramRelayLegacyGraphGuard(t *testing.T) {
+	_, db, f := relayFixture(t)
+	ctx := context.Background()
+	// 绕过新建规则的限制，模拟升级前已保存的六跳链。
+	now := time.Now().UTC().Add(-time.Hour)
+	for i := 0; i < 6; i++ {
+		rule := model.TelegramRelayRule{
+			ID: strconv.Itoa(i), Name: "历史规则", OwnerID: 42, Enabled: true,
+			SourceID: "channel:" + strconv.Itoa(100+i), TargetID: "channel:" + strconv.Itoa(101+i),
+			LinkTypes: []string{"115"}, StartedAt: now, UpdatedAt: now,
+		}
+		if err := db.SaveTelegramRelayRule(ctx, rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := NewTelegramRelay(ctx, db, f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := relayMessage(1, "动漫 https://115.com/s/abc123")
+	if err := s.receive(ctx, 42, m); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := s.List(ctx); err != nil || !strings.Contains(view.Status.Warning, "超过 5 级") || len(relayRecords(t, s, "0")) != 0 {
+		t.Fatal("旧链未被拦截或缺少提示", view, err)
+	}
+	edit := relayRuleInput("channel:105", "channel:100")
+	edit.ID, edit.Name, edit.Enabled = "5", "历史规则", false
+	edit.LinkTypes = []string{"115"}
+	if _, err := s.Save(ctx, edit); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "循环") {
+		t.Fatal("停用时修改目标绕过判环", err)
+	}
+	edit.TargetID = "channel:107"
+	if _, err := s.Save(ctx, edit); !errors.Is(err, ErrTelegramRelayInput) {
+		t.Fatal("更改目标不应豁免深度校验", err)
+	}
+	edit.TargetID = "channel:106"
+	saveRelayRule(t, s, edit)
+	if view, err := s.List(ctx); err != nil || view.Status.Warning != "" {
+		t.Fatal("停用修复后仍残留告警", view, err)
+	}
+	if err := s.receive(ctx, 42, m); err != nil || len(relayRecords(t, s, "0")) != 1 {
+		t.Fatal("修复到五跳后未恢复入队", err)
+	}
+	edit.Enabled = true
+	if _, err := s.Save(ctx, edit); !errors.Is(err, ErrTelegramRelayInput) {
+		t.Fatal("超长链不应允许恢复", err)
+	}
+	// 旧库中的环即使原地停用也不能绕过保存校验。
+	last, err := db.GetTelegramRelayRule(ctx, edit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last.Enabled, last.TargetID = true, "channel:100"
+	if err := db.SaveTelegramRelayRule(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewTelegramRelay(ctx, db, f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ID++
+	if err := s.receive(ctx, 42, m); err != nil || len(relayRecords(t, s, "0")) != 1 || s.lastWarning == "" {
+		t.Fatal("运行时未阻断历史环路", err)
+	}
+	edit.Enabled, edit.TargetID = false, last.TargetID
+	if _, err := s.Save(ctx, edit); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "循环") {
+		t.Fatal("停用豁免不应跳过环路校验", err)
+	}
+}
+
+func TestTelegramRelayListOwnerIsolation(t *testing.T) {
+	s, _, f := relayFixture(t)
+	ctx := context.Background()
+	check := func(owner int64, count int) {
+		t.Helper()
+		view, err := s.List(ctx)
+		if err != nil || view.OwnerID != owner || len(view.Rules) != count {
+			t.Fatalf("当前账号应为 %d 且保留 %d 条规则，实际 %+v，错误 %v", owner, count, view, err)
+		}
+	}
+	check(42, 0)
+	saveRelayRule(t, s, relayRuleInput("channel:100", "channel:200"))
+	saveRelayRule(t, s, relayRuleInput("channel:200", "channel:300"))
+	f.owner = 43
+	check(43, 2)
+	saveRelayRule(t, s, relayRuleInput("channel:100", "channel:200"))
+	saveRelayRule(t, s, relayRuleInput("channel:300", "channel:100"))
+	if _, err := s.Save(ctx, relayRuleInput("channel:200", "channel:300")); !errors.Is(err, ErrTelegramRelayInput) || !strings.Contains(err.Error(), "循环") {
+		t.Fatal("当前账号未独立判环", err)
+	}
+	if err := s.receive(ctx, 42, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(42, 4)
+	f.owner = 0
+	check(0, 4)
+}
+
+func TestTelegramRelayChainDelivery(t *testing.T) {
+	s, _, f := relayFixture(t)
+	ctx := context.Background()
+	saveRelayRule(t, s, relayRuleInput("channel:100", "channel:200"))
+	saveRelayRule(t, s, relayRuleInput("channel:200", "user:300"))
+	f.send = func(ctx context.Context, target string) error {
+		if target != "channel:200" {
+			return nil
+		}
+		// 模拟发送回执和实时推送先后到达，第二跳应仅入队一次。
+		m := relayMessage(88, f.deliveries[0].payload.Text)
+		m.PeerID, m.Out = &tg.PeerChannel{ChannelID: 200}, true
+		if err := s.receive(ctx, 42, m); err != nil {
+			return err
+		}
+		return s.receive(ctx, 42, m)
+	}
+	if err := s.receive(ctx, 42, relayMessage(7, "动漫 https://115.com/s/abc123")); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := s.sendDue(ctx, 42); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.deliveries) != 2 || f.deliveries[0].target != "channel:200" || f.deliveries[1].target != "user:300" ||
+		!strings.Contains(f.deliveries[1].payload.Text, "115cdn.com/s/abc123") {
+		t.Fatal("链式投递遗漏或重复", f.deliveries)
 	}
 }
 
@@ -403,6 +624,58 @@ func TestTelegramRelayRetriesUseStableRandomIDs(t *testing.T) {
 	}
 	if len(relayRecords(t, restarted, rule.ID)) != 0 {
 		t.Fatal("completed retry retained unnecessary history")
+	}
+}
+
+func TestTelegramRelaySendDueKeepsOriginalRuleSnapshot(t *testing.T) {
+	s, _, f := relayFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var edit TelegramRelayRuleInput
+	for i := 0; i < 4; i++ {
+		edit = relayRuleInput("channel:"+strconv.Itoa(100+i), "user:"+strconv.Itoa(200+i))
+		edit.ID = saveRelayRule(t, s, edit).ID
+		m := relayMessage(i+1, "动漫 https://115.com/s/abc123")
+		m.PeerID = &tg.PeerChannel{ChannelID: int64(100 + i)}
+		if err := s.receive(ctx, 42, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 前两个发送占满并发槽，第三个等待调度，此时第四条旧任务已出库但尚未分派。
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	f.send = func(ctx context.Context, target string) error {
+		if target == "user:200" || target == "user:201" {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.sendDue(ctx, 42) }()
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("未进入慢发送窗口")
+		}
+	}
+	edit.TargetID = "user:999"
+	saveRelayRule(t, s, edit)
+	close(release)
+	if err := <-done; err != nil || ctx.Err() != nil {
+		t.Fatal("投递异常", err, ctx.Err())
+	}
+	if len(f.deliveries) != 3 || len(relayRecords(t, s, edit.ID)) != 0 {
+		t.Fatal("旧卡片被重新投递或仍残留在队列", f.deliveries)
+	}
+	for _, sent := range f.deliveries {
+		if sent.target == "user:203" || sent.target == edit.TargetID {
+			t.Fatal("已删除的旧卡片仍被投递", sent)
+		}
 	}
 }
 

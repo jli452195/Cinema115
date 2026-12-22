@@ -28,9 +28,39 @@ func TestRelayResourceExpandsSupportedLinksWithoutNetwork(t *testing.T) {
 	if err != nil || len(cards) != 1 || !strings.Contains(cards[0], relayTestED2K) || strings.Contains(cards[0], resource.SourceURL) || strings.Contains(cards[0], "来源：") || strings.Contains(cards[0], "attacker") || strings.Contains(cards[0], "do-not-execute") {
 		t.Fatal("card lost links or leaked unsupported markup", cards, err)
 	}
-	for _, blocked := range []*tg.Message{nil, {Message: message.Message, Entities: message.Entities, Out: true}, {Message: message.Message, Entities: message.Entities, Noforwards: true}} {
+	message.Out = true
+	if own, ok := RelayResource(message, Channel{ID: "123"}); !ok || len(own.Links) != 2 {
+		t.Fatal("自建频道发帖未能提取资源")
+	}
+	for _, blocked := range []*tg.Message{nil, {Message: message.Message, Entities: message.Entities, Noforwards: true, Out: true}, {Message: message.Message, Entities: message.Entities, Noforwards: true}} {
 		if _, ok := RelayResource(blocked, Channel{ID: "123"}); ok {
-			t.Fatal("relayed protected or outgoing message")
+			t.Fatal("错误转发了受保护的消息")
+		}
+	}
+}
+
+func TestRelayCardsKeepSingleHeadingAcrossHops(t *testing.T) {
+	const body = "新番推荐\n请查看资源链接："
+	const url = "https://115cdn.com/s/abc123"
+	for _, input := range []string{body + "\n" + url, body + "\r\n资源链接：\r\n  资源链接:  \r\n" + url, "资源链接：\n" + url} {
+		text := input
+		for range 2 {
+			resource, ok := RelayResource(&tg.Message{ID: 1, Out: true, Message: text}, Channel{ID: "100"})
+			if !ok {
+				t.Fatal("链式卡片无法解析", text)
+			}
+			cards, err := RelayCardText(resource, resource.Links)
+			if err != nil || len(cards) != 1 {
+				t.Fatal("卡片生成失败", err, cards)
+			}
+			text = cards[0]
+			want := "资源链接：\n" + url
+			if strings.HasPrefix(input, body) {
+				want = body + "\n\n" + want
+			}
+			if text != want {
+				t.Fatalf("卡片标题重复或正文被改写，得到 %q，预期 %q", text, want)
+			}
 		}
 	}
 }

@@ -6,7 +6,7 @@ import TelegramAvatar from './TelegramAvatar.vue'
 import { telegramRelayRequest } from '../lib/telegram-relay-api'
 import type { TelegramRelayPeer, TelegramRelayPeerPage } from '../types/telegramRelay'
 
-const props = defineProps<{ token: string; role: 'source' | 'target'; excludedId?: string }>()
+const props = defineProps<{ token: string; role: 'source' | 'target'; excludedId?: string; sourceCounts?: ReadonlyMap<string, number> }>()
 const emit = defineEmits<{ close: []; select: [peer: TelegramRelayPeer, selectionToken: string] }>()
 const peers = ref<TelegramRelayPeer[]>([]), selectionTokens = ref(new Map<string, string>()), cursor = ref(''), query = ref(''), error = ref(''), loading = ref(false)
 const lifecycle = new AbortController()
@@ -31,9 +31,11 @@ onBeforeUnmount(() => lifecycle.abort())
 
 <template>
   <FloatingDialog :title="role === 'source' ? '选择来源频道' : '选择转发目标'" close-label="关闭会话选择" size="config" class="relay-peer-picker" @close="emit('close')">
-    <template #header><p class="rp-help">{{ role === 'source' ? '选择当前 Telegram 账号已加入的一个频道。' : '选择机器人、可发言的群组或可发布消息的频道。' }}</p><label class="rp-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选已加载的会话" placeholder="搜索已加载的名称或用户名" /></label></template>
+    <template #header><p class="rp-help">{{ role === 'source' ? '已配置的来源频道可继续添加其他转发目标。' : '选择机器人、可发言的群组或可发布消息的频道。' }}</p><label class="rp-filter"><IconSearch :size="17" aria-hidden="true" /><input v-model="query" type="search" aria-label="筛选已加载的会话" placeholder="搜索已加载的名称或用户名" /></label></template>
     <p v-if="error" role="alert" class="rp-error">{{ error }}<button type="button" :disabled="loading" @click="load(true)">重新读取</button></p>
-    <div class="rp-options"><button v-for="peer in available" :key="peer.id" type="button" class="rp-option" :disabled="!selectionTokens.get(peer.id)" @click="emit('select', peer, selectionTokens.get(peer.id) || '')"><TelegramAvatar :token="token" :peer-id="peer.id" :avatar-id="peer.avatarId" class="rp-icon"><IconBroadcast v-if="peer.kind === 'channel'" :size="19" aria-hidden="true" /><IconRobot v-else-if="peer.kind === 'bot'" :size="19" aria-hidden="true" /><IconUsers v-else :size="19" aria-hidden="true" /></TelegramAvatar><span><strong>{{ peer.title }}</strong><small>{{ kinds[peer.kind] }}<template v-if="peer.username"> · @{{ peer.username }}</template></small></span></button></div>
+    <div class="rp-options"><button v-for="peer in available" :key="peer.id" type="button" class="rp-option" :disabled="!selectionTokens.get(peer.id)" @click="emit('select', peer, selectionTokens.get(peer.id) || '')"><TelegramAvatar :token="token" :peer-id="peer.id" :avatar-id="peer.avatarId" class="rp-icon"><IconBroadcast v-if="peer.kind === 'channel'" :size="19" aria-hidden="true" /><IconRobot v-else-if="peer.kind === 'bot'" :size="19" aria-hidden="true" /><IconUsers v-else :size="19" aria-hidden="true" /></TelegramAvatar><span><strong>{{ peer.title }}</strong><small>{{ kinds[peer.kind] }}<template v-if="peer.username"> · @{{ peer.username }}</template>
+        <span v-if="role === 'source' && sourceCounts?.has(peer.id)" class="ml-2 inline-block">已有 {{ sourceCounts.get(peer.id) }} 条规则</span>
+      </small></span></button></div>
     <p v-if="loading" role="status" class="rp-empty">正在读取 Telegram 会话…</p><p v-else-if="!available.length && !error" class="rp-empty">{{ query ? '已加载的会话中没有匹配项' : cursor ? '本页没有可选项，可继续加载' : '没有符合条件的会话，请先在 Telegram 中加入频道或打开目标聊天' }}</p>
     <button v-if="cursor" type="button" class="rp-more" :disabled="loading" @click="load()">加载更多会话</button>
   </FloatingDialog>

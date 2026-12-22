@@ -68,6 +68,7 @@ type relayFakeTransport struct {
 	list       func(*tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error)
 	dialogs    func([]tg.InputDialogPeerClass) (*tg.MessagesPeerDialogs, error)
 	send       func(bin.Encoder) error
+	receipt    func(bin.Encoder) tg.UpdatesClass
 	difference func(*tg.UpdatesGetChannelDifferenceRequest) (tg.UpdatesChannelDifferenceClass, error)
 }
 
@@ -138,6 +139,9 @@ func relayClient(t *testing.T) (*Client, *relayFakeTransport) {
 						}
 					}
 					out.(*tg.UpdatesBox).Updates = &tg.Updates{}
+					if f.receipt != nil {
+						out.(*tg.UpdatesBox).Updates = f.receipt(in)
+					}
 				case *tg.AuthLogOutRequest:
 				default:
 					return fmt.Errorf("unexpected request %T", request)
@@ -270,6 +274,18 @@ func seedRelay(c *Client) *relayMemoryState {
 	peers := relayDialogPeers(dialogs.Dialogs, dialogs.Chats, dialogs.Users)
 	c.relayPeers = relaySettings{OwnerID: 42, Peers: peers}
 	return &relayMemoryState{states: make(map[string]string), rules: []model.TelegramRelayRule{{ID: "rule", OwnerID: 42, SourceID: "channel:100", TargetID: "user:300", Enabled: true}}}
+}
+
+func TestRelayOwnerIDUsesSavedThenVerifiedAccount(t *testing.T) {
+	c, _ := relayClient(t)
+	seedRelay(c)
+	if got := c.RelayOwnerID(); got != 42 {
+		t.Fatal("未读取已保存的频道账号", got)
+	}
+	c.userID = 43
+	if got := c.RelayOwnerID(); got != 43 {
+		t.Fatal("未优先读取当前已验证账号", got)
+	}
 }
 
 func TestRelaySharedConnectionDoesNotHoldGateAndLogoutJoins(t *testing.T) {
@@ -467,6 +483,95 @@ func TestRelaySendKeepsRandomIDWithoutOriginalButtons(t *testing.T) {
 	}
 	if err := relayPublicError(context.DeadlineExceeded); !errors.As(err, &operation) || operation.Code != "timeout" {
 		t.Fatal("ambiguous timeout not recognized", err)
+	}
+}
+
+func TestRelaySendUpdatesReachWatchedChannel(t *testing.T) {
+	for _, mode := range []string{"text", "photo", "short", "handler-error"} {
+		t.Run(mode, func(t *testing.T) {
+			c, f := relayClient(t)
+			store := seedRelay(c)
+			store.rules[0].TargetID = "channel:200"
+			store.rules = append(store.rules, model.TelegramRelayRule{ID: "downstream", OwnerID: 42, SourceID: "channel:200", TargetID: "user:300", Enabled: true})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			initial := make(chan struct{})
+			delivered := make(chan *tg.Message, 2)
+			done := make(chan error, 1)
+			message := &tg.Message{ID: 7, Out: true, PeerID: &tg.PeerChannel{ChannelID: 200}, Date: int(time.Now().Unix()), Message: "自建频道 https://115.com/s/abc123"}
+			var differences atomic.Int32
+			f.difference = func(r *tg.UpdatesGetChannelDifferenceRequest) (tg.UpdatesChannelDifferenceClass, error) {
+				if r.Channel.(*tg.InputChannel).ChannelID == 200 {
+					if differences.Add(1) == 1 {
+						close(initial)
+					} else if mode == "short" && r.Pts == 30 {
+						return &tg.UpdatesChannelDifference{Final: true, Pts: 31, NewMessages: []tg.MessageClass{message}}, nil
+					}
+				}
+				return &tg.UpdatesChannelDifferenceEmpty{Final: true, Pts: r.Pts}, nil
+			}
+			var sent atomic.Int32
+			f.receipt = func(in bin.Encoder) tg.UpdatesClass {
+				sent.Add(1)
+				if _, photo := in.(*tg.MessagesSendMediaRequest); photo != (mode == "photo") {
+					t.Errorf("发送类型错误 %T", in)
+				}
+				if mode == "short" {
+					return &tg.UpdateShortSentMessage{Out: true, ID: 7, Date: message.Date, Pts: 31, PtsCount: 1}
+				}
+				return &tg.Updates{Date: message.Date, Updates: []tg.UpdateClass{
+					&tg.UpdateNewChannelMessage{Message: message, Pts: 31, PtsCount: 1},
+				}}
+			}
+			handlerErr := errors.New("下游入队失败")
+			go func() {
+				done <- c.RunRelay(ctx, store, func(ctx context.Context, owner int64, m *tg.Message) error {
+					if m == nil {
+						return nil
+					}
+					if mode == "handler-error" {
+						return handlerErr
+					}
+					select {
+					case delivered <- m:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}, nil)
+			}()
+			select {
+			case <-initial:
+			case <-ctx.Done():
+				t.Fatal("监听未启动")
+			}
+			payload := RelayPayload{Text: message.Message}
+			if mode == "photo" {
+				payload.Photo = &RelayPhoto{ID: 111}
+			}
+			if err := c.RelaySend(ctx, 42, "channel:200", payload, 123); err != nil || sent.Load() != 1 {
+				t.Fatal("已成功的发送被判为失败或重放", err, sent.Load())
+			}
+			if mode == "handler-error" {
+				if err := <-done; !errors.Is(err, handlerErr) {
+					t.Fatal("下游错误未交由连接处理", err)
+				}
+				return
+			}
+			select {
+			case m := <-delivered:
+				if m.ID != 7 || !m.Out || m.Message != message.Message || m.PeerID.(*tg.PeerChannel).ChannelID != 200 {
+					t.Fatal("回执未按实际消息路由", m)
+				}
+			case <-ctx.Done():
+				t.Fatal("下游未收到消息")
+			}
+			cancel()
+			<-done
+			if len(delivered) != 0 {
+				t.Fatal("重复处理发送回执")
+			}
+		})
 	}
 }
 

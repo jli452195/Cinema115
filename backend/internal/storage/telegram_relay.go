@@ -13,16 +13,21 @@ import (
 	"strm115/backend/internal/model"
 )
 
-// InitTelegramRelay is installed once by the Telegram relay service, without
-// changing any search, Bot, download or STRM persistence.
-func (s *Store) InitTelegramRelay(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
-CREATE TABLE IF NOT EXISTS telegram_relay_rules (
+const relayRuleColumns = `(
  id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, source_id TEXT NOT NULL,
  target_id TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
  updated_at INTEGER NOT NULL, record TEXT NOT NULL,
- UNIQUE(owner_id,source_id)
-);
+ UNIQUE(owner_id,source_id,target_id)
+)`
+
+func (s *Store) InitTelegramRelay(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS telegram_relay_rules `+relayRuleColumns+`;
 CREATE TABLE IF NOT EXISTS telegram_relay_state (
  owner_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
  PRIMARY KEY(owner_id,key)
@@ -38,12 +43,56 @@ CREATE TABLE IF NOT EXISTS telegram_relay_jobs (
  UNIQUE(rule_id,message_id,fingerprint)
 );
 CREATE INDEX IF NOT EXISTS telegram_relay_jobs_due ON telegram_relay_jobs(status,due,id);
-CREATE INDEX IF NOT EXISTS telegram_relay_jobs_rule ON telegram_relay_jobs(rule_id,id DESC);
-DELETE FROM telegram_relay_jobs WHERE status<>'pending';`)
+CREATE INDEX IF NOT EXISTS telegram_relay_jobs_rule ON telegram_relay_jobs(rule_id,id DESC);`)
 	if err != nil {
 		return fmt.Errorf("初始化 Telegram 转发存储: %w", err)
 	}
+	var ddl string
+	if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='telegram_relay_rules'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("读取 Telegram 转发规则表结构: %w", err)
+	}
+	if strings.Contains(strings.Join(strings.Fields(strings.ToLower(ddl)), ""), "unique(owner_id,source_id)") {
+		return migrateRelayRules(ctx, conn)
+	}
 	return nil
+}
+
+// 必须在同一条独占连接上于事务外切换外键，防止删除旧表时级联清空投递队列。
+func migrateRelayRules(ctx context.Context, conn *sql.Conn) (resultErr error) {
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return err
+	}
+	defer func() {
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON"); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("恢复 Telegram 转发外键: %w", err))
+		}
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+CREATE TABLE telegram_relay_rules_new `+relayRuleColumns+`;
+INSERT INTO telegram_relay_rules_new (id,owner_id,source_id,target_id,enabled,updated_at,record)
+ SELECT id,owner_id,source_id,target_id,enabled,updated_at,record FROM telegram_relay_rules;
+DROP TABLE telegram_relay_rules;
+ALTER TABLE telegram_relay_rules_new RENAME TO telegram_relay_rules;`); err != nil {
+		return fmt.Errorf("迁移 Telegram 转发规则: %w", err)
+	}
+	// 提交前检查，存在孤立记录时回滚整个重建。
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return errors.New("迁移 Telegram 转发规则后外键检查失败")
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func validateTelegramRelayRule(rule model.TelegramRelayRule) error {
@@ -90,9 +139,6 @@ func (s *Store) SaveTelegramRelayRule(ctx context.Context, rule model.TelegramRe
 		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_jobs WHERE rule_id=?`, rule.ID); err != nil {
 			return fmt.Errorf("清除原 Telegram 转发队列: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_state WHERE owner_id=? AND key=?`, owner, source); err != nil {
-			return fmt.Errorf("清除原 Telegram 频道进度: %w", err)
-		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_state WHERE owner_id=? AND substr(key,1,?)=?`, owner, len("message:"+rule.ID+":"), "message:"+rule.ID+":"); err != nil {
 			return fmt.Errorf("清除原 Telegram 消息去重记录: %w", err)
 		}
@@ -102,6 +148,11 @@ VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner_id=excluded.owner_id,s
 		rule.ID, rule.OwnerID, rule.SourceID, rule.TargetID, rule.Enabled, rule.UpdatedAt.UnixMilli(), string(raw))
 	if err != nil {
 		return fmt.Errorf("保存 Telegram 转发规则: %w", err)
+	}
+	if owner > 0 && (owner != rule.OwnerID || source != rule.SourceID) {
+		if err := clearUnusedRelaySource(ctx, tx, owner, source); err != nil {
+			return err
+		}
 	}
 	if rule.SourcePts > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO telegram_relay_state(owner_id,key,value) VALUES(?,?,?) ON CONFLICT(owner_id,key) DO NOTHING`, rule.OwnerID, rule.SourceID, strconv.Itoa(rule.SourcePts)); err != nil {
@@ -151,6 +202,15 @@ func (s *Store) ListTelegramRelayRules(ctx context.Context) ([]model.TelegramRel
 	return rules, rows.Err()
 }
 
+// 暂停的规则仍引用频道进度，只有最后一条规则移走后才能清除。
+func clearUnusedRelaySource(ctx context.Context, tx *sql.Tx, owner int64, source string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_state WHERE owner_id=? AND key=?
+ AND NOT EXISTS (SELECT 1 FROM telegram_relay_rules WHERE owner_id=? AND source_id=?)`, owner, source, owner, source); err != nil {
+		return fmt.Errorf("删除 Telegram 频道进度: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) DeleteTelegramRelayRule(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -165,8 +225,8 @@ func (s *Store) DeleteTelegramRelayRule(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_rules WHERE id=?`, id); err != nil {
 		return fmt.Errorf("删除 Telegram 转发规则: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_state WHERE owner_id=? AND key=?`, owner, source); err != nil {
-		return fmt.Errorf("删除 Telegram 频道进度: %w", err)
+	if err := clearUnusedRelaySource(ctx, tx, owner, source); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_relay_state WHERE owner_id=? AND substr(key,1,?)=?`, owner, len("message:"+id+":"), "message:"+id+":"); err != nil {
 		return fmt.Errorf("删除 Telegram 消息去重记录: %w", err)

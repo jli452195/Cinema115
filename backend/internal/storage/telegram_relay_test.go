@@ -168,10 +168,11 @@ func TestTelegramRelayScopePauseAndIdentityReset(t *testing.T) {
 	if count := relayJobCount(t, s, first.ID); count != 0 {
 		t.Fatal("old card was retargeted", count)
 	}
-	for _, key := range []string{"channel:100", "message:first:1"} {
-		if value, err := s.LoadTelegramRelayState(ctx, 42, key); err != nil || value != "" {
-			t.Fatal("changed target retained old checkpoint", key, value, err)
-		}
+	if value, err := s.LoadTelegramRelayState(ctx, 42, "channel:100"); err != nil || value != "first-state" {
+		t.Fatal("更换目标丢失频道进度", value, err)
+	}
+	if value, err := s.LoadTelegramRelayState(ctx, 42, "message:first:1"); err != nil || value != "" {
+		t.Fatal("更换目标未清理旧消息去重", value, err)
 	}
 	if err := s.DeleteTelegramRelayRule(ctx, other.ID); err != nil {
 		t.Fatal(err)
@@ -200,7 +201,7 @@ func TestTelegramRelayTransactionRollbackValidationAndCancellation(t *testing.T)
 		t.Fatal(err)
 	}
 	if err := s.SaveTelegramRelayRule(ctx, duplicate); err == nil {
-		t.Fatal("one source acquired multiple target rules")
+		t.Fatal("重复来源与目标未被拦截")
 	}
 	if err := s.CommitTelegramRelayUpdate(ctx, 42, "global", "original", nil); err != nil {
 		t.Fatal(err)
@@ -314,14 +315,27 @@ func TestTelegramRelayInitialCheckpointSurvivesPauseBeforeFirstConnection(t *tes
 	if err := s.SaveTelegramRelayRule(ctx, rule); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := s.LoadTelegramRelayState(ctx, 42, rule.SourceID); err != nil || state != "100" {
-		t.Fatal("changed target retained old stream baseline", state, err)
+	if state, err := s.LoadTelegramRelayState(ctx, 42, rule.SourceID); err != nil || state != "20" {
+		t.Fatal("更换目标覆盖了原频道进度", state, err)
 	}
 }
 
-func TestTelegramRelayInitializationClearsOldHistoryOnly(t *testing.T) {
-	s, _ := relayTestStore(t)
+func TestTelegramRelayMigrateRulesPreservesJobs(t *testing.T) {
+	s, _ := testStore(t)
 	ctx := context.Background()
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE telegram_relay_rules (
+ id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, source_id TEXT NOT NULL,
+ target_id TEXT NOT NULL, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ record TEXT NOT NULL, UNIQUE (owner_id, source_id));
+CREATE TABLE telegram_relay_jobs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id TEXT NOT NULL REFERENCES telegram_relay_rules(id) ON DELETE CASCADE,
+ message_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, random_id INTEGER NOT NULL,
+ title TEXT NOT NULL, source_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+ attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL, UNIQUE(rule_id,message_id,fingerprint));
+CREATE TABLE telegram_relay_state (owner_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(owner_id,key));`); err != nil {
+		t.Fatal(err)
+	}
 	rule := relayTestRule("first", "100", 42)
 	if err := s.SaveTelegramRelayRule(ctx, rule); err != nil {
 		t.Fatal(err)
@@ -333,17 +347,107 @@ func TestTelegramRelayInitializationClearsOldHistoryOnly(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE telegram_relay_jobs SET status=CASE WHEN message_id=2 THEN 'sent' ELSE 'failed' END WHERE message_id>1`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.InitTelegramRelay(ctx); err != nil {
+	// 模拟历史库存在孤立任务，外键检查失败后旧约束及所有记录必须仍在。
+	if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys=OFF;
+UPDATE telegram_relay_jobs SET rule_id='orphan' WHERE message_id=3;
+PRAGMA foreign_keys=ON;`); err != nil {
 		t.Fatal(err)
 	}
-	if count := relayJobCount(t, s, rule.ID); count != 1 {
-		t.Fatal("old history retained or pending deleted", count)
+	if err := s.InitTelegramRelay(ctx); err == nil || !strings.Contains(err.Error(), "外键检查失败") {
+		t.Fatal("未检查迁移后的外键", err)
+	}
+	var enabled int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err != nil || enabled != 1 {
+		t.Fatal("回滚后未恢复外键", err)
+	}
+	second := relayTestRule("second", "100", 42)
+	second.TargetID = "user:201"
+	if err := s.SaveTelegramRelayRule(ctx, second); err == nil {
+		t.Fatal("迁移失败后旧约束未恢复")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE telegram_relay_jobs SET rule_id='first' WHERE message_id=3`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.InitTelegramRelay(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := relayJobCount(t, s, rule.ID); count != 3 {
+		t.Fatal("迁移丢失投递记录", count)
+	}
+	if got, err := s.GetTelegramRelayRule(ctx, rule.ID); err != nil || !reflect.DeepEqual(got, rule) {
+		t.Fatal("迁移更改了原规则", got, err)
 	}
 	if value, err := s.LoadTelegramRelayState(ctx, 42, "global"); err != nil || value != "seen" {
-		t.Fatal("history cleanup removed checkpoint", value, err)
+		t.Fatal("迁移丢失同步进度", value, err)
 	}
 	due, err := s.DueTelegramRelayJobs(ctx, 42, time.Now().Add(time.Hour), 10)
-	if err != nil || len(due) != 1 || due[0].MessageID != 1 {
-		t.Fatal("pending recovery broken after cleanup", due, err)
+	jobs[0].ID = 1
+	if err != nil || len(due) != 1 || !reflect.DeepEqual(due[0], jobs[0]) {
+		t.Fatal("迁移更改了待投递任务", due, err)
+	}
+	if err := s.SaveTelegramRelayRule(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteTelegramRelayRule(ctx, rule.ID); err != nil || relayJobCount(t, s, rule.ID) != 0 {
+		t.Fatal("迁移后外键级联未恢复", err)
+	}
+}
+
+func TestTelegramRelaySharedCheckpoint(t *testing.T) {
+	s, _ := relayTestStore(t)
+	ctx := context.Background()
+	a, b := relayTestRule("a", "100", 42), relayTestRule("b", "100", 42)
+	a.SourcePts, b.SourcePts, b.TargetID = 20, 80, "user:300"
+	save := func(rule model.TelegramRelayRule) {
+		t.Helper()
+		if err := s.SaveTelegramRelayRule(ctx, rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(key, want string) {
+		t.Helper()
+		if got, err := s.LoadTelegramRelayState(ctx, 42, key); err != nil || got != want {
+			t.Fatalf("%s 进度为 %q，预期 %q，错误 %v", key, got, want, err)
+		}
+	}
+	save(a)
+	save(b)
+	check("channel:100", "20")
+	for _, id := range []string{"a", "b"} {
+		if err := s.CommitTelegramRelayUpdate(ctx, 42, "message:"+id+":1", "seen", []model.TelegramRelayJob{relayTestJob(id, id, 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.TargetID, a.SourcePts = "user:400", 90
+	save(a)
+	check("channel:100", "20")
+	check("message:a:1", "")
+	check("message:b:1", "seen")
+	if relayJobCount(t, s, "a") != 0 || relayJobCount(t, s, "b") != 1 {
+		t.Fatal("目标变更清理了错误的队列")
+	}
+	b.Enabled = false
+	save(b)
+	a.SourceID = "channel:101"
+	save(a)
+	check("channel:100", "20")
+	check("channel:101", "90")
+	a.SourceID = "channel:100"
+	save(a)
+	check("channel:101", "")
+	if err := s.DeleteTelegramRelayRule(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	check("channel:100", "20")
+	b.OwnerID = 43
+	save(b)
+	check("channel:100", "")
+	if err := s.DeleteTelegramRelayRule(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadTelegramRelayState(ctx, 43, b.SourceID); err != nil || got != "" {
+		t.Fatal("删除最后一条规则后仍残留进度", got, err)
 	}
 }

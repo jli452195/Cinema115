@@ -10,6 +10,7 @@ export interface TelegramRelayPeer {
 export interface TelegramRelayPeerPage { peers: TelegramRelayPeer[]; selectionToken: string; nextCursor: string }
 export interface TelegramRelayRule {
   id: string
+  ownerId?: number
   name: string
   sourceId: string
   sourceTitle: string
@@ -23,6 +24,7 @@ export interface TelegramRelayRule {
 }
 export type TelegramRelayInput = TelegramRelayRule & { sourceSelectionToken?: string; targetSelectionToken?: string }
 export interface TelegramRelaySettings {
+  ownerId?: number
   rules: TelegramRelayRule[]
   peers: TelegramRelayPeer[]
   status: { connected: boolean; error?: string; warning?: string }

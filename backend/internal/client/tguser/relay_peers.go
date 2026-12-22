@@ -55,6 +55,13 @@ type relayCatalog struct {
 	peers                        map[string]relayPeer
 }
 
+// 仅供转发设置页显示归属，实际投递仍须校验在线账号。
+func (c *Client) RelayOwnerID() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.displayOwnerLocked()
+}
+
 func (c *Client) SavedRelayPeers() []RelayPeer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
