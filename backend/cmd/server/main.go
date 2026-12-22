@@ -509,6 +509,12 @@ func main() {
 	}
 	defer embyProxy.Close()
 	memberPlayback.BindProxy(embyProxy)
+	secondaries, err := service.NewSecondaryEmbyService(ctx, memberPlayback, embyProxy, port)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer secondaries.Close()
+	httpapi.RegisterSecondaryEmby(admin, secondaries)
 	httpapi.RegisterMemberPlayback(member, admin, memberPlayback)
 	httpapi.RegisterEmbyProxy(admin, embyProxy, memberPlayback)
 	httpapi.RegisterPlaybackCache(admin, playbackCache, embyProxy, embyService)

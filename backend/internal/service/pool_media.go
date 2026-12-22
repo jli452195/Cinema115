@@ -83,8 +83,11 @@ func (s *MemberPlaybackService) PersistPoolCooling() error {
 }
 
 // 实际账号隔离播放生命周期，设备与池分配仍按主成员合并。
-func playbackSessionKeys(r model.MemberPlayback, actual, session, client string) (string, string) {
-	if actual != r.EmbyID {
+func playbackSessionKeys(r model.MemberPlayback, server, actual, session, client string) (string, string) {
+	if server != r.ServerID || actual != r.EmbyID {
+		if server != r.ServerID {
+			actual = embyProfileID(server, actual)
+		}
 		if session != "" {
 			session = DirectLinkKey("bound-session", actual, session)
 		}
@@ -96,11 +99,12 @@ func playbackSessionKeys(r model.MemberPlayback, actual, session, client string)
 }
 
 func (req PoolRequest) observationKeyFor(r model.MemberPlayback) string {
-	id := r.EmbyID
+	id, server := r.EmbyID, r.ServerID
 	if req.actor.emby != "" {
+		server = req.actor.server
 		id = req.actor.emby
 	}
-	return DirectLinkKey("pool-observation", r.ServerID, id, req.PlaySession, req.Item)
+	return DirectLinkKey("pool-observation", server, id, req.PlaySession, req.Item)
 }
 
 type PoolRequest struct {
@@ -273,10 +277,10 @@ func (a *MediaAuthorization) playbackTarget() model.UserPlaybackTarget {
 }
 
 func (s *MemberPlaybackService) IsPoolUser(server, id string) bool {
-	c := s.emby.snapshot()
-	if s.deletionBlocked(embyProfileID(c.ServerID, id)) {
+	c := s.endpoint(server)
+	if c.ServerID == "" {
 		return false
 	}
-	r := s.playbackRecord(c.ServerID, id)
-	return c.URL == server && !s.deletionBlocked(r.UserID) && r.Source == "assigned"
+	r, _ := s.currentPlaybackActor(c.ServerID, id)
+	return r.Source == "assigned"
 }

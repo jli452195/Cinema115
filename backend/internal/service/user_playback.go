@@ -129,6 +129,9 @@ func (p *UserPlayback) Acquire(ctx context.Context, r model.MemberPlayback, req 
 	d.Generation++
 	l := model.UserPlaybackLease{Key: key, UserID: r.UserID, ServerID: r.ServerID, SessionDigest: session, EventKey: event, Item: req.Item, Generation: d.Generation, UpdatedAt: p.now().UnixMilli(), ExpiresAt: p.now().Add(95 * time.Second).UnixMilli()}
 	l.ActorEmbyID, l.BindingVersion = req.actor.emby, req.actor.version
+	if req.actor.server != r.ServerID {
+		l.ActorServerID = req.actor.server
+	}
 	if l.ActorEmbyID == "" {
 		l.ActorEmbyID = r.EmbyID
 	}
@@ -309,7 +312,7 @@ func (p *UserPlayback) reconcilePlaybackStates(ctx context.Context, keys map[str
 		if !l.Issued || l.ObservationKey == "" || !keys[l.ObservationKey] {
 			continue
 		}
-		if actors != nil && !actors[l.ObservationKey].matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
+		if actors != nil && !actors[l.ObservationKey].matches(actorServer(l), l.ActorEmbyID, l.UserID, l.BindingVersion) {
 			continue
 		}
 		// LastActivityDate includes browsing. Only an actual playback check-in

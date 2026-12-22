@@ -333,7 +333,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 	}
 	manage.GET("/accounts", func(c *gin.Context) { poolAccounts(c, gin.H{}) })
 	manage.GET("/playback-sessions", func(c *gin.Context) {
-		c.JSON(200, gin.H{"sessions": s.UserPlayback.List(), "devicePolicy": s.UserPlayback.DevicePolicy(), "serverTime": time.Now().UnixMilli()})
+		c.JSON(200, gin.H{"sessions": s.UserPlaybackSessions(), "devicePolicy": s.UserPlayback.DevicePolicy(), "serverTime": time.Now().UnixMilli()})
 	})
 	manage.POST("/playback-sessions/:key/release", func(c *gin.Context) {
 		var input struct {
@@ -351,7 +351,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			}
 			return
 		}
-		c.JSON(200, gin.H{"sessions": s.UserPlayback.List(), "serverTime": time.Now().UnixMilli()})
+		c.JSON(200, gin.H{"sessions": s.UserPlaybackSessions(), "serverTime": time.Now().UnixMilli()})
 	})
 	manage.GET("/pool", func(c *gin.Context) {
 		poolAccounts(c, gin.H{"settings": s.Pool.Settings()})

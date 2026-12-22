@@ -302,9 +302,27 @@ type PlaybackCacheSnapshot struct {
 }
 
 func (s *PlaybackCache) Snapshot() PlaybackCacheSnapshot {
+	return s.SnapshotForServer("")
+}
+func (s *PlaybackCache) SnapshotForServer(server string) PlaybackCacheSnapshot {
 	c := s.bindingConfig()
 	if s.Members != nil {
-		c = s.Members.Bindings(c)
+		if strings.HasPrefix(server, "secondary:") {
+			c.EmbyURL, c.Bindings = server, nil
+			if x := s.Members.endpoint(server).secondary; x != nil {
+				for _, b := range s.Members.bindingList() {
+					if b.ServerID != x.ServerID {
+						continue
+					}
+					r := s.Members.record(b.MemberID)
+					if r.Source == "personal" {
+						c.Bindings = append(c.Bindings, PlaybackBinding{UserID: b.EmbyUserID, UserName: b.EmbyName, AccountID: r.AccountID, Source: r.Source})
+					}
+				}
+			}
+		} else {
+			c = s.Members.Bindings(c)
+		}
 	}
 	// Personal ownership remains independent of the selected playback source.
 	personal := make(map[string]string)
@@ -312,7 +330,7 @@ func (s *PlaybackCache) Snapshot() PlaybackCacheSnapshot {
 	if s.Members != nil {
 		settings := s.Members.Settings()
 		for _, r := range s.Members.Records() {
-			if settings.Enabled && r.ServerID == settings.ServerID && r.EmbyURL == settings.EmbyURL && r.Provisioned && r.Stage == "ready" && !r.Suspended && r.DirectoryID != "" && r.AccountID != "" {
+			if !strings.HasPrefix(server, "secondary:") && settings.Enabled && r.ServerID == settings.ServerID && r.EmbyURL == settings.EmbyURL && r.Provisioned && r.Stage == "ready" && !r.Suspended && r.DirectoryID != "" && r.AccountID != "" {
 				personal[r.AccountID] = r.UserID
 				personalDirectories[r.AccountID] = r.DirectoryID
 			}

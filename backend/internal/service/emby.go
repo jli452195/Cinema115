@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"strm115/backend/internal/client/emby"
@@ -66,6 +67,7 @@ var errEmbyMetadataPending = errors.New("Emby 刮削信息不完整")
 var errEmbyLibraryChanged = errors.New("Emby 媒体库在同步期间发生变化")
 
 type EmbyService struct {
+	secondaries atomic.Pointer[SecondaryEmbyService]
 	// Logs is wired once before the background worker starts.
 	Logs            *GenerationLogs
 	Posters         *imagecache.Cache // Wired once before serving requests or starting workers.
@@ -293,6 +295,9 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 			}
 		}
 	}()
+	if s.secondaries.Load().byServer(c.ServerID) != nil {
+		return fmt.Errorf("该服务器已配置为副 Emby，请先删除副服")
+	}
 	// 刷新设置独立保存，连接页面不能覆盖另一页面已保存的开关与路径。
 	c.RefreshAfterOrganize, c.RefreshPathMappings = s.config.RefreshAfterOrganize, s.config.RefreshPathMappings
 	c.DeepDeleteEnabled = s.config.DeepDeleteEnabled

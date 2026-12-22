@@ -16,11 +16,8 @@ type ForeignServerRecord struct {
 	Child, Incomplete               bool
 }
 
-func (s *Store) ForeignServerRecords(ctx context.Context, current string) ([]ForeignServerRecord, error) {
-	if current == "" {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `
+// 新增副服与跨服归档共用原始盘点，新增时不能先按副服名单过滤。
+const memberServerInventory = `
 WITH inventory(server,url,kind,id,emby,child,incomplete) AS (
  SELECT server_id,emby_url,'binding',member_id,emby_user_id,0,0 FROM member_emby_bindings
  UNION ALL
@@ -39,9 +36,25 @@ WITH inventory(server,url,kind,id,emby,child,incomplete) AS (
  UNION ALL
  SELECT t.value->>'serverId',t.value->>'embyUrl','deletion',d.id,t.value->>'embyId',0,0
  FROM member_deletions d,json_each(d.record,'$.targets') t
-)
+)`
+
+// 关联账号必须属于仍在使用的服务，且提供播放来源的成员必须仍在当前主服。
+// 同一条件同时用于预览和删除，也能清理旧版本遗留的无主关联。
+const foreignBindings = `SELECT server_id,emby_user_id FROM member_emby_bindings b
+ WHERE (b.server_id<>?1 AND b.server_id NOT IN (SELECT server_id FROM emby_secondary_servers))
+ OR NOT EXISTS (SELECT 1 FROM emby_profiles p JOIN member_playback m ON m.user_id=p.id
+                WHERE p.id=b.member_id AND p.server_id=?1)`
+
+func (s *Store) ForeignServerRecords(ctx context.Context, current string) ([]ForeignServerRecord, error) {
+	if current == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, memberServerInventory+`
 SELECT server,COALESCE(url,''),kind,id,COALESCE(emby,''),COALESCE(child,0),incomplete
-FROM inventory WHERE server<>'' AND server<>? ORDER BY server,kind,id`, current)
+FROM inventory
+ WHERE (kind='binding' AND (server,emby) IN (`+foreignBindings+`))
+ OR (kind<>'binding' AND server<>'' AND server<>?1 AND server NOT IN (SELECT server_id FROM emby_secondary_servers))
+ ORDER BY server,kind,id`, current)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +120,7 @@ func (s *Store) ArchiveForeignServers(ctx context.Context, a ForeignServerArchiv
 		return err
 	}
 	defer tx.Rollback()
-	const profiles = `SELECT id FROM emby_profiles WHERE server_id<>'' AND server_id<>?1`
+	const profiles = `SELECT id FROM emby_profiles WHERE server_id<>'' AND server_id<>?1 AND server_id NOT IN (SELECT server_id FROM emby_secondary_servers)`
 	const drives = `ownership='member' AND is_primary=0 AND owner_user_id IN (` + profiles + `)`
 	if _, err = tx.ExecContext(ctx, `DELETE FROM playback_copies WHERE account_id IN (SELECT id FROM p115_accounts WHERE `+drives+`)`, current); err != nil {
 		return err
@@ -144,11 +157,11 @@ func (s *Store) ArchiveForeignServers(ctx context.Context, a ForeignServerArchiv
 		 ON CONFLICT(user_id) DO UPDATE SET token_version=max(token_version,excluded.token_version),
 		   source=excluded.source,paused=excluded.paused,suspended=excluded.suspended`,
 		`UPDATE portal_invites SET registration='',used_by='',revoked_at=CASE WHEN revoked_at=0 THEN unixepoch() ELSE revoked_at END
-		 WHERE used_by IN (` + profiles + `) OR NULLIF(registration,'')->>'serverId' NOT IN ('',?1)`,
-		`DELETE FROM playback_child_creations WHERE owner_id IN (` + profiles + `) OR record->>'serverId' NOT IN ('',?1)`,
-		`DELETE FROM member_deletions WHERE EXISTS (SELECT 1 FROM json_each(record,'$.targets') WHERE value->>'serverId' NOT IN ('',?1))
-		 AND NOT EXISTS (SELECT 1 FROM json_each(record,'$.targets') WHERE value->>'serverId'=?1)`,
-		`DELETE FROM member_emby_bindings WHERE server_id<>?1 OR member_id IN (` + profiles + `)`,
+		 WHERE used_by IN (` + profiles + `) OR NULLIF(registration,'')->>'serverId' NOT IN (SELECT '' UNION SELECT ?1 UNION SELECT server_id FROM emby_secondary_servers)`,
+		`DELETE FROM playback_child_creations WHERE owner_id IN (` + profiles + `) OR record->>'serverId' NOT IN (SELECT '' UNION SELECT ?1 UNION SELECT server_id FROM emby_secondary_servers)`,
+		`DELETE FROM member_deletions WHERE EXISTS (SELECT 1 FROM json_each(record,'$.targets') WHERE value->>'serverId' NOT IN (SELECT '' UNION SELECT ?1 UNION SELECT server_id FROM emby_secondary_servers))
+		 AND NOT EXISTS (SELECT 1 FROM json_each(record,'$.targets') WHERE value->>'serverId' IN (SELECT ?1 UNION SELECT server_id FROM emby_secondary_servers))`,
+		`DELETE FROM member_emby_bindings WHERE (server_id,emby_user_id) IN (` + foreignBindings + `)`,
 		`DELETE FROM member_playback WHERE user_id IN (` + profiles + `)`,
 		`DELETE FROM user_follows WHERE user_id IN (` + profiles + `)`,
 		`DELETE FROM website_notifications WHERE user_id IN (` + profiles + `)`,

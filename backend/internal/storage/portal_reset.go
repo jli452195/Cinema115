@@ -6,7 +6,7 @@ import (
 )
 
 // ResetPortal 仅用于停服备份后的测试环境重置。清除关联、播放租约和用户分配，
-// 保留设备策略、管理员池配置、健康状态与代次。归档拒绝记录不能随重置丢失，
+// 保留副 Emby 连接配置、设备策略、管理员池配置、健康状态与代次。归档拒绝记录不能随重置丢失，
 // 否则已撤销的子账号重新出现时可能取得主网盘权限。
 func (s *Store) ResetPortal(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)

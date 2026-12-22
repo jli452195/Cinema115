@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -92,14 +93,18 @@ func TestPoolProtocolNegotiationRedirectAndStop(t *testing.T) {
 }
 
 func TestEmbyProxyMemberBindingPoolEvents(t *testing.T) {
-	checkPoolProtocolForIdentity(t, false, true)
+	checkPoolProtocolForIdentity(t, false, true, false)
+}
+
+func TestSecondaryEmbyProxyMemberPoolEvents(t *testing.T) {
+	checkPoolProtocolForIdentity(t, false, true, true)
 }
 
 func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pickcode ...bool) {
-	checkPoolProtocolForIdentity(t, legacy, false, pickcode...)
+	checkPoolProtocolForIdentity(t, legacy, false, false, pickcode...)
 }
 
-func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickcode ...bool) {
+func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount, cross bool, pickcode ...bool) {
 	fileReuse := len(pickcode) > 0 && pickcode[0]
 	coldTarget := len(pickcode) > 1 && pickcode[1]
 	sourcePath := "http://nas/api/share115/abc/0123456789ABCDEF0123456789ABCDEF01234567/pass/123"
@@ -124,6 +129,8 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 	bodySeen := ""
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/emby/System/Info":
+			fmt.Fprint(w, `{"Id":"side","ServerName":"副服"}`)
 		case "/emby/Users/" + uid:
 			fmt.Fprintf(w, `{"Id":%q,"Policy":{"EnableMediaPlayback":true,"EnableVideoPlaybackTranscoding":false,"EnableAudioPlaybackTranscoding":false,"EnablePlaybackRemuxing":false,"EnableSyncTranscoding":false,"EnableMediaConversion":false}}`, uid)
 		case "/emby/Users/" + uid + "/Items/movie":
@@ -155,6 +162,19 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		}
 	}))
 	defer upstream.Close()
+	mainURL := upstream.URL
+	if cross {
+		main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/emby/Users/"+owner {
+				t.Error("副服访问主服")
+				w.WriteHeader(404)
+				return
+			}
+			fmt.Fprintf(w, `{"Id":%q,"Name":"viewer","Policy":{"IsDisabled":false}}`, owner)
+		}))
+		defer main.Close()
+		mainURL = main.URL
+	}
 	accounts, primary := proxyTestAccounts(t)
 	target, err := accounts.Add("pool")
 	if err != nil {
@@ -172,26 +192,26 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if boundAccount {
+	if boundAccount && !cross {
 		// 主成员仅提供播放来源。上游故意只提供关联账号的用户与媒体接口。
-		if err = db.SaveMemberEmbyBinding(ctx, model.MemberEmbyBinding{ServerID: "server", EmbyUserID: uid, EmbyURL: upstream.URL, MemberID: profileID, CreatedAt: 1, UpdatedAt: 1}); err != nil {
+		if err = db.SaveMemberEmbyBinding(ctx, model.MemberEmbyBinding{ServerID: "server", EmbyUserID: uid, EmbyURL: mainURL, MemberID: profileID, CreatedAt: 1, UpdatedAt: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err = db.SaveEmbyProfile(ctx, model.PortalUser{ID: profileID, ServerID: "server", EmbyID: owner, Username: "viewer"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.SaveMemberPlayback(ctx, model.MemberPlayback{UserID: profileID, ServerID: "server", EmbyURL: upstream.URL, EmbyID: owner, Source: "assigned", Stage: "ready", Provisioned: true}); err != nil {
+	if err = db.SaveMemberPlayback(ctx, model.MemberPlayback{UserID: profileID, ServerID: "server", EmbyURL: mainURL, EmbyID: owner, Source: "assigned", Stage: "ready", Provisioned: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.SaveMemberPlaybackSettings(ctx, model.MemberPlaybackSettings{Enabled: true, ServerID: "server", EmbyURL: upstream.URL}); err != nil {
+	if err = db.SaveMemberPlaybackSettings(ctx, model.MemberPlaybackSettings{Enabled: true, ServerID: "server", EmbyURL: mainURL}); err != nil {
 		t.Fatal(err)
 	}
 	store, err := service.NewSessionStore(filepath.Join(t.TempDir(), "emby.enc"), "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(service.EmbyConfig{URL: upstream.URL, ServerID: "server", APIKey: "admin"})
+	raw, _ := json.Marshal(service.EmbyConfig{URL: mainURL, ServerID: "server", APIKey: "admin"})
 	if err = store.Save(string(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +225,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		t.Fatal(err)
 	}
 	members.ProxyStatus = func() service.EmbyProxyStatus {
-		return service.EmbyProxyStatus{Listening: true, Config: service.EmbyProxyConfig{Enabled: true, URL: upstream.URL}}
+		return service.EmbyProxyStatus{Listening: true, Config: service.EmbyProxyConfig{Enabled: true, URL: mainURL}}
 	}
 	cs, err := service.NewSessionStore(filepath.Join(t.TempDir(), "cache.enc"), "secret")
 	if err != nil {
@@ -233,9 +253,39 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 	}
 	cache.Members = members
 	members.Cache = cache
-	h := NewEmbyCachedProxyHandler(service.EmbyProxyConfig{URL: upstream.URL, AccountID: primary, DirectLinkCacheMinutes: 9}, accounts, NewShareAPI(func() string { return "" }), cache, logs).(*embyProxyHandler)
-	defer h.Close()
-	if err = h.identities.Remember(upstream.URL, "token", uid); err != nil {
+	var h *embyProxyHandler
+	if cross {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		listener.Close()
+		proxy, err := service.NewEmbyProxy(ctx, db, nil, accounts, func(c service.EmbyProxyConfig) http.Handler {
+			h = NewEmbyCachedProxyHandler(c, accounts, NewShareAPI(func() string { return "" }), cache, logs).(*embyProxyHandler)
+			return h
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxy.Close()
+		side, err := service.NewSecondaryEmbyService(ctx, members, proxy, 3002)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer side.Close()
+		name, on := "side", true
+		if _, err = side.Save(ctx, "", service.SecondaryEmbyInput{Name: &name, URL: &upstream.URL, APIKey: "side-key", ProxyPort: &port, ProxyEnabled: &on}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = members.BindEmbyAccount(ctx, profileID, uid, false, false, "side"); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		h = NewEmbyCachedProxyHandler(service.EmbyProxyConfig{URL: upstream.URL, AccountID: primary, DirectLinkCacheMinutes: 9}, accounts, NewShareAPI(func() string { return "" }), cache, logs).(*embyProxyHandler)
+		defer h.Close()
+	}
+	if err = h.identities.Remember(h.config.PlaybackServer(), "token", uid); err != nil {
 		t.Fatal(err)
 	}
 	redirects, successes := 0, 0
@@ -543,7 +593,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 	}
 	// Simulate forty seconds without playback evidence, then exercise the full
 	// redirect path with an identity learned from an upstream login response.
-	if err := h.identities.RememberDevice(upstream.URL, "token", uid, "phone", "player"); err != nil {
+	if err := h.identities.RememberDevice(h.config.PlaybackServer(), "token", uid, "phone", "player"); err != nil {
 		t.Fatal(err)
 	}
 	ud, err := db.UserPlayback(ctx)
@@ -552,7 +602,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 	}
 	var oldEvent string
 	for key, l := range ud.Leases {
-		l.Device = service.DirectLinkKey("member-player", "server", profileID, h.identities.Device(upstream.URL, "token"))
+		l.Device = service.DirectLinkKey("member-player", "server", profileID, h.identities.Device(h.config.PlaybackServer(), "token"))
 		l.IssuedAt = time.Now().Add(-40 * time.Second).UnixMilli()
 		l.UpdatedAt, l.LastPlaybackAt = l.IssuedAt, l.IssuedAt
 		ud.Leases[key] = l
@@ -615,7 +665,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		if err := members.UserPlayback.ConfigureDevicePolicy(ctx, model.PlaybackDevicePolicy{Mode: service.DevicePolicyHeartbeat, SilenceSeconds: 90}); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.identities.RememberDevice(upstream.URL, "tv-token", uid, "television", "player"); err != nil {
+		if err := h.identities.RememberDevice(h.config.PlaybackServer(), "tv-token", uid, "television", "player"); err != nil {
 			t.Fatal(err)
 		}
 		before := len(drive.attempts)
@@ -648,7 +698,11 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		matched := false
 		expectedSession := service.DirectLinkKey("token", "device-next-99")
 		if boundAccount {
-			expectedSession = service.DirectLinkKey("bound-session", uid, expectedSession)
+			actual := uid
+			if cross {
+				actual = fmt.Sprintf("%x", sha256.Sum256([]byte("side\x00"+uid)))
+			}
+			expectedSession = service.DirectLinkKey("bound-session", actual, expectedSession)
 		}
 		for _, l := range ud.Leases {
 			if l.AuthSession == expectedSession && l.UserID == profileID {
@@ -675,7 +729,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 				t.Fatal("rejected or wrong-token ping renewed playback")
 			}
 		}
-		if err := h.identities.Remember(upstream.URL, "no-device", uid); err != nil {
+		if err := h.identities.Remember(h.config.PlaybackServer(), "no-device", uid); err != nil {
 			t.Fatal(err)
 		}
 		if w := call("GET", strings.ReplaceAll(bPath, "tv-token", "no-device"), ""); w.Code != 403 || !strings.Contains(w.Body.String(), "PLAYBACK_DEVICE_REQUIRED") {
@@ -789,7 +843,7 @@ func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickc
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.identities.RememberDevice(upstream.URL, "capacity-token", uid, "capacity-device", "player"); err != nil {
+		if err := h.identities.RememberDevice(h.config.PlaybackServer(), "capacity-token", uid, "capacity-device", "player"); err != nil {
 			t.Fatal(err)
 		}
 		request := strings.ReplaceAll(strings.Replace(path, "PlaySessionId=session", "PlaySessionId=capacity-play", 1), "api_key=token", "api_key=capacity-token")

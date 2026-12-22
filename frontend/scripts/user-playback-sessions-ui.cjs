@@ -13,7 +13,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const base = (userId, source, extra = {}) => ({ userId, embyId: userId.padEnd(32, 'a'), embyName: userId, source, accountId: '', embyState: 'active', disabled: false, childLimit: 3, childUsed: 0, stage: 'ready', driveStatus: { state: 'ready', message: '共享池动态调度，播放时核验' }, ...extra })
   const members = [base('reader', 'primary'), base('pool', 'assigned'), base('personal', 'personal'), base('child', 'personal_shared', { playbackOnly: true }), base('disabled', 'assigned', { embyState: 'disabled', disabled: true }), base('deleted', 'assigned', { embyState: 'deleted' }), base('very-long-user-name'.repeat(8), 'primary')]
   const session = (key, extra = {}) => ({ key, userId: 'reader', item: '408398', generation: 7, issued: true, updatedAt: Date.now(), expiresAt: Date.now() + 3600000, ...extra })
-  let sessions = [session('slot')], devicePolicy = { mode: 'heartbeat_takeover', silenceSeconds: 60 }
+  // 相同用户 ID 必须按实际发起播放的服务区分。
+  members[0].bindings = [
+   { serverId: 'main', embyUserId: '42', embyName: '同服账号' },
+   { serverId: 'family', embyUserId: '42', embyName: '客厅账号', isSecondary: true },
+  ]
+  let sessions = [session('slot', { actorServerId: 'family', actorEmbyId: '42', actorServerName: '家庭影院' })], devicePolicy = { mode: 'heartbeat_takeover', silenceSeconds: 60 }
   let failRead = false, reject = true, delayRead = false, delayRelease = false, resolveRead, resolveRelease
   await page.route('**/api/**', async route => {
    const req = route.request(), p = new URL(req.url()).pathname
@@ -79,7 +84,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal((await dialog.boundingBox()).height, boundsBefore.height)
   assert.equal(await firstRow().getByText('已签发直链', { exact: true }).isVisible(), true)
   assert.equal(await firstRow().getByText('正在播放', { exact: true }).count(), 0)
+  await firstRow().getByText('副 Emby 家庭影院', { exact: true }).waitFor()
+  await firstRow().getByText('关联账号 客厅账号', { exact: true }).waitFor()
+  assert.equal(await firstRow().getByText(/同服账号/).count(), 0)
   await firstRow().getByRole('button', { name: '释放占用', exact: true }).click()
+  await dialog.locator('.playback-release-confirm').getByText(/家庭影院/).waitFor()
   await dialog.getByRole('button', { name: '取消', exact: true }).waitFor()
   assert.equal(await dialog.getByRole('button', { name: '取消', exact: true }).evaluate(e => e === document.activeElement), true)
   assert.equal(writes.length, 0, 'Selecting release must not submit')
@@ -91,6 +100,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   sessions = [session('slot', { generation: 8 })]
   await page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/playback-sessions'), { timeout: 15000 })
   await dialog.getByText('所选会话已更新或结束，请重新选择。', { exact: true }).waitFor()
+  assert.equal(await firstRow().locator('.playback-origin').count(), 0)
   assert.equal(await dialog.locator('.playback-release-confirm').count(), 0)
   assert.equal(writes.length, 0)
   assert.equal(await dialog.getByRole('button', { name: '重新读取' }).evaluate(e => e === document.activeElement), true)
@@ -165,10 +175,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await dialog.getByRole('button', { name: '重新读取' }).evaluate(e => e === document.activeElement), true)
   await close()
   // Long values, many sessions, stable scroll/focus, desktop/mobile palettes and short landscape.
-  sessions = Array.from({ length: 12 }, (_, i) => session(`key-${i}`, { userId: members.at(-1).userId, item: '1234567890'.repeat(12), issued: i % 2 === 0 }))
+  const longAlias = 'FamilyEmby'.repeat(12)
+  sessions = Array.from({ length: 12 }, (_, i) => session(`key-${i}`, { userId: members.at(-1).userId, item: '1234567890'.repeat(12), issued: i % 2 === 0, actorServerName: i === 0 ? longAlias : undefined }))
   const screenshots = path.join(__dirname, '../test-results/users-toolbar')
   fs.mkdirSync(screenshots, { recursive: true })
-  for (const [width, height] of [[1440,1000], [1024,768], [768,900], [390,844], [320,568], [667,375]]) {
+  for (const [width, height] of [[1440,1000], [1024,768], [768,900], [390,844], [375,812], [320,568], [667,375]]) {
    await page.setViewportSize({ width, height })
    for (const dark of [false,true]) {
     await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark)
@@ -185,6 +196,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await toolbar.scrollIntoViewIfNeeded()
     if ([1440,390,320].includes(width)) await page.screenshot({ path: path.join(screenshots, `toolbar-${width}-${dark ? 'dark' : 'light'}.png`) })
     await open(); await refresh()
+    await firstRow().getByText('副 Emby ' + longAlias, { exact: true }).waitFor()
     const bounds = await dialog.boundingBox()
     assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width + 1 && bounds.y + bounds.height <= height + 1)
     assert.equal(await dialog.evaluate(e => e.scrollWidth > e.clientWidth), false)
@@ -205,6 +217,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await close()
   assert.deepEqual(errors, [])
   assert.equal(writes.length, 2)
-  console.log('Users toolbar/sessions: filters/keyboard, compact stable layout, 0/error/stale states, generation confirmation, polling/focus, mocked release, 6 viewports, light/dark and reduced motion passed')
+  console.log('播放会话回归通过，覆盖跨服来源与同 ID 账号、筛选和键盘、代次确认、轮询焦点、释放操作、七种尺寸、双主题及减少动画')
  } finally { await browser.close() }
 })().catch(e => { console.error(e); process.exit(1) })

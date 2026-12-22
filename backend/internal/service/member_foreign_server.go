@@ -114,7 +114,7 @@ func (s *MemberPlaybackService) ArchiveForeignServers(ctx context.Context, confi
 			s.ClearDirectLinks()
 		}
 		logs := s.emby.Logs
-		logs.Append("Emby", logs.NewTaskID("OP"), "用户与邀请", "INFO", fmt.Sprintf("离线清理旧 Emby 本地记录完成，服务 %d，成员 %d，子账号 %d，个人网盘 %d，未完成创建 %d，邀请 %d", len(before.Servers), before.TotalMembers, before.TotalChildren, before.TotalPersonalDrives, before.TotalIncomplete, before.TotalInvites))
+		logs.Append("Emby", logs.NewTaskID("OP"), "用户与邀请", "INFO", fmt.Sprintf("离线清理旧 Emby 本地记录完成，服务 %d，成员 %d，子账号 %d，解除关联 %d，个人网盘 %d，未完成创建 %d，邀请 %d", len(before.Servers), before.TotalMembers, before.TotalChildren, before.TotalBindings, before.TotalPersonalDrives, before.TotalIncomplete, before.TotalInvites))
 	}
 	result.Archived = ForeignServerCounts{Bindings: before.TotalBindings, Members: before.TotalMembers, Children: before.TotalChildren, PersonalDrives: before.TotalPersonalDrives, Incomplete: before.TotalIncomplete, Invites: before.TotalInvites}
 	result.Settings = s.Settings()
@@ -154,8 +154,16 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 	archive.Settings.ServerID, archive.Settings.EmbyURL = c.ServerID, c.URL
 	users := make(map[string]bool)
 	drives := make(map[string]bool)
+	type actorID struct{ server, user string }
+	invalidBindings := make(map[actorID]bool)
 	for _, row := range rows {
 		switch row.Kind {
+		case "binding":
+			// 按实际账号清理失效关联，避免连带退休仍在当前主服播放的其他账号。
+			if s.memberUses[embyProfileID(row.ServerID, row.EmbyID)] > 0 {
+				return empty, memberError("失效关联仍有取链请求，请等待结束后重试")
+			}
+			invalidBindings[actorID{row.ServerID, row.EmbyID}] = true
 		case "member":
 			users[row.ID] = true
 			// 子账号的拒绝身份不能随所属服务离线而丢失。
@@ -173,10 +181,12 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 		}
 	}
 	for k, l := range archive.Users.Leases {
-		if users[l.UserID] || l.ServerID != "" && l.ServerID != c.ServerID {
+		if l.ServerID != "" && l.ServerID != c.ServerID && s.emby.secondaries.Load().byServer(l.ServerID) == nil {
+			users[l.UserID] = true
+		}
+		if users[l.UserID] || invalidBindings[actorID{actorServer(l), l.ActorEmbyID}] {
 			delete(archive.Users.Leases, k)
 			delete(archive.Users.Stopped, l.EventKey)
-			users[l.UserID] = true
 		}
 	}
 	for id := range users {
@@ -186,7 +196,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 		delete(archive.Pool.Assignments, id)
 	}
 	for k, l := range archive.Pool.Leases {
-		if users[l.UserID] {
+		if users[l.UserID] || invalidBindings[actorID{l.ServerID, l.ActorEmbyID}] {
 			delete(archive.Pool.Leases, k)
 		}
 	}
@@ -197,7 +207,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 	for _, job := range jobs {
 		var old, current bool
 		for _, t := range job.Targets {
-			if t.ServerID == c.ServerID || t.ServerID == "" {
+			if t.ServerID == c.ServerID || t.ServerID == "" || s.emby.secondaries.Load().byServer(t.ServerID) != nil {
 				current = true
 			} else {
 				old = true
@@ -226,10 +236,8 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 		return empty, err
 	}
 	u.doc, p.doc = archive.Users, archive.Pool
-	for id, b := range s.bindings {
-		if b.ServerID != c.ServerID || users[b.MemberID] {
-			delete(s.bindings, id)
-		}
+	for actor := range invalidBindings {
+		delete(s.bindings, embyProfileID(actor.server, actor.user))
 	}
 	for id := range users {
 		delete(s.records, id)
@@ -237,7 +245,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 	}
 	for _, job := range jobs {
 		for _, t := range job.Targets {
-			if t.ServerID == c.ServerID || t.ServerID == "" {
+			if t.ServerID == c.ServerID || t.ServerID == "" || s.emby.secondaries.Load().byServer(t.ServerID) != nil {
 				continue
 			}
 			delete(s.deleting, t.Key)

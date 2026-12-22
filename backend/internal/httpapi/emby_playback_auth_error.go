@@ -22,6 +22,8 @@ func playbackAuthorizationFailure(ctx context.Context, err error) (string, int) 
 		return "播放权限查询超时，请稍后重试", http.StatusGatewayTimeout
 	case errors.As(err, &recovery):
 		return recovery.Error(), http.StatusServiceUnavailable
+	case errors.Is(err, service.ErrSecondaryBindingRequired):
+		return service.ErrSecondaryBindingRequired.Error(), http.StatusForbidden
 	case errors.Is(err, service.ErrPoolCooling):
 		return "共享小号正在冷却，请稍后重试", http.StatusServiceUnavailable
 	case errors.Is(err, service.ErrUserPlaybackStopped):

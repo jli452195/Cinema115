@@ -13,8 +13,18 @@ const dialog = ref<HTMLDialogElement>(), trigger = ref<HTMLButtonElement>(), clo
 const opened = ref(false), titleID = useId(), dialogID = useId()
 const userFilter = ref(''), now = ref(Date.now()), checkedAt = ref(0)
 const stale = computed(() => !!readError.value || loaded.value && now.value - checkedAt.value > 30000)
-const filteredSessions = computed(() => sessions.value.filter(session => !userFilter.value || session.userId === userFilter.value))
-const filteredName = computed(() => props.members.find(member => member.userId === userFilter.value)?.embyName || 'Emby 用户')
+const membersById = computed(() => new Map(props.members.map(member => [member.userId, member])))
+const filteredName = computed(() => membersById.value.get(userFilter.value)?.embyName || 'Emby 用户')
+const filteredSessions = computed(() => sessions.value
+ .filter(session => !userFilter.value || session.userId === userFilter.value)
+ .map(session => {
+  const member = membersById.value.get(session.userId)
+  // 各服可能有相同的用户 ID，必须同时核对服务和账号。
+  const binding = session.actorServerId && session.actorEmbyId
+   ? member?.bindings?.find(b => b.serverId === session.actorServerId && b.embyUserId === session.actorEmbyId)
+   : undefined
+  return { session, actorName: binding?.embyName }
+ }))
 const controller = new AbortController()
 const dialogLifecycle = createDialogLifecycle()
 let timer: ReturnType<typeof setTimeout> | undefined, backdropStarted = false
@@ -36,7 +46,7 @@ const policyDescription = computed(() => {
  if (policy.value?.mode === 'parallel') return '同一用户可在多个设备播放，各设备独立计数，停止或换号后可能保留最多两分钟残余占用。'
  return '设备策略尚未读取，不能据此判断是否允许多设备播放。'
 })
-function sessionName(session: Session) { return props.members.find(member => member.userId === session.userId)?.embyName || 'Emby 用户' }
+function sessionName(session: Session) { return membersById.value.get(session.userId)?.embyName || 'Emby 用户' }
 function formatTime(value: number) {
  const date = new Date(value)
  return Number.isNaN(date.getTime()) ? '时间待核实' : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
@@ -45,7 +55,7 @@ function focusList() { void nextTick(() => refreshButton.value?.focus({ preventS
 function applySessions(next: Session[]) {
  const active = document.activeElement
  const focusedKey = active instanceof HTMLElement ? active.closest<HTMLElement>('[data-session-key]')?.dataset.sessionKey : undefined
- // Retain the confirmation snapshot. A new generation requires a new choice.
+ // 保留确认时的快照，会话代次变化后需要重新选择。
  if (selected.value && !next.some(session => session.key === selected.value?.key && session.generation === selected.value.generation)) {
   selected.value = undefined; releaseError.value = ''; notice.value = '所选会话已更新或结束，请重新选择。'
   if (active instanceof HTMLElement && active.closest('.playback-release-confirm')) focusList()
@@ -118,7 +128,7 @@ function requestClose() { if (selected.value && !releasing.value) cancelRelease(
 async function release() {
  const session = selected.value
  if (!session || releasing.value || stale.value || !sessions.value.some(current => current.key === session.key && current.generation === session.generation && current.expiresAt > Date.now() + clockOffset)) return
- // A pending read cannot overwrite the release result or disable focused controls.
+ // 避免未完成的读取覆盖释放结果或禁用当前聚焦的控件。
  readVersion++; readController?.abort(); readController = undefined; reading.value = false
  releasing.value = true; releaseError.value = ''; notice.value = ''
  try {
@@ -164,10 +174,15 @@ onBeforeUnmount(() => { controller.abort(); readController?.abort(); clearTimeou
      <p v-if="!loaded" role="status" class="playback-empty">{{ reading ? '正在读取播放会话…' : '会话状态待核实，请重新读取。' }}</p>
      <p v-else-if="!filteredSessions.length && !stale" class="playback-empty">{{ userFilter ? '此用户暂无播放会话' : '暂无播放会话' }}</p>
      <div v-if="filteredSessions.length" class="playback-session-list">
-      <article v-for="session in filteredSessions" :key="session.key" :data-session-key="session.key" class="playback-session-row">
-       <div class="playback-session-content"><div class="playback-session-title"><strong :title="sessionName(session)">{{ sessionName(session) }}</strong><span class="playback-session-badge" :class="session.issued ? 'is-issued' : 'is-preparing'">{{ session.issued ? '已签发直链' : '准备中' }}</span></div><p class="playback-item">条目 {{ session.item }}</p><div v-if="session.issued && session.target?.accountId" class="playback-target"><p><span>{{ stale ? '上次读取的取链配置' : '本次取链' }}</span><strong>{{ playbackTargetName(session.target) }}</strong></p><p class="playback-target-meta">{{ playbackTargetSource(session.target.source) }}<span>配置编号 {{ session.target.accountId }}</span></p><p v-if="session.target.issuedAt" class="playback-target-meta">取链时间 {{ formatTime(session.target.issuedAt) }}</p></div><p v-else class="playback-item">{{ session.issued ? '本会话尚无成功取链配置记录' : '准备取链，成功后显示实际配置' }}</p><p class="playback-session-times"><span>最近活动 {{ formatTime(session.updatedAt) }}</span><span>预计到期 {{ formatTime(session.expiresAt) }}</span></p></div>
+      <article v-for="{ session, actorName } in filteredSessions" :key="session.key" :data-session-key="session.key" class="playback-session-row">
+       <div class="playback-session-content"><div class="playback-session-title"><strong :title="sessionName(session)">{{ sessionName(session) }}</strong><span class="playback-session-badge" :class="session.issued ? 'is-issued' : 'is-preparing'">{{ session.issued ? '已签发直链' : '准备中' }}</span></div>
+        <div v-if="session.actorServerName || actorName" class="playback-origin">
+         <span v-if="session.actorServerName" class="playback-session-badge">副 Emby {{ session.actorServerName }}</span>
+         <span v-if="actorName">关联账号 {{ actorName }}</span>
+        </div>
+        <p class="playback-item">条目 {{ session.item }}</p><div v-if="session.issued && session.target?.accountId" class="playback-target"><p><span>{{ stale ? '上次读取的取链配置' : '本次取链' }}</span><strong>{{ playbackTargetName(session.target) }}</strong></p><p class="playback-target-meta">{{ playbackTargetSource(session.target.source) }}<span>配置编号 {{ session.target.accountId }}</span></p><p v-if="session.target.issuedAt" class="playback-target-meta">取链时间 {{ formatTime(session.target.issuedAt) }}</p></div><p v-else class="playback-item">{{ session.issued ? '本会话尚无成功取链配置记录' : '准备取链，成功后显示实际配置' }}</p><p class="playback-session-times"><span>最近活动 {{ formatTime(session.updatedAt) }}</span><span>预计到期 {{ formatTime(session.expiresAt) }}</span></p></div>
        <button type="button" class="playback-button playback-button-text playback-release-button" :disabled="releasing || stale" @click="selected?.key === session.key ? cancelRelease() : selectSession(session, $event)">{{ selected?.key === session.key ? '取消释放' : '释放占用' }}</button>
-       <div v-if="selected?.key === session.key" class="playback-release-confirm"><p>释放后会拒绝旧会话的新取链，但不能立即中断已签发的 CDN 直链。确认释放 {{ sessionName(selected) }} 的条目 {{ selected.item }}？</p><p v-if="releaseError" role="alert" class="playback-release-error">{{ releaseError }}</p><div><button type="button" class="playback-button playback-button-secondary" :disabled="releasing" @click="cancelRelease">取消</button><button type="button" class="playback-button playback-button-danger" :disabled="releasing || stale" @click="release">{{ releasing ? '正在释放…' : '确认释放' }}</button></div></div>
+       <div v-if="selected?.key === session.key" class="playback-release-confirm"><p>释放后会拒绝旧会话的新取链，但不能立即中断已签发的 CDN 直链。确认释放 {{ sessionName(selected) }}<template v-if="selected.actorServerName"> 在副 Emby“{{ selected.actorServerName }}”上</template> 的条目 {{ selected.item }}？</p><p v-if="releaseError" role="alert" class="playback-release-error">{{ releaseError }}</p><div><button type="button" class="playback-button playback-button-secondary" :disabled="releasing" @click="cancelRelease">取消</button><button type="button" class="playback-button playback-button-danger" :disabled="releasing || stale" @click="release">{{ releasing ? '正在释放…' : '确认释放' }}</button></div></div>
       </article>
      </div>
      <p v-if="notice" role="status" class="playback-message">{{ notice }}</p>
@@ -200,6 +215,8 @@ onBeforeUnmount(() => { controller.abort(); readController?.abort(); clearTimeou
 .playback-user-filter { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 13px; }.playback-user-filter > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .playback-target { margin: 9px 0; font-size: 12px; overflow-wrap: anywhere; }.playback-target > p:first-child { display: flex; flex-wrap: wrap; gap: 2px 8px; color: var(--ps-muted); }.playback-target strong { color: var(--ps-blue); font-weight: 600; }.playback-target-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 3px; color: var(--ps-muted); font-size: 11px; }
 .playback-message { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--ps-soft); color: var(--ps-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }.playback-message.is-error { color: var(--ps-error); background: var(--ps-error-bg); }.playback-empty { padding: 60px 12px; color: var(--ps-muted); font-size: 13px; text-align: center; }
+.playback-origin { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; color: var(--ps-muted); font-size: 12px; overflow-wrap: anywhere; }
+.playback-origin .playback-session-badge { max-width: 100%; background: var(--ps-soft); color: var(--ps-text); }
 .playback-session-list { margin-top: 12px; }.playback-session-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 12px; padding: 14px 0; border-bottom: 1px solid var(--ps-outline); }.playback-session-content { min-width: 0; }.playback-session-title { display: flex; align-items: center; gap: 8px; font-size: 13px; }.playback-session-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.playback-item { margin-top: 4px; color: var(--ps-muted); font-size: 12px; overflow-wrap: anywhere; }.playback-session-times { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; color: var(--ps-muted); font-size: 11px; line-height: 1.6; font-variant-numeric: tabular-nums; }.playback-session-badge { flex-shrink: 0; border-radius: 6px; padding: 3px 6px; font-size: 11px; }.playback-session-badge.is-issued { color: var(--ps-blue); background: var(--ps-blue-soft); }.playback-session-badge.is-preparing { color: #94601b; background: #fff3d8; }.dark .playback-session-badge.is-preparing { color: #f0ce8d; background: #45331e; }.playback-release-button { align-self: center; }
 .playback-release-confirm { grid-column: 1 / -1; padding: 12px; border-radius: 12px; color: var(--ps-text); background: var(--ps-soft); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }.playback-release-confirm > div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }.playback-release-error { margin-top: 8px; color: var(--ps-error); }
 .playback-dialog-footer { display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: 12px; padding: 14px 24px max(14px, env(safe-area-inset-bottom)); border-top: 1px solid var(--ps-outline); color: var(--ps-muted); font-size: 11px; }

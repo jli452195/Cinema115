@@ -19,7 +19,24 @@ func (s *MemberPlaybackService) currentPlaybackActor(server, id string) (model.M
 	defer s.mu.RUnlock()
 	r := s.playbackRecordLocked(server, id, key)
 	b := s.bindings[key]
-	if s.deleting[key] || s.deleting[r.UserID] || r.ServerID != server || b.MemberID != "" && b.MemberID != r.UserID || b.MemberID == "" && r.EmbyID != id {
+	x := s.emby.secondaries.Load().byServer(server)
+	if x != nil {
+		if !x.ProxyEnabled || x.apiKey == "" {
+			return model.MemberPlayback{}, playbackActor{}
+		}
+		if b.MemberID == "" {
+			if x.DefaultSource == "deny" {
+				return model.MemberPlayback{}, playbackActor{}
+			}
+			r = x.transient(id)
+		} else {
+			p := s.emby.snapshot()
+			if r.ServerID != p.ServerID || r.EmbyURL != p.URL || b.EmbyURL != x.URL || r.PlaybackOnly {
+				return model.MemberPlayback{}, playbackActor{}
+			}
+		}
+	}
+	if s.deleting[key] || s.deleting[r.UserID] || x == nil && r.ServerID != server || b.MemberID != "" && b.MemberID != r.UserID || b.MemberID == "" && r.EmbyID != id {
 		return model.MemberPlayback{}, playbackActor{}
 	}
 	return r, playbackActor{server, id, r.UserID, b.CreatedAt}
@@ -32,7 +49,7 @@ func retirePlaybackActor(users *model.UserPlaybackDocument, pool *model.Playback
 		return profile != "" && user == profile || actor != "" && s == server && a == actor
 	}
 	for k, l := range users.Leases {
-		if matches(l.ServerID, l.ActorEmbyID, l.UserID) {
+		if matches(actorServer(l), l.ActorEmbyID, l.UserID) {
 			delete(users.Leases, k)
 			delete(users.Stopped, l.EventKey)
 		}

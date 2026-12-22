@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"strm115/backend/internal/client/emby"
@@ -19,11 +20,10 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 		return
 	}
 	p.lastReconcile = now
-	hasLease := false
+	active := make(map[string]bool)
 	for k, l := range p.doc.Leases {
 		if k == l.Key && l.Issued && !l.Stopped && l.ObservationKey != "" && l.ExpiresAt > now.UnixMilli() {
-			hasLease = true
-			break
+			active[l.ServerID] = true
 		}
 	}
 	p.mu.Unlock()
@@ -31,15 +31,34 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 		if err := s.UserPlayback.Reconcile(ctx, nil); err != nil {
 			return
 		}
-		hasLease = hasLease || len(s.UserPlayback.List()) > 0
+		for _, l := range s.UserPlayback.List() {
+			active[actorServer(l)] = true
+		}
 	}
-	if !hasLease {
-		return
+	// 仅向有活跃会话的实际服务器取观测，副服超时不能阻塞其他服的续租。
+	var wg sync.WaitGroup
+	for server := range active {
+		var endpoint playbackEndpoint
+		if x := s.emby.secondaries.Load().byServer(server); x != nil {
+			if !x.ProxyEnabled || x.apiKey == "" {
+				continue
+			}
+			endpoint = playbackEndpoint{x.config(), x}
+		} else {
+			primary := s.emby.snapshot()
+			if server != "" && server != primary.ServerID || primary.ServerID == "" || primary.APIKey == "" {
+				continue
+			}
+			endpoint = playbackEndpoint{EmbyConfig: primary}
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); s.reconcilePlaybackEndpoint(ctx, endpoint, now) }()
 	}
-	cfg := s.emby.snapshot()
-	if cfg.ServerID == "" || cfg.APIKey == "" {
-		return
-	}
+	wg.Wait()
+}
+
+func (s *MemberPlaybackService) reconcilePlaybackEndpoint(ctx context.Context, cfg playbackEndpoint, now time.Time) {
+	p := s.Pool
 	client, ok := s.NewEmby(cfg.URL, cfg.APIKey).(interface {
 		PlaybackSessions(context.Context) ([]emby.PlaybackSession, error)
 	})
@@ -52,8 +71,7 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	current := s.emby.snapshot()
-	if current.ServerID != cfg.ServerID || current.URL != cfg.URL || current.APIKey != cfg.APIKey {
+	if !s.endpointCurrent(cfg) {
 		return
 	}
 	actors := make(map[string]playbackActor, len(sessions))
@@ -101,7 +119,7 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 		u.mu.Lock()
 		events := make([]PlaybackEvent, 0, len(playback))
 		for _, l := range u.doc.Leases {
-			if at := playback[l.ObservationKey]; actors[l.ObservationKey].matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) && freshPlaybackEvidence(at, now) && at >= l.IssuedAt {
+			if at := playback[l.ObservationKey]; actors[l.ObservationKey].matches(actorServer(l), l.ActorEmbyID, l.UserID, l.BindingVersion) && freshPlaybackEvidence(at, now) && at >= l.IssuedAt {
 				events = append(events, PlaybackEvent{key: l.EventKey, userGeneration: l.Generation})
 			}
 		}

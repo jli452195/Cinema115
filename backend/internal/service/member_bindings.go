@@ -20,7 +20,7 @@ func (s *MemberPlaybackService) directoryRecords() []model.MemberPlayback {
 		records = append(records, r)
 	}
 	for id, b := range s.bindings {
-		if _, ok := s.records[id]; !ok {
+		if _, ok := s.records[id]; !ok && s.emby.secondaries.Load().byServer(b.ServerID) == nil {
 			records = append(records, model.MemberPlayback{UserID: id, ServerID: b.ServerID, EmbyID: b.EmbyUserID, EmbyName: b.EmbyName, EmbyURL: b.EmbyURL, Provisioned: true})
 		}
 	}
@@ -39,6 +39,9 @@ func (s *MemberPlaybackService) playbackRecords() []model.MemberPlayback {
 	}
 	for _, b := range s.bindings {
 		r := s.records[b.MemberID]
+		if b.ServerID != r.ServerID {
+			continue
+		}
 		r.EmbyID, r.EmbyName = b.EmbyUserID, b.EmbyName
 		records = append(records, r)
 	}
@@ -58,32 +61,48 @@ func (s *MemberPlaybackService) bindingList() []model.MemberEmbyBinding {
 	s.mu.RLock()
 	out := make([]model.MemberEmbyBinding, 0, len(s.bindings))
 	for _, b := range s.bindings {
-		out = append(out, b)
+		out = append(out, s.bindingView(b))
 	}
 	s.mu.RUnlock()
 	slices.SortFunc(out, func(a, b model.MemberEmbyBinding) int {
 		if n := strings.Compare(a.EmbyName, b.EmbyName); n != 0 {
 			return n
 		}
-		return strings.Compare(a.EmbyUserID, b.EmbyUserID)
+		if n := strings.Compare(a.EmbyUserID, b.EmbyUserID); n != 0 {
+			return n
+		}
+		return strings.Compare(a.ServerID, b.ServerID)
 	})
 	return out
 }
 
-func (s *MemberPlaybackService) BindEmbyAccount(ctx context.Context, memberID, embyID string, login, confirm bool) (model.MemberEmbyBinding, error) {
+func (s *MemberPlaybackService) bindingView(b model.MemberEmbyBinding) model.MemberEmbyBinding {
+	if x := s.emby.secondaries.Load().byServer(b.ServerID); x != nil {
+		b.ServerName, b.IsSecondary, b.LoginAllowed = x.Name, true, false
+	}
+	return b
+}
+
+var errSecondaryLogin = memberError("副 Emby 关联账号仅共享 115 播放来源，不可登录个人中心")
+
+func (s *MemberPlaybackService) BindEmbyAccount(ctx context.Context, memberID, embyID string, login, confirm bool, servers ...string) (model.MemberEmbyBinding, error) {
 	if login {
 		return model.MemberEmbyBinding{}, errAdminBindingLogin
 	}
-	return s.bindEmby(ctx, memberID, embyID, false, confirm, nil)
+	return s.bindEmby(ctx, memberID, embyID, false, confirm, nil, servers...)
 }
 
 type embyAuthenticator interface {
 	AuthenticateUser(context.Context, string, string) (emby.ManagedUser, string, error)
 }
 
-func (s *MemberPlaybackService) BindEmbyWithPassword(ctx context.Context, memberID, name, password string, login bool) (model.MemberEmbyBinding, error) {
+func (s *MemberPlaybackService) BindEmbyWithPassword(ctx context.Context, memberID, name, password string, login bool, servers ...string) (model.MemberEmbyBinding, error) {
 	var empty model.MemberEmbyBinding
-	c := s.emby.snapshot()
+	primary := s.emby.snapshot()
+	c := s.bindingEndpoint(primary, servers...)
+	if c.ServerID != primary.ServerID && login {
+		return empty, errSecondaryLogin
+	}
 	if c.ServerID == "" || c.APIKey == "" || strings.TrimSpace(name) == "" || len(name) > 128 || password == "" || len(password) > 128 {
 		return empty, memberError("请输入有效的 Emby 用户名和密码")
 	}
@@ -98,7 +117,7 @@ func (s *MemberPlaybackService) BindEmbyWithPassword(ctx context.Context, member
 	if remote.Policy["IsAdministrator"] == true {
 		return empty, memberError("不能自助关联 Emby 管理员")
 	}
-	return s.bindEmby(ctx, memberID, remote.ID, login, true, &c)
+	return s.bindEmby(ctx, memberID, remote.ID, login, true, &c, c.ServerID)
 }
 
 func reservedEmbyName(name string) bool {
@@ -206,14 +225,18 @@ func bindingCandidateError(r model.MemberPlayback, constraints storage.MemberBin
 }
 
 // 成员变更共用创建锁。提交时复核连接和在途请求，再一起发布绑定及登录代次。
-func (s *MemberPlaybackService) bindEmby(ctx context.Context, memberID, embyID string, login, confirm bool, self *EmbyConfig) (model.MemberEmbyBinding, error) {
+func (s *MemberPlaybackService) bindEmby(ctx context.Context, memberID, embyID string, login, confirm bool, self *EmbyConfig, servers ...string) (model.MemberEmbyBinding, error) {
 	var empty model.MemberEmbyBinding
 	if err := s.lockCreation(ctx); err != nil {
 		return empty, err
 	}
 	defer s.unlock()
-	c := s.emby.snapshot()
-	if c.ServerID == "" || c.APIKey == "" || self != nil && (self.ServerID != c.ServerID || self.URL != c.URL || self.APIKey != c.APIKey) {
+	primary := s.emby.snapshot()
+	c := s.bindingEndpoint(primary, servers...)
+	if c.ServerID != primary.ServerID && login {
+		return empty, errSecondaryLogin
+	}
+	if primary.ServerID == "" || primary.APIKey == "" || c.ServerID == "" || c.APIKey == "" || self != nil && (self.ServerID != c.ServerID || self.URL != c.URL || self.APIKey != c.APIKey) {
 		return empty, memberError("Emby 服务配置已变化，请重试")
 	}
 	id := embyProfileID(c.ServerID, embyID)
@@ -221,7 +244,7 @@ func (s *MemberPlaybackService) bindEmby(ctx context.Context, memberID, embyID s
 		return empty, memberError("请选择其他 Emby 账号，不能关联自身")
 	}
 	client := s.NewEmby(c.URL, c.APIKey)
-	owner, err := s.bindingOwner(ctx, c, client, memberID, self == nil)
+	owner, err := s.bindingOwner(ctx, primary, s.NewEmby(primary.URL, primary.APIKey), memberID, self == nil)
 	if err != nil {
 		return empty, err
 	}
@@ -244,14 +267,14 @@ func (s *MemberPlaybackService) bindEmby(ctx context.Context, memberID, embyID s
 	// 登录许可代次使用微秒，快速关闭再开启也不会复活旧会话。
 	now := time.Now().UnixMicro()
 	b := model.MemberEmbyBinding{ServerID: c.ServerID, EmbyURL: c.URL, EmbyUserID: embyID, EmbyName: remote.Name, MemberID: memberID, LoginAllowed: login, CreatedAt: now, UpdatedAt: now}
-	if err := s.publishBinding(ctx, c, id, b, false); err != nil {
+	if err := s.publishBinding(ctx, primary, id, b, false); err != nil {
 		return empty, err
 	}
 	delete(s.sessions, id)
 	if s.ClearDirectLinks != nil {
 		s.ClearDirectLinks()
 	}
-	return b, nil
+	return s.bindingView(b), nil
 }
 
 func (s *MemberPlaybackService) publishBinding(ctx context.Context, c EmbyConfig, id string, b model.MemberEmbyBinding, remove bool) error {
@@ -316,17 +339,20 @@ func (s *MemberPlaybackService) changeEmbyBinding(ctx context.Context, memberID,
 	c := s.emby.snapshot()
 	id := embyProfileID(server, embyID)
 	b := s.binding(id)
-	if server == "" || c.ServerID != server || c.APIKey == "" || memberID == "" || b.MemberID != memberID || s.deletionBlocked(id) || s.deletionBlocked(memberID) {
+	if server == "" || s.bindingEndpoint(c, server).ServerID != server || c.APIKey == "" || memberID == "" || b.MemberID != memberID || s.deletionBlocked(id) || s.deletionBlocked(memberID) {
 		return empty, memberError("关联不存在、归属不符或正在删除")
 	}
 	if personal {
 		r := s.record(memberID)
-		if !r.Provisioned || r.Administrator || r.PlaybackOnly || r.ServerID != server || s.binding(memberID).MemberID != "" {
+		if !r.Provisioned || r.Administrator || r.PlaybackOnly || r.ServerID != c.ServerID || s.binding(memberID).MemberID != "" {
 			return empty, memberError("仅普通主成员本人可管理关联账号")
 		}
 	}
 	if allowed != nil {
 		if *allowed {
+			if server != c.ServerID {
+				return empty, errSecondaryLogin
+			}
 			client := s.NewEmby(c.URL, c.APIKey)
 			owner, err := s.bindingOwner(ctx, c, client, memberID, false)
 			if err != nil {
@@ -341,7 +367,7 @@ func (s *MemberPlaybackService) changeEmbyBinding(ctx context.Context, memberID,
 			}
 		}
 		if b.LoginAllowed == *allowed {
-			return b, nil
+			return s.bindingView(b), nil
 		}
 		b.LoginAllowed = *allowed
 		b.UpdatedAt = max(b.UpdatedAt+1, time.Now().UnixMicro())
@@ -352,5 +378,5 @@ func (s *MemberPlaybackService) changeEmbyBinding(ctx context.Context, memberID,
 	if allowed == nil && s.ClearDirectLinks != nil {
 		s.ClearDirectLinks()
 	}
-	return b, nil
+	return s.bindingView(b), nil
 }

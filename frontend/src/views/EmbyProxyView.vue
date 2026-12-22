@@ -7,6 +7,7 @@ import EmbyForeignServerNotice from '../components/EmbyForeignServerNotice.vue'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import P115PrimaryStatus from '../components/P115PrimaryStatus.vue'
 import SettingSwitch from '../components/SettingSwitch.vue'
+import SecondaryEmbyPanel from '../components/SecondaryEmbyPanel.vue'
 import type { P115Account } from '../types/p115Accounts'
 import { p115Request } from '../lib/p115-api'
 import { embyRequest } from '../types/emby'
@@ -21,6 +22,7 @@ const config = ref<Config>({ ...defaults })
 const allowDownload = ref(false)
 const status = ref<Status>()
 const devicePolicy = ref<InstanceType<typeof PlaybackDevicePolicy>>()
+const secondaryPanel = ref<InstanceType<typeof SecondaryEmbyPanel>>()
 const foreignNotice = ref<InstanceType<typeof EmbyForeignServerNotice>>()
 const archiving = ref(false)
 const accounts = ref<P115Account[]>([])
@@ -41,12 +43,13 @@ const runtimeLabel = computed(() => {
 const runtimeTone = computed(() => status.value?.error ? 'danger' : status.value?.listening ? 'success' : undefined)
 const savedWithoutListener = computed(() => status.value?.config.enabled && !status.value.listening)
 const pendingEnable = computed(() => loaded.value && config.value.enabled !== status.value?.config.enabled)
-const hasUnfinishedWork = computed(() => dirty.value || devicePolicy.value?.dirty)
+const hasUnfinishedWork = computed(() => dirty.value || devicePolicy.value?.dirty || secondaryPanel.value?.dirty)
 
 async function load() {
   if (busy.value) return
   operation.value = 'load'
   void foreignNotice.value?.refresh()
+  void secondaryPanel.value?.refresh()
   readError.value = ''
   accountError.value = ''
   const results = await Promise.allSettled([
@@ -224,6 +227,7 @@ onBeforeUnmount(() => { lifecycle.abort(); window.removeEventListener('beforeunl
         </form>
       </section>
       <PlaybackDevicePolicy ref="devicePolicy" :token="token" class="min-w-0" />
+      <SecondaryEmbyPanel ref="secondaryPanel" :token="token" :primary-port="status?.config.port" />
     </div>
   </ManagementLayout>
 </template>

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -96,6 +97,13 @@ func TestMemberBindingAPI(t *testing.T) {
 		}
 		return data
 	}
+	proxy, err := service.NewEmbyProxy(ctx, db, nil, accounts, func(service.EmbyProxyConfig) http.Handler { return http.NotFoundHandler() })
+	must(err)
+	defer proxy.Close()
+	secondaries, err := service.NewSecondaryEmbyService(ctx, members, proxy, 3002)
+	must(err)
+	defer secondaries.Close()
+	RegisterSecondaryEmby(r.Group("/api/admin", PortalAuthenticated(auth), PortalAdminOnly()), secondaries)
 	const personal = "/api/me/playback"
 	const base = "/api/admin/members/"
 	create := base + u.ID + "/bindings"
@@ -156,4 +164,78 @@ func TestMemberBindingAPI(t *testing.T) {
 	call("PATCH", self, owner, `{"loginAllowed":true}`, 200)
 	call("DELETE", self, owner, "", 200)
 	call("GET", personal, owner, "", 200)
+	t.Run("Secondary", func(t *testing.T) {
+		const root = "/api/admin/emby/secondaries"
+		var attempts atomic.Int32
+		side := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enc := json.NewEncoder(w)
+			if r.URL.Path == "/emby/Users/AuthenticateByName" {
+				attempts.Add(1)
+				var in struct{ Username, Pw string }
+				if json.NewDecoder(r.Body).Decode(&in) != nil || in.Pw != "test-pass" || r.Header.Get("X-Emby-Token") != "" {
+					w.WriteHeader(401)
+					return
+				}
+				account := alt
+				account.Policy = map[string]any{"IsAdministrator": in.Username == "admin"}
+				_ = enc.Encode(gin.H{"User": account, "ServerId": "side"})
+				return
+			}
+			if r.Header.Get("X-Emby-Token") != "test-key" {
+				w.WriteHeader(401)
+				return
+			}
+			switch r.URL.Path {
+			case "/emby/System/Info":
+				_ = enc.Encode(gin.H{"Id": "side", "ServerName": "remote", "Version": "4"})
+			case "/emby/Users":
+				_ = enc.Encode([]emby.ManagedUser{alt})
+			case "/emby/Users/" + alt.ID:
+				_ = enc.Encode(alt)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer side.Close()
+		call("GET", root, owner, "", 403)
+		var saved struct{ Secondary service.SecondaryEmbyView }
+		body := fmt.Sprintf(`{"url":%q,"apiKey":"test-key","name":"alias","proxyPort":9201}`, side.URL)
+		must(json.Unmarshal([]byte(call("POST", root, admin, body, 200)), &saved))
+		if saved.Secondary.ServerID != "side" || !saved.Secondary.HasAPIKey || saved.Secondary.DirectLinkCacheMinutes != 9 {
+			t.Fatal("副服响应错误")
+		}
+		url := root + "/" + saved.Secondary.ID
+		call("POST", root+"/test", admin, fmt.Sprintf(`{"url":%q,"id":%q}`, side.URL, saved.Secondary.ID), 200)
+		if !strings.Contains(call("GET", url+"/users", admin, "", 200), `"bindableAsSecondary":true`) {
+			t.Fatal("副服候选错误")
+		}
+		call("PATCH", url, admin, `{"debug":true,"directLinkCacheMinutes":0}`, 200)
+		call("DELETE", url+"/direct-links", admin, "", 200)
+		body = `{"serverId":"side","embyUserId":"` + alt.ID + `"}`
+		call("POST", create, admin, body, 200)
+		if !strings.Contains(call("GET", url+"/users", admin, "", 200), u.ID) {
+			t.Fatal("副服绑定缺主成员")
+		}
+		path := "/side/" + alt.ID
+		call("PATCH", create+path, admin, `{"loginAllowed":false}`, 200)
+		call("PATCH", personal+"/bindings"+path, owner, `{"loginAllowed":true}`, 400)
+		call("DELETE", create+path, admin, "", 200)
+		for _, payload := range []string{
+			`{"serverId":"side","username":"second","password":"wrong"}`,
+			`{"serverId":"side","username":"admin","password":"test-pass"}`,
+			`{"serverId":"side","username":"second","password":"test-pass","loginAllowed":true}`,
+		} {
+			call("POST", personal+"/bindings", owner, payload, 400)
+		}
+		count := attempts.Load()
+		data := call("POST", personal+"/bindings", owner, `{"serverId":"side","username":"second","password":"test-pass"}`, 200)
+		if attempts.Load() != count+1 || strings.Contains(data, side.URL) || !strings.Contains(data, `"isSecondary":true`) || !strings.Contains(data, `"serverName":"alias"`) {
+			t.Fatal("个人中心未隔离副服或重复验证密码")
+		}
+		call("DELETE", personal+"/bindings"+path, owner, "", 200)
+		call("DELETE", url, admin, "", 200)
+		if !strings.Contains(call("GET", root, admin, "", 200), `"secondaries":[]`) {
+			t.Fatal("删除副服失败")
+		}
+	})
 }

@@ -103,6 +103,9 @@ func embyMappedRefreshPath(raw string, mappings [][2]string) (string, error) {
 // QueueMediaRefresh 仅做内存去重，不访问网络或数据库，也不为每个文件启动协程。
 func (s *EmbyService) QueueMediaRefresh(paths []string) {
 	s.queueMediaRefresh(paths, "")
+	for _, instance := range s.secondaries.Load().instances() {
+		instance.refresh.queueMediaRefresh(paths, "")
+	}
 }
 
 // 补集仅刷新原媒体库中显式映射过的输出，避免把本机未映射路径发送到其他服务。

@@ -17,6 +17,8 @@ import (
 )
 
 type EmbyProxyConfig struct {
+	SecondaryID            string `json:"-"`
+	ServerID               string `json:"-"`
 	Enabled                bool   `json:"enabled"`
 	Debug                  bool   `json:"debug"`
 	DirectLinkCacheMinutes int    `json:"directLinkCacheMinutes"`
@@ -67,6 +69,7 @@ type embyProxyConfigStore interface {
 
 // EmbyProxy 管理独立监听，绑定或保存失败时保留正在运行的监听。
 type EmbyProxy struct {
+	secondaries  *SecondaryEmbyService
 	Logs         *EmbyProxyLogs
 	mu           sync.Mutex
 	store        embyProxyConfigStore
@@ -120,6 +123,21 @@ func (s *EmbyProxy) Status() EmbyProxyStatus {
 	return EmbyProxyStatus{Config: c, Listening: s.server != nil, Error: s.lastError}
 }
 
+// 按实际 TCP 端口比较，含省略的协议默认端口和带前导零的端口。
+func embyUpstreamPort(u *url.URL) (int, error) {
+	if u.Port() == "" {
+		if u.Scheme == "https" {
+			return 443, nil
+		}
+		return 80, nil
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	if err != nil || port == 0 {
+		return 0, fmt.Errorf("Emby 上游端口须为 1～65535")
+	}
+	return int(port), nil
+}
+
 func normalizeEmbyProxy(c EmbyProxyConfig) (EmbyProxyConfig, error) {
 	if c.DirectLinkCacheMinutes < 0 || c.DirectLinkCacheMinutes > 30 {
 		return c, fmt.Errorf("直链缓存时间须为 0～30 分钟，0 表示关闭")
@@ -136,7 +154,11 @@ func normalizeEmbyProxy(c EmbyProxyConfig) (EmbyProxyConfig, error) {
 		}
 		u, _ := url.Parse(c.URL)
 		// 禁止使用与监听相同的上游端口，避免通过 NAS 别名绕过循环检查。
-		if u.Port() == strconv.Itoa(c.Port) {
+		port, err := embyUpstreamPort(u)
+		if err != nil {
+			return c, err
+		}
+		if port == c.Port {
 			return c, fmt.Errorf("Emby 上游端口不能与反代监听端口相同")
 		}
 	}
@@ -159,6 +181,9 @@ func (s *EmbyProxy) apply(ctx context.Context, input EmbyProxyConfig, persist fu
 	c, err := normalizeEmbyProxy(input)
 	if err != nil {
 		return err
+	}
+	if s.secondaries != nil && s.secondaries.portUsed(c.Port, "") {
+		return fmt.Errorf("端口与已配置的副 Emby 反代冲突")
 	}
 	// 主账号已删除时仍可停用反代。
 	if c.Enabled {

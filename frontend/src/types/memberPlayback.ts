@@ -6,6 +6,8 @@ export function memberNeedsReview(member: MemberPlayback) {
  return ['missing', 'deleted', 'other_server'].includes(member.embyState || '')
 }
 export interface MemberEmbyBinding {
+  serverName?: string
+  isSecondary?: boolean
   serverId: string
   embyUserId: string
   memberId: string
@@ -95,15 +97,19 @@ export interface MemberBindingResult {
 export function bindingPath(binding: MemberEmbyBinding) {
   return `/bindings/${encodeURIComponent(binding.serverId)}/${encodeURIComponent(binding.embyUserId)}`
 }
+export function isSecondaryBinding(binding: MemberEmbyBinding) {
+  return Boolean(binding.isSecondary || binding.serverName)
+}
 export function changeMemberBinding(token: string, signal: AbortSignal, memberId: string,
-  change: BindingChange | { method: 'POST'; embyUserId: string; confirmPersonalShare: boolean }): Promise<MemberBindingResult> {
+  change: BindingChange | { method: 'POST'; serverId?: string; embyUserId: string; confirmPersonalShare: boolean }): Promise<MemberBindingResult> {
   const base = `/api/admin/members/${encodeURIComponent(memberId)}`
   if (change.method === 'POST') {
-    const { embyUserId, confirmPersonalShare } = change
-    return request(token, signal, base + '/bindings', { embyUserId, loginAllowed: false, confirmPersonalShare })
+    const { embyUserId, confirmPersonalShare, serverId } = change
+    return request(token, signal, base + '/bindings', { serverId, embyUserId, loginAllowed: false, confirmPersonalShare })
   }
   // 管理员只能撤销登录许可，授权必须由主成员本人完成。
   if (change.method === 'PATCH' && change.loginAllowed) throw new Error('仅主成员本人可开启关联登录。')
+  if (change.method === 'PATCH' && isSecondaryBinding(change.binding)) throw new Error('副 Emby 仅支持播放。')
   return request(token, signal, base + bindingPath(change.binding), change.method === 'PATCH' ? { loginAllowed: false } : undefined, change.method)
 }
 async function request(token: string, signal: AbortSignal, url: string, body?: object, method = body ? 'POST' : 'GET') {

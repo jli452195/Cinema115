@@ -26,7 +26,10 @@ func (s *MemberPlaybackService) authorizePersonalDonor(ctx context.Context, a P1
 }
 
 // 只将实际发起请求的账号交给 Emby 核验，网盘归属仍使用原成员。
-func (s *MemberPlaybackService) playbackUserAs(ctx context.Context, r model.MemberPlayback, actual string) (emby.ManagedUser, error) {
+func (s *MemberPlaybackService) playbackUserAs(ctx context.Context, c playbackEndpoint, r model.MemberPlayback, actual string) (emby.ManagedUser, error) {
+	if c.secondary != nil {
+		return s.secondaryUser(ctx, c, actual)
+	}
 	if actual != "" {
 		r.EmbyID = actual
 	}
@@ -38,7 +41,7 @@ func (s *MemberPlaybackService) playbackUserAs(ctx context.Context, r model.Memb
 }
 
 // Apply mandatory restrictions on first use, without requiring prior enrollment.
-func (s *MemberPlaybackService) ensureOriginalPlayback(ctx context.Context, r model.MemberPlayback, u emby.ManagedUser) error {
+func (s *MemberPlaybackService) ensureOriginalPlayback(ctx context.Context, c playbackEndpoint, u emby.ManagedUser) error {
 	if memberPolicyMatchesExpected(u.Policy, playbackRestrictions(u.Policy)) {
 		return nil
 	}
@@ -46,13 +49,10 @@ func (s *MemberPlaybackService) ensureOriginalPlayback(ctx context.Context, r mo
 		return err
 	}
 	defer s.unlock()
-	c, client, err := s.config()
-	if err != nil {
-		return err
-	}
-	if c.ServerID != r.ServerID || c.URL != r.EmbyURL || u.ID == "" {
+	if !s.endpointCurrent(c) || u.ID == "" {
 		return ErrAccountChanged
 	}
+	client := s.NewEmby(c.URL, c.APIKey)
 	latest, err := client.ManagedUser(ctx, u.ID)
 	if err != nil || latest.ID != u.ID {
 		return memberError("无法核验 Emby 原文件播放限制")

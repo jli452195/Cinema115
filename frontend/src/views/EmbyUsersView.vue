@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { useSlidingIndicator } from '../composables/useSlidingIndicator'
 import ManagementLayout from '../components/ManagementLayout.vue'
+import { secondaryEmby, type SecondaryEmbyView } from '../types/embySecondary'
 import MemberPlaybackEditor from '../components/MemberPlaybackEditor.vue'
 import UserPlaybackSessions from '../components/UserPlaybackSessions.vue'
 import MemberDeletionPanel from '../components/MemberDeletionPanel.vue'
@@ -12,6 +13,9 @@ import { playbackActivity, playbackTargetName, type PlaybackSessionsSnapshot, ty
 const props = defineProps<{ token: string }>()
 defineEmits<{ logout: [] }>()
 const members = ref<MemberPlayback[]>([])
+const secondaries = ref<SecondaryEmbyView[]>([])
+const secondaryFailed = ref(false), secondaryReading = ref(false)
+let secondaryRequest: AbortController | undefined
 const settings = ref<MemberSettings>({ enabled: false, libraryIds: [], allowDownload: false })
 const proxyListening = ref(false), statusLoaded = ref(false)
 const directoryKnown = ref(false)
@@ -89,11 +93,31 @@ function afterArchive() {
  deletionPanel.value?.refresh()
  void load(false, false)
 }
+async function loadSecondaries() {
+ // 副服列表独立读取，不阻塞主服用户目录，也不接受上次刷新迟到的响应。
+ secondaryRequest?.abort()
+ const current = secondaryRequest = new AbortController()
+ const signal = AbortSignal.any([lifecycle.signal, current.signal])
+ secondaryReading.value = true
+ try {
+  const data = await secondaryEmby(props.token, signal).list()
+  if (signal.aborted) return
+  secondaries.value = data.secondaries ?? []
+  secondaryFailed.value = false
+ } catch {
+  if (signal.aborted) return
+  secondaries.value = []
+  secondaryFailed.value = true
+ } finally {
+  if (!signal.aborted) secondaryReading.value = false
+ }
+}
 async function load(discard = false, checkDrives = true) {
  if (busy.value) return
  if (dirtyUsers.value.size && !discard) { confirmDiscard.value = true; return }
  loading.value = true; error.value = ''; statusGeneration++
  void foreignNotice.value?.refresh()
+ void loadSecondaries()
  let directoryLoaded = false
  try {
   const [data, serviceStatus] = await Promise.all([memberRequest(props.token, lifecycle.signal, '/users'), memberRequest(props.token, lifecycle.signal, '/settings')])
@@ -179,7 +203,11 @@ function onReturn() {
  else void readDriveStatuses()
 }
 onBeforeRouteLeave(() => !dirtyUsers.value.size || window.confirm('有未保存的播放账号修改，离开后将丢弃。是否离开？'))
-onMounted(() => { void load(false, false); window.addEventListener('focus', onReturn); document.addEventListener('visibilitychange', onReturn) })
+onMounted(() => {
+ void load(false, false)
+ window.addEventListener('focus', onReturn)
+ document.addEventListener('visibilitychange', onReturn)
+})
 onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.removeEventListener('focus', onReturn); document.removeEventListener('visibilitychange', onReturn) })
 </script>
 <template>
@@ -189,6 +217,10 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
     @busy="mark(busyUsers, 'archive', $event)" @archived="afterArchive" />
   <section v-if="statusLoaded" class="mb-5 flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300" aria-label="全局媒体访问状态"><span>反代：{{ proxyListening ? '运行中' : '未运行，播放和下载入口不可用' }}</span><span v-if="proxyListening">播放需 Emby 授权及有效网盘</span><span>原文件下载：{{ settings.allowDownload ? (proxyListening ? '已开放' : '已允许，待 302 启动') : '已关闭' }}</span><RouterLink to="/emby/proxy" class="text-blue-600 dark:text-blue-300">管理播放与下载</RouterLink></section>
   <section class="users-toolbar" aria-label="用户筛选">
+   <div v-if="secondaryFailed" role="status" class="mb-3 flex flex-wrap items-center gap-x-3 rounded-lg bg-amber-50 px-3 py-1 text-xs leading-5 text-amber-800 dark:bg-amber-400/10 dark:text-amber-200">
+    <span>副 Emby 列表读取失败，暂时只能添加主服关联。</span>
+    <button type="button" class="min-h-11 underline disabled:opacity-50" :disabled="secondaryReading" @click="loadSecondaries">{{ secondaryReading ? '正在读取副 Emby 列表…' : '重试读取副 Emby 列表' }}</button>
+   </div>
    <div class="users-toolbar-heading">
     <div class="users-title-group"><h2>Emby 用户 <span>{{ directoryKnown ? currentCount : loading ? '读取中' : '待核实' }}</span></h2><details class="users-help"><summary aria-label="用户管理说明"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9" /><path d="M12 10v6M12 7.5v.5" stroke-linecap="round" /></svg></summary><div class="users-help-panel"><p>用户数包含正常及已停用账号；待核实与待清理记录单独列出。</p><p>“需关注”筛选网盘待就绪或账号异常的记录。刷新同时核实 Emby 用户与网盘状态。</p><p>媒体库、分级、设备及下载权限由 Emby 管理，Cinema115 不会覆盖。所有用户仅允许原文件播放。</p></div></details></div>
     <div class="users-search"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><input v-model="query" type="search" aria-label="搜索 Emby 用户" placeholder="搜索用户名或 ID" /></div>
@@ -205,7 +237,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
   <div v-if="confirmDiscard" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">刷新会丢弃未保存的修改。<button class="underline" :disabled="busy" @click="load(true)">放弃修改并刷新</button><button @click="confirmDiscard = false">继续编辑</button></div>
   <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
    <div v-for="m in currentMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-    <MemberPlaybackEditor :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+    <MemberPlaybackEditor :secondaries="secondaries" :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
    </div>
   </div>
   <details v-if="reviewMembers.length" :open="reviewOpen || !!query || !!childOwner" class="mt-6 rounded-2xl border border-amber-200 bg-white p-5 dark:border-amber-900 dark:bg-slate-900" @toggle="reviewOpen = ($event.target as HTMLDetailsElement).open">
@@ -213,7 +245,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
    <p class="my-4 text-xs leading-6 text-slate-500 dark:text-slate-400">保留原业务关联，核实后可预览清理影响。不会因刷新自动清理，也不会关联同名新账号。</p>
    <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
     <div v-for="m in reviewMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-     <MemberPlaybackEditor :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+     <MemberPlaybackEditor :secondaries="secondaries" :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
     </div>
    </div>
    <p v-if="!reviewMembers.some(m => visible.has(m.userId))" class="text-sm text-slate-500 dark:text-slate-400">没有符合筛选条件的待核实或待清理记录</p>

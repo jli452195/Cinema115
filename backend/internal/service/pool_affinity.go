@@ -78,7 +78,11 @@ func (l *PoolLease) commitAssignment(d *model.PlaybackPoolDocument) error {
 			d.Generation++ // A recovered older preparation must not rewind the fence.
 			generation = d.Generation
 		}
-		d.Assignments[l.Record.UserID] = model.PlaybackPoolAssignment{AccountID: l.Account.ID, UID: l.Account.UID, Generation: generation}
+		a := model.PlaybackPoolAssignment{AccountID: l.Account.ID, UID: l.Account.UID, Generation: generation}
+		if l.Record.BindingVersion == 0 && l.Record.ServerID != "" && l.Record.UserID == embyProfileID(l.Record.ServerID, l.Record.ActorEmbyID) {
+			a.StandaloneServerID = l.Record.ServerID
+		}
+		d.Assignments[l.Record.UserID] = a
 	}
 	return nil
 }

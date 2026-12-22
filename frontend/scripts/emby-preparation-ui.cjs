@@ -22,7 +22,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       ? { ...current, hasForeign, totalMembers: 12, totalChildren: 4, totalBindings: 5, totalPersonalDrives: 6, totalIncomplete: 2, totalInvites: 3, servers: [oldServer] }
       : { ...current, hasForeign, totalMembers: 0, totalChildren: 0, totalPersonalDrives: 0, totalIncomplete: 0, totalInvites: 0, servers: [] }
     let hasForeign = false, failSummary = true, failArchive = false, userPage = false
-    let proxyReads = 0, summaryReads = 0, userReads = 0, settingsReads = 0
+    let proxyReads = 0, summaryReads = 0, userReads = 0, settingsReads = 0, secondaryReads = 0
     await page.route('**/api/**', async route => {
       const req = route.request(), p = new URL(req.url()).pathname; let data = {}, status = 200
       if (req.method() !== 'GET') writes.push({ p, body: req.postDataJSON() })
@@ -43,7 +43,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         const members = hasForeign ? [{ userId: 'old-user', embyId: 'old-id', embyName: '旧用户', embyState: 'other_server', source: 'primary' }] : []
         const pending = p.endsWith('/deletions') && hasForeign ? [{ key: 'old-pending', name: '旧服务未完成创建' }] : []
         data = { members, settings: playbackSettings, proxy: { listening: proxy.enabled }, pending, jobs: [], sessions: [] }
-      } else if (p === '/api/admin/p115/accounts') {
+      } else if (p === '/api/admin/emby/secondaries') { secondaryReads++; data = { secondaries: [] } }
+      else if (p === '/api/admin/p115/accounts') {
         if (failAccountRead) { status = 500; data = { error: '模拟账号读取失败' } }
         else data = { accounts: [{ id: 'main', primary: true, configured: true, name: '主账号' }, { id: 'pool', primary: false, configured: true, name: '小号 A' }] }
       } else if (p.endsWith('/device-policy')) { if (req.method() === 'POST') policy = req.postDataJSON(); data = policy }
@@ -160,9 +161,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
           const { left, top, width } = card.getBoundingClientRect()
           return { left, top, width }
         }))
-        assert.equal(proxyCards.length, 3)
+        assert.equal(proxyCards.length, 4)
         assert.ok(proxyCards.every(({ left, width }) => left === proxyCards[0].left && width === proxyCards[0].width && width <= 920))
-        assert.ok(proxyCards[0].top < proxyCards[1].top && proxyCards[1].top < proxyCards[2].top)
+        assert.ok(proxyCards.every((card, index) => !index || card.top > proxyCards[index - 1].top))
         await page.screenshot({ path: path.join(__dirname, '../test-results/proxy-page-' + theme + '-' + width + '.png'), fullPage: true })
       }
     }
@@ -250,14 +251,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const cleanup = page.getByRole('button', { name: /账号清理/ })
     await cleanup.getByLabel('1 项待处理').waitFor()
     await verifyWarning()
-    const previousUsers = userReads, previousSettings = settingsReads
+    const previousUsers = userReads, previousSettings = settingsReads, previousSecondaries = secondaryReads
     const taskRefresh = page.waitForResponse(response => response.url().endsWith('/member-playback/deletions') && response.request().method() === 'GET')
     await confirmArchive()
     assert((await taskRefresh).ok())
     await cleanup.locator('.cleanup-badge').waitFor({ state: 'detached' })
     assert(await cleanup.isVisible())
     await review.waitFor({ state: 'detached' })
-    assert(userReads > previousUsers && settingsReads > previousSettings)
+    assert(userReads > previousUsers && settingsReads > previousSettings && secondaryReads > previousSecondaries)
     assert.equal(writes.some(w => w.p.includes('/deletions')), false)
     console.log('旧服务本地清理回归通过，覆盖双入口、清理范围、摘要降级、取消、服务变更、清理任务角标刷新、302 启用及 1440px 和 375px 双主题布局')
     assert.deepEqual(errors, [])

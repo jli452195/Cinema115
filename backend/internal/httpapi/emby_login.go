@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"strm115/backend/internal/service"
 )
 
 func embyLoginRequest(r *http.Request) bool {
@@ -36,6 +38,7 @@ func (h *embyProxyHandler) modifyResponse(resp *http.Response) error {
 	}
 	var login struct {
 		AccessToken string
+		ServerID    string `json:"ServerId"`
 		User        struct {
 			ID   string `json:"Id"`
 			Name string `json:"Name"`
@@ -51,7 +54,13 @@ func (h *embyProxyHandler) modifyResponse(resp *http.Response) error {
 		return nil
 	}
 	if h.cache != nil && h.cache.Members != nil {
-		if err := h.cache.Members.AuthorizeLogin(resp.Request.Context(), h.config.URL, login.User.ID, login.User.Name); err != nil {
+		var authErr error
+		if h.config.SecondaryID != "" && login.ServerID != "" && login.ServerID != h.config.ServerID {
+			authErr = service.ErrLogin
+		} else {
+			authErr = h.cache.Members.AuthorizeLogin(resp.Request.Context(), h.config.PlaybackServer(), login.User.ID, login.User.Name)
+		}
+		if authErr != nil {
 			_ = resp.Body.Close()
 			message := []byte(`{"error":"个人播放尚未就绪，请在网站个人中心检查账号状态或等待播放检查"}`)
 			resp.StatusCode = http.StatusForbidden
@@ -66,7 +75,7 @@ func (h *embyProxyHandler) modifyResponse(resp *http.Response) error {
 			return nil
 		}
 	}
-	if err := h.identities.RememberDevice(h.config.URL, login.AccessToken, login.User.ID, login.SessionInfo.DeviceID, login.SessionInfo.Client); err != nil {
+	if err := h.identities.RememberDevice(h.config.PlaybackServer(), login.AccessToken, login.User.ID, login.SessionInfo.DeviceID, login.SessionInfo.Client); err != nil {
 		h.logs.Add(resp.Request.Context(), "ERROR", "Emby 播放身份保存失败，请检查数据目录后通过反代重新登录")
 		return nil
 	}

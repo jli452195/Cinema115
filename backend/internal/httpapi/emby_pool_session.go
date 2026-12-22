@@ -30,7 +30,7 @@ func (h *embyProxyHandler) capturePoolSession(r *http.Request) *http.Request {
 		return r
 	}
 	token := embyToken(r)
-	user := h.identities.UserID(h.config.URL, token)
+	user := h.identities.UserID(h.config.PlaybackServer(), token)
 	if user == "" {
 		return r
 	}
@@ -39,7 +39,7 @@ func (h *embyProxyHandler) capturePoolSession(r *http.Request) *http.Request {
 		if session == "" || len(session) > 256 {
 			return r
 		}
-		e := poolSessionEvent{captured: h.cache.Members.CapturePlaybackPing(h.config.URL, user, service.DirectLinkKey(token, session))}
+		e := poolSessionEvent{captured: h.cache.Members.CapturePlaybackPing(h.config.PlaybackServer(), user, service.DirectLinkKey(token, session))}
 		return r.WithContext(context.WithValue(r.Context(), poolSessionEventKey{}, e))
 	}
 	if r.Body == nil {
@@ -65,7 +65,7 @@ func (h *embyProxyHandler) capturePoolSession(r *http.Request) *http.Request {
 	if json.Unmarshal(v.IsPaused, &paused) != nil {
 		paused = nil // Optional display metadata must not affect event lifecycle.
 	}
-	e.captured = h.cache.Members.CapturePlaybackEvent(h.config.URL, e.user, e.session, service.DirectLinkKey("playback-client", token), e.item, e.missingSession).WithPlaybackPause(paused)
+	e.captured = h.cache.Members.CapturePlaybackEvent(h.config.PlaybackServer(), e.user, e.session, service.DirectLinkKey("playback-client", token), e.item, e.missingSession).WithPlaybackPause(paused)
 	return r.WithContext(context.WithValue(r.Context(), poolSessionEventKey{}, e))
 }
 

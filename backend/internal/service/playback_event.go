@@ -48,18 +48,21 @@ func observePlaybackState(l *model.UserPlaybackLease, state string, at int64, no
 // Ping has no ItemId. Only an unambiguous authenticated session is eligible;
 // never pick one item when a player reuses a session for several children.
 func (s *MemberPlaybackService) CapturePlaybackPing(server, id, session string) PlaybackEvent {
-	c := s.emby.snapshot()
-	r, actor := s.currentPlaybackActor(c.ServerID, id)
-	if c.URL != server || r.UserID == "" || s.UserPlayback == nil || session == "" {
+	c := s.endpoint(server)
+	if c.ServerID == "" {
 		return PlaybackEvent{}
 	}
-	session, _ = playbackSessionKeys(r, id, session, "")
+	r, actor := s.currentPlaybackActor(c.ServerID, id)
+	if r.UserID == "" || s.UserPlayback == nil || session == "" {
+		return PlaybackEvent{}
+	}
+	session, _ = playbackSessionKeys(r, c.ServerID, id, session, "")
 	u := s.UserPlayback
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	e := PlaybackEvent{poolGenerations: make(map[string]uint64)}
 	for _, l := range u.doc.Leases {
-		if !actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) || l.AuthSession != session || l.ExpiresAt <= u.now().UnixMilli() {
+		if !actor.matches(actorServer(l), l.ActorEmbyID, l.UserID, l.BindingVersion) || l.AuthSession != session || l.ExpiresAt <= u.now().UnixMilli() {
 			continue
 		}
 		if e.userGeneration != 0 {
@@ -81,12 +84,15 @@ func (s *MemberPlaybackService) CapturePlaybackPing(server, id, session string) 
 }
 
 func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client, item string, missingSession bool) PlaybackEvent {
-	c := s.emby.snapshot()
-	r, actor := s.currentPlaybackActor(c.ServerID, id)
-	if c.URL != server || r.UserID == "" {
+	c := s.endpoint(server)
+	if c.ServerID == "" {
 		return PlaybackEvent{}
 	}
-	session, client = playbackSessionKeys(r, id, session, client)
+	r, actor := s.currentPlaybackActor(c.ServerID, id)
+	if r.UserID == "" {
+		return PlaybackEvent{}
+	}
+	session, client = playbackSessionKeys(r, c.ServerID, id, session, client)
 	e := PlaybackEvent{key: DirectLinkKey(r.ServerID, r.UserID, session, item), poolGenerations: make(map[string]uint64)}
 	fallback := ""
 	if missingSession && client != "" {
@@ -100,7 +106,7 @@ func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client
 		p.mu.Lock()
 		e.observedAt = p.now().UnixMilli()
 		for _, l := range p.doc.Leases {
-			if l.ExpiresAt <= p.now().UnixMilli() || !actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
+			if l.ExpiresAt <= p.now().UnixMilli() || !actor.matches(actorServer(l), l.ActorEmbyID, l.UserID, l.BindingVersion) {
 				continue
 			}
 			if !missingSession && l.EventKey == e.key || fallback != "" && l.EventFallback == fallback {

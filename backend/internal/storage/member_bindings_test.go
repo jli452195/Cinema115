@@ -17,12 +17,14 @@ func TestMemberEmbyBindingV86(t *testing.T) {
 	}
 	profile := model.PortalUser{ServerID: "server", EmbyID: "alt", ID: "local", Username: "alt"}
 	must(s.SaveEmbyProfile(ctx, profile))
+	must(s.SaveEmbyProfile(ctx, model.PortalUser{ID: "main", ServerID: "server", EmbyID: "owner"}))
+	must(s.SaveMemberPlayback(ctx, model.MemberPlayback{UserID: "main", ServerID: "server", EmbyID: "owner"}))
 	_, err := s.db.ExecContext(ctx, "DROP TABLE member_emby_bindings; PRAGMA user_version=85")
 	must(err)
 	must(s.initialize(ctx))
 	var version int
 	must(s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version))
-	if version != 86 {
+	if version != schemaVersion {
 		t.Fatal(version)
 	}
 	b := model.MemberEmbyBinding{ServerID: "server", MemberID: "main", EmbyUserID: "alt", EmbyName: "name", EmbyURL: "http://old", CreatedAt: 1, UpdatedAt: 1}

@@ -12,8 +12,9 @@ export interface EmbyMissingExcludedPage { service: string; items: EmbyMissingEx
 export interface EmbySyncSettings { enabled: boolean; intervalDays: number; time: string }
 export interface EmbyConfig { url: string; configured: boolean; libraryIds: string[]; serverId: string; serverName: string; webhookPath: string; webhookBaseUrl: string; refreshAfterOrganize: boolean; refreshPathMappings: string; deepDeleteEnabled: boolean; syncSettings: EmbySyncSettings }
 export interface EmbyStatus { status: string; configured: boolean; count: number; scanned: number; syncedAt: string; lastError: string; webhookAt: string; webhookEvent: string; webhookError: string; pending: number; failed: number; connected: boolean; connectionError: string; eventError: string; metadataPending: number; metadataFailed: number; updatesReady: boolean; updatesError: string; updatesStatus: 'waiting' | 'building' | 'ready' | 'failed'; nextSyncAt: string; syncRetryCount: number; syncRetryAt: string }
-export async function embyRequest(token: string, path: string, signal: AbortSignal, body?: object) {
-  const response = await fetch(path === 'library-check' || path.startsWith('media/') ? catalogAPI(`emby/${path}`) : `/api/admin/emby/${path}`, { method: body === undefined ? 'GET' : 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]), headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+export async function embyRequest(token: string, path: string, signal: AbortSignal, body?: object, method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = body === undefined ? 'GET' : 'POST') {
+  const response = await fetch(path === 'library-check' || path.startsWith('media/') ? catalogAPI(`emby/${path}`) : `/api/admin/emby/${path}`, { method, signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]), headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+  if (method === 'DELETE' && response.status === 204) return {}
   const data = await response.json().catch(() => null)
   if (!response.ok || !data) throw new Error(response.status === 401 ? '登录已过期，请重新登录' : data?.error || `Emby 请求失败（HTTP ${response.status}）`)
   return data

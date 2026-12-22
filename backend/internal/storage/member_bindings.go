@@ -91,15 +91,32 @@ func (s *Store) DeleteMemberEmbyBindingsByMember(ctx context.Context, memberID s
 // 一次读取未完成或已撤销的子账号和个人配置归属，避免管理列表逐行查询。
 type MemberBindingConstraints struct {
 	Children, Owners, Personal map[string]bool
+	Archived                   map[string]model.MemberPlayback
 }
 
 func (s *Store) MemberBindingConstraints(ctx context.Context, server string) (MemberBindingConstraints, error) {
+	return s.memberBindingConstraints(ctx, server, "[]")
+}
+
+// 副服用户没有主服成员行，用当前列表的本地身份编号批量读取归档限制。
+func (s *Store) SecondaryBindingConstraints(ctx context.Context, server string, ids []string) (MemberBindingConstraints, error) {
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return MemberBindingConstraints{}, err
+	}
+	return s.memberBindingConstraints(ctx, server, string(raw))
+}
+
+func (s *Store) memberBindingConstraints(ctx context.Context, server, ids string) (MemberBindingConstraints, error) {
 	var out MemberBindingConstraints
 	rows, err := s.db.QueryContext(ctx, `
- SELECT 'child',record->>'embyId' FROM playback_child_creations WHERE record->>'serverId'=? AND record->>'embyId'<>''
+ SELECT kind,id,'',0,0 FROM (
+ SELECT 'child' AS kind,record->>'embyId' AS id FROM playback_child_creations WHERE record->>'serverId'=? AND record->>'embyId'<>''
  UNION ALL SELECT 'owner',owner_id FROM playback_child_creations
  UNION ALL SELECT 'owner',record->>'ownerUserId' FROM member_playback WHERE record->>'ownerUserId'<>''
- UNION ALL SELECT 'personal',owner_user_id FROM p115_accounts WHERE ownership='member'`, server)
+ UNION ALL SELECT 'personal',owner_user_id FROM p115_accounts WHERE ownership='member')
+ UNION ALL SELECT 'archive',user_id,source,paused,suspended FROM member_archive_guards
+ WHERE blocked=0 AND user_id IN (SELECT value FROM json_each(?))`, server, ids)
 	if err != nil {
 		return out, err
 	}
@@ -107,12 +124,16 @@ func (s *Store) MemberBindingConstraints(ctx context.Context, server string) (Me
 	out.Children = make(map[string]bool)
 	out.Owners = make(map[string]bool)
 	out.Personal = make(map[string]bool)
+	out.Archived = make(map[string]model.MemberPlayback)
 	for rows.Next() {
 		var kind, id string
-		if err := rows.Scan(&kind, &id); err != nil {
+		var guard model.MemberPlayback
+		if err := rows.Scan(&kind, &id, &guard.Source, &guard.ProxyPlaybackDisabled, &guard.Suspended); err != nil {
 			return out, err
 		}
 		switch kind {
+		case "archive":
+			out.Archived[id] = guard
 		case "child":
 			out.Children[id] = true
 		case "owner":

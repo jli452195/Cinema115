@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { createDialogLifecycle } from '../lib/dialog-lifecycle'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import type { SecondaryEmbyView } from '../types/embySecondary'
 import MemberEmbyBindings from './MemberEmbyBindings.vue'
 import EmbyUserAvatar from './EmbyUserAvatar.vue'
 import MemberDriveSourceIcon from './MemberDriveSourceIcon.vue'
@@ -10,7 +11,7 @@ import { useToast } from '../composables/useToast'
 import { memberRequest, memberStage, memberEmbyLabel, type MemberBindingResult, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
 import type { PlaybackActivity, PlaybackCardSummary } from '../types/userPlayback'
 
-const props = defineProps<{ token: string; members: MemberPlayback[]; member: MemberPlayback; disabled: boolean; deleteDisabled?: boolean; playback?: PlaybackCardSummary; playbackStale?: boolean; playbackActivity?: PlaybackActivity }>()
+const props = defineProps<{ token: string; secondaries: SecondaryEmbyView[]; members: MemberPlayback[]; member: MemberPlayback; disabled: boolean; deleteDisabled?: boolean; playback?: PlaybackCardSummary; playbackStale?: boolean; playbackActivity?: PlaybackActivity }>()
 const activity = computed(() => props.playbackActivity || 'idle')
 const activityPhase = computed(() => {
  let hash = 0
@@ -231,7 +232,7 @@ onBeforeUnmount(() => {
       <p class="member-hint">可设 0–20 个。填 0 停止新建，已有子账号保留。</p>
       <p v-if="member.childUsed && childLimit < member.childUsed" class="member-caption tone-warning">设置少于已使用数量，保存后暂时不能新建。</p>
      </section>
-     <MemberEmbyBindings v-if="editable || member.boundToMemberId" :token="token" :members="members" :member="member" :changed="changed" :disabled="locked"
+     <MemberEmbyBindings v-if="editable || member.boundToMemberId" :token="token" :secondaries="secondaries" :members="members" :member="member" :changed="changed" :disabled="locked"
        @busy="bindingBusy" @updated="emit('bindingsUpdated', $event)" />
      <section v-if="available && !member.boundToMemberId" class="member-section member-health" aria-label="网盘检查">
       <div class="member-section-heading"><h3>网盘检查</h3><button type="button" :disabled="locked" class="member-button member-button-secondary" @click="mutate('/sync', {})">{{ action === 'check' ? '检查中…' : '检查网盘' }}</button></div>

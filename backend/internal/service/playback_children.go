@@ -292,6 +292,10 @@ func (s *MemberPlaybackService) ChildSessionDenied(server, id string) bool {
 	if id == "" {
 		return false
 	}
+	if strings.HasPrefix(server, "secondary:") {
+		c := s.endpoint(server)
+		return c.secondary == nil || s.deletionBlocked(embyProfileID(c.ServerID, id))
+	}
 	serverID := s.emby.snapshot().ServerID
 	if s.deletionBlocked(embyProfileID(serverID, id)) {
 		return true

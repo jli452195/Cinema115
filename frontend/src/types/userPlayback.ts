@@ -8,6 +8,9 @@ export interface UserPlaybackSession {
  key: string
  userId: string
  serverId?: string
+ actorServerId?: string
+ actorServerName?: string
+ actorEmbyId?: string
  item: string
  generation: number
  issued: boolean

@@ -29,6 +29,7 @@ func registerMemberBindings(me, admin *gin.RouterGroup, s *service.MemberPlaybac
 			if c.Request.Method == http.MethodPost {
 				if adminMode {
 					var in struct {
+						ServerID             string `json:"serverId"`
 						EmbyUserID           string `json:"embyUserId"`
 						LoginAllowed         bool   `json:"loginAllowed"`
 						ConfirmPersonalShare bool   `json:"confirmPersonalShare"`
@@ -37,9 +38,10 @@ func registerMemberBindings(me, admin *gin.RouterGroup, s *service.MemberPlaybac
 						c.JSON(400, gin.H{"error": "请选择要关联的 Emby 账号"})
 						return
 					}
-					b, err = s.BindEmbyAccount(ctx, id, in.EmbyUserID, in.LoginAllowed, in.ConfirmPersonalShare)
+					b, err = s.BindEmbyAccount(ctx, id, in.EmbyUserID, in.LoginAllowed, in.ConfirmPersonalShare, in.ServerID)
 				} else {
 					var in struct {
+						ServerID     string `json:"serverId"`
 						Username     string `json:"username"`
 						Password     string `json:"password"`
 						LoginAllowed bool   `json:"loginAllowed"`
@@ -48,7 +50,7 @@ func registerMemberBindings(me, admin *gin.RouterGroup, s *service.MemberPlaybac
 						c.JSON(400, gin.H{"error": "请输入 Emby 用户名和密码"})
 						return
 					}
-					b, err = s.BindEmbyWithPassword(ctx, id, in.Username, in.Password, in.LoginAllowed)
+					b, err = s.BindEmbyWithPassword(ctx, id, in.Username, in.Password, in.LoginAllowed, in.ServerID)
 				}
 			} else {
 				var in struct {

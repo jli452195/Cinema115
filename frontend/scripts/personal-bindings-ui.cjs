@@ -99,6 +99,7 @@ async function focusRestored(trigger) {
     assert((await selectOptions(menu)).some(o => o.value === 'AdminTwo-id'))
     await page.keyboard.press('Escape')
     await manage('Owner').click()
+    assert.equal(await modal.getByRole('combobox', { name: '选择 Emby 服务' }).count(), 0)
     await modal.getByRole('spinbutton').fill('2')
     assert(await menu.isDisabled())
     await modal.getByRole('spinbutton').fill('0')
@@ -162,6 +163,7 @@ async function focusRestored(trigger) {
     const password = modal.getByLabel('Emby 密码')
     const secret = 'test-credential-only'
     await open.click()
+    assert.equal(await modal.getByRole('combobox', { name: '目标 Emby 服务器' }).count(), 0)
     assert.equal(await password.getAttribute('autocomplete'), 'off')
     await password.fill(secret)
     await page.keyboard.press('Escape')

@@ -161,7 +161,12 @@ func NewMemberPlayback(ctx context.Context, db *storage.Store, accounts *P115Acc
 func (s *MemberPlaybackService) BindProxy(proxy *EmbyProxy) {
 	s.proxy = proxy
 	s.ProxyStatus = proxy.Status
-	s.ClearDirectLinks = func() { proxy.ClearDirectLinks("") }
+	s.ClearDirectLinks = func() {
+		proxy.ClearDirectLinks("")
+		for _, x := range s.emby.secondaries.Load().instances() {
+			x.proxy.ClearDirectLinks("")
+		}
+	}
 }
 
 func memberError(message string) error { return fmt.Errorf("%w：%s", ErrMemberPlayback, message) }
@@ -624,6 +629,7 @@ func (s *MemberPlaybackService) ensure(ctx context.Context, id string) (model.Me
 }
 
 type MemberPlaybackView struct {
+	SecondaryServers   []SecondaryEmbyOption     `json:"secondaryServers,omitempty"`
 	Bindings           []model.MemberEmbyBinding `json:"bindings,omitempty"`
 	CanManageBindings  bool                      `json:"canManageBindings"`
 	CanBindEmby        bool                      `json:"canBindEmby"`
@@ -655,6 +661,9 @@ func (s *MemberPlaybackService) View(id string) MemberPlaybackView {
 	a := s.personalAccount(r)
 	v := MemberPlaybackView{Enabled: settings.Enabled, Stage: r.Stage, Message: r.Message, UID: a.UID, Connected: a.Cookie != "", EmbyName: r.EmbyName, EmbyURL: settings.PublicURL, Suspended: r.Suspended}
 	v.CanManageBindings = r.Provisioned && !r.Administrator && !r.PlaybackOnly && s.binding(id).MemberID == "" && !s.deletionBlocked(id)
+	for _, x := range s.emby.secondaries.Load().instances() {
+		v.SecondaryServers = append(v.SecondaryServers, SecondaryEmbyOption{x.ServerID, x.Name})
+	}
 	v.CanBindEmby = v.CanManageBindings && !r.Suspended
 	for _, b := range s.bindingList() {
 		if b.MemberID == id {
@@ -876,6 +885,14 @@ func (s *MemberPlaybackService) AuthorizeMedia(ctx context.Context, server, id s
 func (s *MemberPlaybackService) AuthorizeLogin(ctx context.Context, server, id, name string) error {
 	if strings.HasPrefix(strings.ToLower(name), "c115_") {
 		return memberError("Emby 账号尚未完成注册")
+	}
+	if s.emby != nil && strings.HasPrefix(server, "secondary:") {
+		c := s.endpoint(server)
+		if c.secondary == nil || s.deletionBlocked(embyProfileID(c.ServerID, id)) {
+			return ErrLogin
+		}
+		_, err := s.secondaryUser(ctx, c, id)
+		return err
 	}
 	if s.emby == nil || s.deletionBlocked(embyProfileID(s.emby.snapshot().ServerID, id)) {
 		return ErrLogin

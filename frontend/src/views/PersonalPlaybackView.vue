@@ -5,6 +5,7 @@ import QRCode from 'qrcode'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import PersonalEmbyBindings from '../components/PersonalEmbyBindings.vue'
 import type { BindingChange, MemberEmbyBinding } from '../types/memberPlayback'
+import type { SecondaryServer } from '../types/embySecondary'
 import PlaybackChildren from '../components/PlaybackChildren.vue'
 import PersonalDriveDisclosure from '../components/PersonalDriveDisclosure.vue'
 import P115DirectoryDialog from '../components/P115DirectoryDialog.vue'
@@ -20,6 +21,7 @@ const emit = defineEmits<{ logout: [] }>()
 interface DirectoryAccount { accountId: string; revision: number; uid: string; directoryId: string; creationUncertain: boolean }
 interface Playback extends P115Membership {
   bindings?: MemberEmbyBinding[]
+  secondaryServers?: SecondaryServer[]
   canBindEmby?: boolean
   canManageBindings?: boolean
   loggedInViaBinding?: boolean
@@ -285,7 +287,7 @@ onBeforeUnmount(() => { lifecycle.abort(); stopQR() })
       <PlaybackChildren :token="token" :read-only="readOnly" :drive-ready="driveReady" :playback-loaded="!!state" />
     </div>
     <PersonalEmbyBindings v-if="state && (canAddBinding || state.canManageBindings || state.loggedInViaBinding || state.bindings?.length)"
-      :bindings="state.bindings" :can-add="canAddBinding" :can-manage="canManageBindings"
+      :bindings="state.bindings" :secondary-servers="state.secondaryServers" :can-add="canAddBinding" :can-manage="canManageBindings"
       :busy="busy" :update="updateBinding" />
     <div class="pp-muted mt-6 flex flex-wrap justify-between gap-x-5 gap-y-3 border-t border-slate-200 pt-4 dark:border-slate-800"><button type="button" class="pp-link" @click="openPanel('privacy')"><P115Icon name="shield" />个人网盘与隐私说明</button><button type="button" class="pp-link" @click="openPanel('help')"><P115Icon name="help" />播放遇到问题？</button><span>个人中心与 Emby 使用相同账号和密码</span></div>
 

@@ -56,9 +56,10 @@ type PlaybackPoolHealth struct {
 // A successful playback fixes the user's target without reserving capacity.
 // Generation fences requests prepared before a later successful switch.
 type PlaybackPoolAssignment struct {
-	AccountID  string `json:"accountId"`
-	UID        string `json:"uid"`
-	Generation uint64 `json:"generation"`
+	StandaloneServerID string `json:"standaloneServerId,omitempty"`
+	AccountID          string `json:"accountId"`
+	UID                string `json:"uid"`
+	Generation         uint64 `json:"generation"`
 }
 
 type PlaybackPoolAccount struct {

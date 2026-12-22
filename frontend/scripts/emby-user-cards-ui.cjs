@@ -23,9 +23,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   ]
   const settings = { enabled: true, libraryIds: [], allowDownload: false }
   let failSave = false, failCheck = false, failList = false, delayCheck = false, releaseCheck, previewWithChild = true
+  const secondaryPath = '/api/admin/emby/secondaries'
+  let failSecondary = false, secondaries = []
   await page.route('**/api/**', async route => {
    const req = route.request(), p = new URL(req.url()).pathname, body = req.postDataJSON()
    if (req.method() === 'POST') writes.push({ p, body }); else reads.push(p)
+   if (p === secondaryPath) return route.fulfill(failSecondary ? { status: 503, json: { error: '副服暂不可用' } } : { json: { secondaries } })
    if (p.endsWith('/users') && failList) return route.fulfill({ status: 503, json: { error: 'Emby 暂时无法连接' } })
    if (p.endsWith('/sync') && failCheck) return route.fulfill({ status: 503, json: { error: '网盘检查失败，请重试' } })
    if (p.endsWith('/sync') && delayCheck) await new Promise(resolve => { releaseCheck = resolve })
@@ -145,6 +148,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   console.log('Discard controls passed')
   // Different roles expose only their appropriate controls.
   await open('AdminUser')
+  assert.equal(await modal.getByRole('combobox', { name: '选择 Emby 服务' }).count(), 0)
   assert.equal(await modal.getByLabel('允许登录网页个人中心').count(), 0)
   await modal.getByText(/管理员主成员的关联账号仅共享/).waitFor()
   assert.equal(await modal.getByRole('radio').count(), 2)
@@ -214,10 +218,47 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   failList = false
   await page.getByRole('button', { name: '刷新状态', exact: true }).click()
   await pool.getByRole('button', { name: '管理用户 PoolUser' }).waitFor()
+  const refreshList = page.getByRole('button', { name: '刷新状态', exact: true })
+  const retrySecondary = page.getByRole('button', { name: '重试读取副 Emby 列表' })
+  const serverPicker = modal.getByRole('combobox', { name: '选择 Emby 服务' })
+  const secondaryReads = () => reads.filter(p => p === secondaryPath).length
+  const initialReads = secondaryReads()
+  failSecondary = true
+  await refreshList.click()
+  await retrySecondary.waitFor()
+  assert.equal(secondaryReads(), initialReads + 1)
+  for (const width of [375, 1440]) {
+   await page.setViewportSize({ width, height: width === 375 ? 812 : 1000 })
+   for (const dark of [false, true]) {
+    await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark)
+    await settle()
+    await noOverflow()
+    assert(await retrySecondary.evaluate(e => e.getBoundingClientRect().right <= innerWidth))
+   }
+  }
+  await open('PoolUser')
+  assert.equal(await serverPicker.count(), 0)
+  await close()
+  const mainReads = reads.filter(p => p.endsWith('/users')).length
+  failSecondary = false
+  secondaries = [{ id: 'family', name: '家庭影院', serverId: 'server-2' }]
+  await retrySecondary.click()
+  await retrySecondary.waitFor({ state: 'hidden' })
+  assert.equal(secondaryReads(), initialReads + 2)
+  assert.equal(reads.filter(p => p.endsWith('/users')).length, mainReads)
+  await open('PoolUser')
+  await serverPicker.waitFor()
+  await close()
+  secondaries = []
+  await refreshList.click()
+  await open('PoolUser')
+  assert.equal(secondaryReads(), initialReads + 3)
+  assert.equal(await serverPicker.count(), 0)
+  await close()
   console.log('Refresh recovery passed')
   const screenshots = path.join(__dirname, '../test-results/member-cards')
   fs.mkdirSync(screenshots, { recursive: true })
-  // Real responsive geometry, dialog scrolling and both palettes.
+  // 检查实际响应式布局、弹窗滚动和深浅主题。
   for (const [width, height, columns] of [[1440, 1000, 3], [1024, 768, 3], [768, 900, 2], [390, 844, 1], [320, 568, 1], [667, 375, 1]]) {
    await page.setViewportSize({ width, height }); await noOverflow()
    assert.equal(await pool.evaluate(e => getComputedStyle(e.parentElement.parentElement).gridTemplateColumns.split(' ').length), columns)

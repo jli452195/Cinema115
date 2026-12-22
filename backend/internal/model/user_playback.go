@@ -1,6 +1,7 @@
 package model
 
 type UserPlaybackLease struct {
+	ActorServerID  string `json:"actorServerId,omitempty"`
 	ActorEmbyID    string `json:"actorEmbyId,omitempty"`
 	BindingVersion int64  `json:"bindingVersion,omitempty"`
 	AuthSession    string `json:"authSession,omitempty"`

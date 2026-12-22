@@ -330,8 +330,8 @@ func (h *embyProxyHandler) serveRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if h.cache != nil && h.cache.Members != nil {
-		userID := h.identities.UserID(h.config.URL, embyToken(r))
-		if h.cache.Members.ChildSessionDenied(h.config.URL, userID) {
+		userID := h.identities.UserID(h.config.PlaybackServer(), embyToken(r))
+		if h.cache.Members.ChildSessionDenied(h.config.PlaybackServer(), userID) {
 			http.Error(w, "播放子账号已停用，请联系账号所有者", http.StatusForbidden)
 			return
 		}
@@ -348,7 +348,7 @@ func (h *embyProxyHandler) serveRequest(w http.ResponseWriter, r *http.Request) 
 		}
 		// Direct-link handlers authenticate once below. Browsing requests never probe 115.
 		if media && !direct {
-			if err := h.cache.Members.AuthorizeNegotiation(r.Context(), h.config.URL, userID); err != nil {
+			if err := h.cache.Members.AuthorizeNegotiation(r.Context(), h.config.PlaybackServer(), userID); err != nil {
 				message, status := playbackAuthorizationFailure(r.Context(), err)
 				level := "WARNING"
 				if status == 499 {
@@ -530,7 +530,7 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 	ctx = context.WithValue(ctx, poolRedirectStartedKey{}, started)
 	if h.cache != nil && h.cache.Members != nil && h.cache.Members.Pool != nil {
 		settings := h.cache.Members.Pool.Settings()
-		if h.cache.Members.IsPoolUser(h.config.URL, h.identities.UserID(h.config.URL, embyToken(r))) {
+		if h.cache.Members.IsPoolUser(h.config.PlaybackServer(), h.identities.UserID(h.config.PlaybackServer(), embyToken(r))) {
 			var poolCancel context.CancelFunc
 			ctx, poolCancel = context.WithTimeout(ctx, time.Duration(settings.BudgetSeconds)*time.Second)
 			defer poolCancel()
@@ -543,7 +543,7 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 			ctx, apiTrace = p115.WithBudgetTrace(ctx)
 		}
 		defer func() {
-			if !h.cache.Members.IsPoolUser(h.config.URL, h.identities.UserID(h.config.URL, embyToken(r))) {
+			if !h.cache.Members.IsPoolUser(h.config.PlaybackServer(), h.identities.UserID(h.config.PlaybackServer(), embyToken(r))) {
 				return
 			}
 			if apiTrace != nil {
@@ -602,7 +602,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 	sourceAccount, _ := h.accounts.Get(h.accounts.PrimaryID())
 	var cacheSnapshot service.PlaybackCacheSnapshot
 	if h.cache != nil {
-		cacheSnapshot = h.cache.Snapshot()
+		cacheSnapshot = h.cache.SnapshotForServer(h.config.PlaybackServer())
 	}
 	cookie := sourceAccount.Cookie
 	sourceAccountLabel := service.PlaybackAccountLabel(sourceAccount.Name, p115.CookieUserID(cookie), sourceAccount.ID)
@@ -610,7 +610,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 	var authorization *service.MediaAuthorization
 	timing.next("Emby 用户权限查询")
 	h.logs.Add(ctx, "DEBUG", "开始校验 Emby 用户身份与"+kind+"权限")
-	userID := h.identities.UserID(h.config.URL, token)
+	userID := h.identities.UserID(h.config.PlaybackServer(), token)
 	if !embyProxyID.MatchString(userID) {
 		fail("尚未记录此 Emby 登录身份，请在播放器中通过 302 反代地址退出并重新登录一次", 401)
 		return false
@@ -726,7 +726,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 	timing.next("播放授权及账号准备")
 	if h.cache != nil && h.cache.Members != nil {
 		members := h.cache.Members
-		if members.IsPoolUser(h.config.URL, userID) && members.Pool != nil {
+		if members.IsPoolUser(h.config.PlaybackServer(), userID) && members.Pool != nil {
 			ctx = p115.WithRequestBudget(ctx, &members.PoolRequests)
 			ctx = p115.WithBudgetSource(ctx, sourceAccount.UID)
 			var poolCancel context.CancelFunc
@@ -740,14 +740,14 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 		// Token identity scopes untrusted session hints. A missing session ID
 		// conservatively groups this authenticated client and media source.
 		session := service.DirectLinkKey(token, proxyQuery(r.URL.Query(), "PlaySessionId"))
-		ctx = service.WithPoolRequest(ctx, service.PoolRequest{Device: h.identities.Device(h.config.URL, token), Client: service.DirectLinkKey("playback-client", token), Session: session, PlaySession: proxyQuery(r.URL.Query(), "PlaySessionId"), Item: item, Source: jsonString(source["Id"]), Download: isDownload})
+		ctx = service.WithPoolRequest(ctx, service.PoolRequest{Device: h.identities.Device(h.config.PlaybackServer(), token), Client: service.DirectLinkKey("playback-client", token), Session: session, PlaySession: proxyQuery(r.URL.Query(), "PlaySessionId"), Item: item, Source: jsonString(source["Id"]), Download: isDownload})
 		origin := service.DirectLinkKey("share-material", claim.Code, claim.Password, claim.FileID)
 		if claim.ED2KHash != "" {
 			origin = service.DirectLinkKey("ed2k-material", claim.SHA1, strconv.FormatInt(claim.Size, 10))
 		} else if claim.PickCode != "" {
 			origin = service.DirectLinkKey("pickcode-material", sourceAccount.ID, claim.PickCode)
 		}
-		if members.IsPoolUser(h.config.URL, userID) {
+		if members.IsPoolUser(h.config.PlaybackServer(), userID) {
 			ctx = h.cache.WithPoolCopyPreference(ctx, origin, claim.SHA1)
 		}
 		if claim.PickCode == "" && claim.ED2KHash == "" && !isDownload {
@@ -756,7 +756,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 		if (claim.PickCode != "" || claim.ED2KHash != "") && !isDownload {
 			ctx = service.WithPlaybackFileReuse(ctx)
 		}
-		authorization, err = members.BeginMediaAuthorization(ctx, h.config.URL, userID, isDownload, &user)
+		authorization, err = members.BeginMediaAuthorization(ctx, h.config.PlaybackServer(), userID, isDownload, &user)
 		if err != nil {
 			var recovery *service.PoolRecoveryError
 			if errors.As(err, &recovery) {
@@ -778,7 +778,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 			cacheSelection = authorization.PoolSelection(cacheSnapshot)
 		}
 		if cacheSelection == nil {
-			cacheSelection, err = cacheSnapshot.Select(h.config.URL, user.ID)
+			cacheSelection, err = cacheSnapshot.Select(h.config.PlaybackServer(), user.ID)
 		}
 		if err != nil {
 			fail(err.Error(), 503)
@@ -814,7 +814,7 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 	if claim.PickCode == "" && claim.ED2KHash == "" {
 		keySHA1 = ""
 	}
-	key := service.DirectLinkKey(h.config.URL, user.ID, item, jsonString(source["Id"]), claim.Code, claim.Password, claim.FileID, claim.PickCode, keySHA1, sourceAccount.ID, strconv.FormatUint(sourceAccount.Revision, 10), cookie, cacheSelection.DirectLinkScope(), r.UserAgent())
+	key := service.DirectLinkKey(h.config.PlaybackServer(), user.ID, item, jsonString(source["Id"]), claim.Code, claim.Password, claim.FileID, claim.PickCode, keySHA1, sourceAccount.ID, strconv.FormatUint(sourceAccount.Revision, 10), cookie, cacheSelection.DirectLinkScope(), r.UserAgent())
 	if claim.PickCode != "" && claim.FileID != "" {
 		key = service.DirectLinkKey(key, strconv.FormatInt(claim.Size, 10), claim.Name)
 	}
