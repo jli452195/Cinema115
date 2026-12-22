@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { createDialogLifecycle, restoreDialogFocus } from '../lib/dialog-lifecycle'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
-import { memberRequest, type MemberEmbyState } from '../types/memberPlayback'
+import { memberRequest, type MemberDeletePreview, type MemberDeleteTarget as Target } from '../types/memberPlayback'
 
 const props = defineProps<{ token: string; disabled?: boolean }>()
 const emit = defineEmits<{ changed: []; busy: [value: boolean] }>()
-interface Target { key: string; userId: string; embyId: string; name: string; ownerId?: string; completed: boolean; remoteDeleted: boolean }
 interface Job { id: string; name: string; fingerprint: string; targets: Target[]; stage: string; message: string; createdAt: number }
-interface Preview { key: string; name: string; fingerprint: string; targets: Target[]; children: number; personalDrives?: number; sessions?: number; embyStates?: Record<string, MemberEmbyState> }
-const pending = ref<Target[]>([]), jobs = ref<Job[]>([]), preview = ref<Preview>()
+const pending = ref<Target[]>([]), jobs = ref<Job[]>([]), preview = ref<MemberDeletePreview>()
 const confirmation = ref(''), cascade = ref(false), opened = ref(false), mode = ref<'list' | 'preview'>('list')
 const action = ref<'preview' | 'submit' | ''>(''), reading = ref(false), loaded = ref(false), uncertain = ref(false)
 const listError = ref(''), error = ref(''), notice = ref(''), resuming = ref(false)
@@ -128,7 +126,12 @@ function outsideDialog(event: MouseEvent) {
  return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom
 }
 function backdropClick(event: MouseEvent) { if (backdropStarted && outsideDialog(event)) closeDialog(); backdropStarted = false }
-defineExpose({ inspect })
+function refresh() {
+ // 归档前发出的读取可能仍在进行，不能让旧结果覆盖最新角标。
+ invalidateList()
+ void read()
+}
+defineExpose({ inspect, refresh })
 onMounted(() => { void read() })
 onBeforeUnmount(() => { lifecycle.abort(); previewController?.abort(); listController?.abort(); if (opened.value) dialog.value?.close(); dialogLifecycle.release(false); emit('busy', false) })
 </script>
@@ -166,6 +169,7 @@ onBeforeUnmount(() => { lifecycle.abort(); previewController?.abort(); listContr
       <p v-if="disabled" class="cleanup-message">请先完成或放弃其他用户设置的修改，再进行清理。</p>
       <form v-if="preview" :id="formID" class="cleanup-confirm-form" @submit.prevent="remove">
        <div class="cleanup-impact"><span>处理目标 <strong>{{ preview.targets.length }}</strong></span><span v-if="preview.personalDrives !== undefined">个人网盘配置 <strong>{{ preview.personalDrives }}</strong></span><span v-if="preview.sessions !== undefined">播放占用 <strong>{{ preview.sessions }}</strong></span></div>
+       <p v-if="preview.bindings && preview.bindings > 0" class="cleanup-message">将同时解除 {{ preview.bindings }} 个关联账号。仅解除本地关联，不删除被关联账号的 Emby 账号。</p>
        <ul class="cleanup-targets"><li v-for="target in preview.targets" :key="target.key"><strong>{{ target.name }}</strong><p>{{ targetStatus(target) }}</p><p class="cleanup-target-id">{{ target.embyId || '尚未确定外部账号身份' }}</p></li></ul>
        <label v-if="preview.children" class="cleanup-cascade"><input v-model="cascade" :disabled="submitting || uncertain" type="checkbox" /><span>连同 {{ preview.children }} 个子账号一起处理：仍存在的 Emby 账号及观看记录会永久删除，并清理本地关联。</span></label>
        <label class="cleanup-confirm-label">输入用户名 <strong>{{ preview.name }}</strong> 确认<input v-model="confirmation" :disabled="submitting || uncertain" required autocomplete="off" autocapitalize="off" autocorrect="off" :spellcheck="false" /></label>

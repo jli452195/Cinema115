@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/golang-jwt/jwt/v5"
+	"net/http"
 	"strings"
 	"strm115/backend/internal/client/emby"
 	"strm115/backend/internal/model"
@@ -30,8 +31,10 @@ type PortalAuth struct {
 	adminName, adminPassword, secret string
 }
 type portalClaims struct {
-	Role    string `json:"role"`
-	Version int64  `json:"version"`
+	BoundEmbyID    string `json:"boundEmbyId,omitempty"`
+	BindingVersion int64  `json:"bindingVersion,omitempty"`
+	Role           string `json:"role"`
+	Version        int64  `json:"version"`
 	jwt.RegisteredClaims
 }
 
@@ -57,7 +60,7 @@ func (a *PortalAuth) signSession(u model.PortalUser, started, now time.Time) (st
 		expires = limit
 	}
 	// IssuedAt records the original password login, including after renewal.
-	claims := portalClaims{Role: u.Role, Version: u.TokenVersion, RegisteredClaims: jwt.RegisteredClaims{Subject: u.ID, Issuer: "cinema115-portal", IssuedAt: jwt.NewNumericDate(started), ExpiresAt: jwt.NewNumericDate(expires)}}
+	claims := portalClaims{BoundEmbyID: u.BoundEmbyID, BindingVersion: u.BindingVersion, Role: u.Role, Version: u.TokenVersion, RegisteredClaims: jwt.RegisteredClaims{Subject: u.ID, Issuer: "cinema115-portal", IssuedAt: jwt.NewNumericDate(started), ExpiresAt: jwt.NewNumericDate(expires)}}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(a.secret))
 }
 func (a *PortalAuth) LoginAdmin(ctx context.Context, name, password string) (string, model.PortalUser, error) {
@@ -76,19 +79,28 @@ func (a *PortalAuth) Login(ctx context.Context, name, password string) (string, 
 	if c.ServerID == "" || c.APIKey == "" {
 		return "", model.PortalUser{}, ErrLogin
 	}
-	remote, ok := a.Members.NewEmby(c.URL, c.APIKey).(interface {
-		AuthenticateUser(context.Context, string, string) (emby.ManagedUser, string, error)
-	})
+	remote, ok := a.Members.NewEmby(c.URL, c.APIKey).(embyAuthenticator)
 	if !ok {
 		return "", model.PortalUser{}, ErrLogin
 	}
 	user, server, err := remote.AuthenticateUser(ctx, name, password)
-	if err != nil || server != c.ServerID || user.Policy["IsDisabled"] == true || user.Policy["IsAdministrator"] == true || strings.HasPrefix(strings.ToLower(user.Name), "c115_") {
+	if err != nil || server != c.ServerID || !validPortalAccount(user, user.ID) {
 		return "", model.PortalUser{}, ErrLogin
 	}
 	current := a.Members.emby.snapshot()
 	if current.ServerID != c.ServerID || current.URL != c.URL {
 		return "", model.PortalUser{}, ErrLogin
+	}
+	if b := a.Members.binding(embyProfileID(c.ServerID, user.ID)); b.MemberID != "" {
+		if !b.LoginAllowed {
+			return "", model.PortalUser{}, ErrLogin
+		}
+		u, err := a.Members.portalUser(ctx, b.MemberID)
+		if err != nil || !a.Members.validBoundLogin(u, user.ID, b.UpdatedAt) {
+			return "", model.PortalUser{}, ErrLogin
+		}
+		u.BoundEmbyID, u.BindingVersion = user.ID, b.UpdatedAt
+		return a.sign(u)
 	}
 	u, err := a.Members.ObserveUser(ctx, c, user)
 	if err != nil {
@@ -141,8 +153,44 @@ func (a *PortalAuth) authenticate(ctx context.Context, value string) (model.Port
 	if u.TokenVersion != claims.Version {
 		return model.PortalUser{}, nil, ErrLogin
 	}
+	if claims.BoundEmbyID != "" {
+		c := a.Members.emby.snapshot()
+		if c.ServerID != u.ServerID || !a.Members.validBoundLogin(u, claims.BoundEmbyID, claims.BindingVersion) {
+			return model.PortalUser{}, nil, ErrLogin
+		}
+		check, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		remote, err := a.Members.NewEmby(c.URL, c.APIKey).ManagedUser(check, claims.BoundEmbyID)
+		if !a.Members.validBoundLogin(u, claims.BoundEmbyID, claims.BindingVersion) {
+			return model.PortalUser{}, nil, ErrLogin
+		}
+		if err != nil {
+			var status *emby.HTTPError
+			if !errors.As(err, &status) || status.StatusCode != http.StatusNotFound {
+				return model.PortalUser{}, nil, ErrAuthUnavailable
+			}
+			return model.PortalUser{}, nil, ErrLogin
+		}
+		if !validPortalAccount(remote, claims.BoundEmbyID) {
+			return model.PortalUser{}, nil, ErrLogin
+		}
+		u.BoundEmbyID, u.BindingVersion = claims.BoundEmbyID, claims.BindingVersion
+	}
 	return u, &claims, nil
 }
+func validPortalAccount(remote emby.ManagedUser, id string) bool {
+	return id != "" && remote.ID == id && remote.Policy["IsDisabled"] != true && remote.Policy["IsAdministrator"] != true && !reservedEmbyName(remote.Name)
+}
+
+func (s *MemberPlaybackService) validBoundLogin(u model.PortalUser, actual string, version int64) bool {
+	id := embyProfileID(u.ServerID, actual)
+	c := s.emby.snapshot()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, r := s.bindings[id], s.records[u.ID]
+	return c.ServerID == u.ServerID && r.ServerID == u.ServerID && r.EmbyURL == c.URL && r.Provisioned && !r.PlaybackOnly && !r.Administrator && !s.deleting[id] && !s.deleting[u.ID] && b.MemberID == u.ID && b.LoginAllowed && b.UpdatedAt == version
+}
+
 func (a *PortalAuth) Register(ctx context.Context, name, password, code string) (model.PortalUser, error) {
 	if a.Members == nil {
 		return model.PortalUser{}, fmt.Errorf("%w：请先配置 Emby", ErrUserInput)

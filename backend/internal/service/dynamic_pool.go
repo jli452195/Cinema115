@@ -297,6 +297,9 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 		}
 	}
 	req, _ := ctx.Value(poolRequestKey{}).(PoolRequest)
+	if req.bindingCurrent != nil && !req.bindingCurrent() {
+		return nil, ErrAccountChanged
+	}
 	trackAssignment := !req.Download && !req.Task
 	assignment := d.Assignments[user]
 	target, pendingTarget := poolUserTarget(d, user, accounts, now)
@@ -522,6 +525,7 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 	}
 	d.Generation++
 	l := model.PlaybackPoolLease{Key: key, UserID: user, AccountID: a.ID, UID: a.UID, Revision: a.Revision, DirectoryID: a.PlaybackParentCID, Generation: d.Generation, ExpiresAt: p.now().Add(time.Duration(d.Settings.BudgetSeconds+5) * time.Second).UnixMilli()}
+	l.ServerID, l.ActorEmbyID, l.BindingVersion = req.actor.server, req.actor.emby, req.actor.version
 	l.UserTarget = trackAssignment
 	l.SlotKey = slotKey
 	if canBorrow(a) {

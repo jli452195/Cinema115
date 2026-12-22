@@ -145,6 +145,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   console.log('Discard controls passed')
   // Different roles expose only their appropriate controls.
   await open('AdminUser')
+  assert.equal(await modal.getByLabel('允许登录网页个人中心').count(), 0)
+  await modal.getByText(/管理员主成员的关联账号仅共享/).waitFor()
   assert.equal(await modal.getByRole('radio').count(), 2)
   assert.equal(await modal.getByRole('spinbutton').count(), 0)
   await modal.locator('summary').click()
@@ -159,6 +161,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await close()
   assert.match(await card('DisabledUser').innerText(), /已停用/)
   await open('ChildUser')
+  assert.equal(await modal.getByRole('region', { name: '关联 Emby 账号' }).count(), 0)
   assert.equal(await modal.getByRole('radio').count(), 0)
   assert.equal(await modal.getByRole('spinbutton').count(), 0)
   assert.equal(await modal.getByRole('button', { name: '保存更改' }).count(), 0)

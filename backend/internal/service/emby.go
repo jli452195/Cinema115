@@ -90,6 +90,8 @@ type EmbyService struct {
 	// Service locks precede missingMu; cache construction shares the published-index read lock.
 	missingMu sync.Mutex
 	missing   embyMissingCache
+	// 成员服务装配后，在连接配置提交并释放写锁后同步同服地址。
+	syncMemberAddress func(context.Context, string, string) error
 }
 
 func NewEmbyService(secrets *SessionStore, db *storage.Store) (*EmbyService, error) {
@@ -281,7 +283,16 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 		c.WebhookSecret = hex.EncodeToString(b[:])
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var syncAddress func(context.Context, string, string) error
+	defer func() {
+		// 成员写入会复核当前连接，必须先释放配置写锁。配置已落盘时，即使索引入队失败也同步地址。
+		s.mu.Unlock()
+		if syncAddress != nil {
+			if err := syncAddress(ctx, c.ServerID, c.URL); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("Emby 配置已保存，但成员地址未同步，请重新保存连接配置: %w", err))
+			}
+		}
+	}()
 	// 刷新设置独立保存，连接页面不能覆盖另一页面已保存的开关与路径。
 	c.RefreshAfterOrganize, c.RefreshPathMappings = s.config.RefreshAfterOrganize, s.config.RefreshPathMappings
 	c.DeepDeleteEnabled = s.config.DeepDeleteEnabled
@@ -305,6 +316,10 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 		return fmt.Errorf("保存 Emby 加密配置: %w", err)
 	}
 	changed := embyScope(c) != embyScope(s.config)
+	if c.ServerID != "" && c.ServerID == s.config.ServerID {
+		// 由成员侧判断是否仍有旧地址，重试上次未完成的迁址时无需再次改 URL。
+		syncAddress = s.syncMemberAddress
+	}
 	s.logConnection(ctx, c, nil)
 	s.config = c
 	s.checkedAt = time.Now()

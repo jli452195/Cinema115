@@ -95,6 +95,9 @@ func (s *MemberPlaybackService) SetChildLimit(ctx context.Context, id string, li
 		return err
 	}
 	defer s.unlock()
+	if s.binding(id).MemberID != "" {
+		return errBoundMember
+	}
 	r := s.record(id)
 	if r.UserID == "" || r.PlaybackOnly || r.Administrator {
 		return memberError("只能给普通主用户配置子账号名额")

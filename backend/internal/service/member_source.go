@@ -46,7 +46,7 @@ func (s *MemberPlaybackService) playbackAccount(r model.MemberPlayback) (P115Acc
 }
 
 func (s *MemberPlaybackService) SelectionMatches(embyID string, selected *PlaybackCacheSelection) bool {
-	for _, r := range s.Records() {
+	for _, r := range s.playbackRecords() {
 		if r.EmbyID != embyID || embyID == "" {
 			continue
 		}
@@ -119,6 +119,9 @@ func (s *MemberPlaybackService) SetSource(ctx context.Context, id, source, accou
 		return err
 	}
 	defer s.unlock()
+	if s.binding(id).MemberID != "" {
+		return errBoundMember
+	}
 	if source != "personal" && source != "assigned" && source != "primary" {
 		return memberError("播放方式无效")
 	}

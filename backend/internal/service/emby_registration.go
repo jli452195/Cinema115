@@ -27,7 +27,11 @@ func (s *MemberPlaybackService) ObserveUser(ctx context.Context, c EmbyConfig, u
 }
 
 func (s *MemberPlaybackService) observeUser(ctx context.Context, c EmbyConfig, remote emby.ManagedUser) (model.PortalUser, error) {
-	if s.deletionBlocked(embyProfileID(c.ServerID, remote.ID)) {
+	// 拒绝换服前已经发出、归档后才返回的旧身份查询。
+	if current := s.emby.snapshot(); current.ServerID != c.ServerID || current.URL != c.URL {
+		return model.PortalUser{}, ErrLogin
+	}
+	if s.binding(embyProfileID(c.ServerID, remote.ID)).MemberID != "" || s.deletionBlocked(embyProfileID(c.ServerID, remote.ID)) {
 		return model.PortalUser{}, ErrLogin
 	}
 	u := model.PortalUser{ID: embyProfileID(c.ServerID, remote.ID), ServerID: c.ServerID, EmbyID: remote.ID, Username: remote.Name, Role: "user", TokenVersion: 1, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -38,6 +42,9 @@ func (s *MemberPlaybackService) observeUser(ctx context.Context, c EmbyConfig, r
 	changed := r.UserID == "" || r.Source == "" || r.Administrator != (remote.Policy["IsAdministrator"] == true) || r.EmbyName != remote.Name
 	if r.UserID == "" {
 		r = model.MemberPlayback{UserID: u.ID, ServerID: c.ServerID, EmbyID: u.EmbyID, EmbyName: u.Username, EmbyURL: c.URL, Provisioned: true, Stage: "pending"}
+		if err := s.db.RestoreMemberRestrictions(ctx, &r); err != nil {
+			return u, err
+		}
 	}
 	if r.Source == "" {
 		if r.PlaybackOnly {

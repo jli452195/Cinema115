@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -55,6 +56,16 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			c.AbortWithStatusJSON(403, gin.H{"error": "此入口供普通网站用户开通个人播放；管理员请使用个人播放管理"})
 			return
 		}
+		// 扫码状态查询可提交新凭据，关联会话只开放明确的只读入口。
+		if user := c.MustGet("portal_user").(model.PortalUser); user.BoundEmbyID != "" {
+			path := c.FullPath()
+			base := group.BasePath()
+			read := c.Request.Method == http.MethodGet && (path == base || path == base+"/children" || path == base+"/directories") || c.Request.Method == http.MethodPost && path == base+"/refresh"
+			if !read {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "当前通过关联账号登录，仅主账号本人可修改个人网盘、子账号和关联设置"})
+				return
+			}
+		}
 		c.Next()
 	})
 	userID := func(c *gin.Context) string { value, _ := c.Get("portal_user"); return value.(model.PortalUser).ID }
@@ -106,7 +117,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			fail(c, err)
 			return
 		}
-		c.JSON(200, view)
+		c.JSON(200, sessionPlaybackView(c, view))
 	})
 	group.POST("/refresh", func(c *gin.Context) {
 		if err := s.SyncUser(c.Request.Context(), userID(c)); err != nil {
@@ -115,7 +126,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		}
 		// 个人网盘诊断超时仍可返回本次播放状态和已有快照。
 		_ = s.CheckPersonalDrive(c.Request.Context(), userID(c))
-		c.JSON(200, s.View(userID(c)))
+		c.JSON(200, sessionPlaybackView(c, s.View(userID(c))))
 	})
 	group.POST("/qrcode", func(c *gin.Context) {
 		var input struct {
@@ -141,7 +152,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		if !present {
 			_, present = c.Request.URL.Query()["accountId"]
 		}
-		if !present || accountID != s.View(userID(c)).AccountID {
+		if !present || accountID != sessionPlaybackView(c, s.View(userID(c))).AccountID {
 			fail(c, service.ErrAccountChanged)
 			return
 		}
@@ -150,7 +161,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			fail(c, err)
 			return
 		}
-		c.JSON(200, gin.H{"status": status, "playback": s.View(userID(c))})
+		c.JSON(200, gin.H{"status": status, "playback": sessionPlaybackView(c, s.View(userID(c)))})
 	})
 	group.POST("/drive-change", func(c *gin.Context) {
 		var input struct {
@@ -164,14 +175,14 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			fail(c, err)
 			return
 		}
-		c.JSON(200, s.View(userID(c)))
+		c.JSON(200, sessionPlaybackView(c, s.View(userID(c))))
 	})
 	group.POST("/disconnect", func(c *gin.Context) {
 		if err := s.Suspend(c.Request.Context(), userID(c)); err != nil {
 			fail(c, err)
 			return
 		}
-		c.JSON(200, s.View(userID(c)))
+		c.JSON(200, sessionPlaybackView(c, s.View(userID(c))))
 	})
 	group.POST("/directory", func(c *gin.Context) {
 		var input service.MemberDirectoryInput
@@ -183,7 +194,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			fail(c, err)
 			return
 		}
-		c.JSON(200, s.View(userID(c)))
+		c.JSON(200, sessionPlaybackView(c, s.View(userID(c))))
 	})
 	group.GET("/directories", func(c *gin.Context) {
 		offset, err := strconv.Atoi(c.DefaultQuery("offset", "0"))
@@ -204,9 +215,34 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			fail(c, err)
 			return
 		}
-		c.JSON(200, s.View(userID(c)))
+		c.JSON(200, sessionPlaybackView(c, s.View(userID(c))))
+	})
+	foreign := admin.Group("/members/foreign-server", guard, PortalAdminOnly())
+	foreign.GET("", func(c *gin.Context) {
+		summary, err := s.ForeignServerSummary(c.Request.Context())
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, summary)
+	})
+	foreign.POST("/archive", func(c *gin.Context) {
+		confirm := archiveServerConfirmation(c.Request.Body)
+		if confirm == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请确认当前 Emby 服务编号"})
+			return
+		}
+		result, err := s.ArchiveForeignServers(c.Request.Context(), confirm)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, result)
 	})
 	manage := admin.Group("/member-playback", guard)
+	members := admin.Group("/members", guard, PortalAdminOnly())
+	registerMemberBindings(group, members, s, fail)
+	registerMemberProxyPlayback(members, s, fail)
 	registerMemberDeletion(manage, s, fail)
 	registerMemberProxyPlayback(manage, s, fail)
 	manage.GET("/device-policy", func(c *gin.Context) {
@@ -248,7 +284,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		}
 		c.JSON(200, gin.H{"settings": s.Settings(), "proxy": proxy})
 	})
-	manage.POST("/:id/settings", func(c *gin.Context) {
+	editMember := func(c *gin.Context) {
 		var in service.MemberEditInput
 		if c.ShouldBindJSON(&in) != nil {
 			c.JSON(400, gin.H{"error": "用户设置无效"})
@@ -259,7 +295,9 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 			return
 		}
 		c.JSON(200, gin.H{"settings": s.Settings(), "members": s.AdminMembers()})
-	})
+	}
+	manage.POST("/:id/settings", editMember)
+	members.POST("/:id/settings", editMember)
 	manage.POST("/:id/child-limit", func(c *gin.Context) {
 		var input struct {
 			Limit *int `json:"limit"`
@@ -274,14 +312,16 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		}
 		c.JSON(200, gin.H{"settings": s.Settings(), "members": s.AdminMembers()})
 	})
-	manage.GET("/users", func(c *gin.Context) {
+	listMembers := func(c *gin.Context) {
 		members, err := s.AdminMemberDirectory(c.Request.Context())
 		if err != nil {
 			fail(c, err)
 			return
 		}
 		c.JSON(200, gin.H{"settings": s.Settings(), "members": members})
-	})
+	}
+	manage.GET("/users", listMembers)
+	members.GET("/users", listMembers)
 	poolAccounts := func(c *gin.Context, result gin.H) {
 		views, err := s.PoolAccountOptions(c.Request.Context())
 		if err != nil {
@@ -460,4 +500,26 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 		c.JSON(200, gin.H{"settings": s.Settings(), "members": s.AdminMembers()})
 	})
 
+}
+
+// 归档确认只接受一个精确命名的字段，拒绝重复键、大小写别名及尾随内容。
+func archiveServerConfirmation(body io.Reader) string {
+	d := json.NewDecoder(body)
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	if tok, err := d.Token(); err != nil || tok != "confirmServerId" {
+		return ""
+	}
+	var id string
+	if err := d.Decode(&id); err != nil {
+		return ""
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return ""
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return ""
+	}
+	return id
 }

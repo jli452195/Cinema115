@@ -79,10 +79,12 @@ type MemberPlaybackService struct {
 	wake             chan struct{}
 	healthWake       chan struct{}
 	mu               sync.RWMutex
+	bindings         map[string]model.MemberEmbyBinding
 	records          map[string]model.MemberPlayback
 	settings         model.MemberPlaybackSettings
 	sessions         map[string]memberQRSession // guarded by gate, bounded and expires
 	NewEmby          func(string, string) memberEmbyClient
+	proxy            *EmbyProxy
 	ProxyStatus      func() EmbyProxyStatus // wired once before HTTP starts
 	ClearDirectLinks func()                 // wired once before HTTP starts
 	driveHealthMu    sync.Mutex
@@ -107,6 +109,14 @@ func NewMemberPlayback(ctx context.Context, db *storage.Store, accounts *P115Acc
 		return nil, err
 	}
 	s := &MemberPlaybackService{db: db, accounts: accounts, emby: server, drive: drive, checker: checker, qr: qr, gate: make(chan struct{}, 1), records: make(map[string]model.MemberPlayback, len(records)), settings: settings, sessions: make(map[string]memberQRSession), NewEmby: func(base, key string) memberEmbyClient { return emby.New(base, key) }}
+	bindings, err := db.MemberEmbyBindings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.bindings = make(map[string]model.MemberEmbyBinding, len(bindings))
+	for _, b := range bindings {
+		s.bindings[embyProfileID(b.ServerID, b.EmbyUserID)] = b
+	}
 	s.Pool = pool
 	s.UserPlayback, err = NewUserPlayback(ctx, db)
 	if err != nil {
@@ -118,6 +128,10 @@ func NewMemberPlayback(ctx context.Context, db *storage.Store, accounts *P115Acc
 			return nil, fmt.Errorf("个人中心数据结构已重建，请停服并使用 dbtool -action reset-portal -output 备份路径 重置测试用户: %w", err)
 		}
 		s.records[r.UserID] = r
+	}
+	s.deleting, err = db.ArchivedMemberBlocks(ctx)
+	if err != nil {
+		return nil, err
 	}
 	deletions, err := db.MemberDeletions(ctx)
 	if err != nil {
@@ -135,8 +149,21 @@ func NewMemberPlayback(ctx context.Context, db *storage.Store, accounts *P115Acc
 		accounts.playbackWake = s.healthWake
 		accounts.mu.Unlock()
 	}
+	if server != nil {
+		server.mu.Lock()
+		server.syncMemberAddress = s.syncEmbyAddress
+		server.mu.Unlock()
+	}
 	return s, nil
 }
+
+// BindProxy 在启动阶段关联已恢复的监听器，供同服迁址时更新上游。
+func (s *MemberPlaybackService) BindProxy(proxy *EmbyProxy) {
+	s.proxy = proxy
+	s.ProxyStatus = proxy.Status
+	s.ClearDirectLinks = func() { proxy.ClearDirectLinks("") }
+}
+
 func memberError(message string) error { return fmt.Errorf("%w：%s", ErrMemberPlayback, message) }
 func (s *MemberPlaybackService) lock(ctx context.Context) error {
 	select {
@@ -217,7 +244,7 @@ func (s *MemberPlaybackService) SetSettings(ctx context.Context, settings model.
 		return err
 	}
 	defer s.unlock()
-	return s.setSettings(ctx, settings)
+	return s.setSettings(ctx, settings, !slices.Equal(settings.LibraryIDs, s.Settings().LibraryIDs))
 }
 
 // Separate forms update only their owned fields under the same lock.
@@ -228,7 +255,7 @@ func (s *MemberPlaybackService) SetRegistrationLibraries(ctx context.Context, id
 	defer s.unlock()
 	settings := s.Settings()
 	settings.LibraryIDs = ids
-	return s.setSettings(ctx, settings)
+	return s.setSettings(ctx, settings, true)
 }
 
 func (s *MemberPlaybackService) SetPlaybackSettings(ctx context.Context, download bool, publicURL *string) error {
@@ -241,33 +268,80 @@ func (s *MemberPlaybackService) SetPlaybackSettings(ctx context.Context, downloa
 	if publicURL != nil {
 		settings.PublicURL = *publicURL
 	}
-	return s.setSettings(ctx, settings)
+	return s.setSettings(ctx, settings, false)
 }
 
-func (s *MemberPlaybackService) setSettings(ctx context.Context, settings model.MemberPlaybackSettings) error {
+func (s *MemberPlaybackService) setSettings(ctx context.Context, settings model.MemberPlaybackSettings, registration bool) error {
 	c := s.emby.snapshot()
 	previous := s.Settings()
-	settings, err := s.prepareSettings(ctx, c, previous, settings)
+	settings, err := s.prepareSettings(ctx, c, previous, settings, registration)
 	if err != nil {
 		return err
+	}
+	s.lockSettings()
+	defer s.unlockSettings()
+	s.emby.mu.RLock()
+	defer s.emby.mu.RUnlock()
+	if current := s.emby.config; current.URL != c.URL || current.ServerID != c.ServerID || current.APIKey != c.APIKey {
+		return memberError("Emby 服务配置已变化，请刷新后重试")
 	}
 	if err := s.db.SaveMemberPlaybackSettings(ctx, settings); err != nil {
 		return err
 	}
-	s.publishSettings(settings)
+	s.publishSettingsLocked(settings)
 	if settings.AllowDownload != previous.AllowDownload || settings.EmbyURL != previous.EmbyURL || settings.ServerID != previous.ServerID {
 		s.RequestSync()
 	}
 	return nil
 }
 
-func (s *MemberPlaybackService) publishSettings(settings model.MemberPlaybackSettings) {
+// 绑定编辑持有缓存锁时会读取成员，统一按缓存、成员的顺序取锁。
+func (s *MemberPlaybackService) lockSettings() {
+	if s.Cache != nil {
+		s.Cache.mu.Lock()
+	}
 	s.mu.Lock()
-	s.settings = settings
+}
+func (s *MemberPlaybackService) unlockSettings() {
 	s.mu.Unlock()
+	if s.Cache != nil {
+		s.Cache.mu.Unlock()
+	}
 }
 
-func (s *MemberPlaybackService) prepareSettings(ctx context.Context, c EmbyConfig, previous, settings model.MemberPlaybackSettings) (model.MemberPlaybackSettings, error) {
+func (s *MemberPlaybackService) publishSettings(settings model.MemberPlaybackSettings) {
+	s.lockSettings()
+	defer s.unlockSettings()
+	s.publishSettingsLocked(settings)
+}
+
+func (s *MemberPlaybackService) publishSettingsLocked(settings model.MemberPlaybackSettings) {
+	previous := s.settings
+	if cache := s.Cache; cache != nil && previous.ServerID != "" && settings.ServerID != "" && cache.doc.Config.EmbyURL == previous.EmbyURL && (previous.ServerID != settings.ServerID || previous.EmbyURL != settings.EmbyURL) {
+		cache.doc.Config.EmbyURL = settings.EmbyURL
+		if previous.ServerID != settings.ServerID {
+			cache.doc.Config.Bindings = []PlaybackBinding{}
+		}
+		if store, ok := cache.store.(*playbackSQLiteStore); ok {
+			store.settings = ""
+		}
+	}
+	s.settings = settings
+	for id, b := range s.bindings {
+		if b.ServerID == settings.ServerID {
+			b.EmbyURL = settings.EmbyURL
+			s.bindings[id] = b
+		}
+	}
+	for id, r := range s.records {
+		if settings.ServerID != "" && r.ServerID == settings.ServerID && r.EmbyURL != settings.EmbyURL {
+			r.EmbyURL = settings.EmbyURL
+			s.records[id] = r
+		}
+	}
+}
+
+func (s *MemberPlaybackService) prepareSettings(ctx context.Context, c EmbyConfig, previous, settings model.MemberPlaybackSettings, registration bool) (model.MemberPlaybackSettings, error) {
 	settings.Enabled = false // 播放状态由 302 监听状态决定。
 	settings.PublicURL = strings.TrimSpace(settings.PublicURL)
 	if settings.PublicURL != "" {
@@ -280,11 +354,23 @@ func (s *MemberPlaybackService) prepareSettings(ctx context.Context, c EmbyConfi
 		}
 		settings.PublicURL = strings.TrimRight(settings.PublicURL, "/")
 	}
+	for _, r := range s.Records() {
+		if r.ServerID != c.ServerID {
+			return settings, memberError("已有个人账号属于另一 Emby 服务，请先清理旧服务的本地记录")
+		}
+	}
+	settings.EmbyURL, settings.ServerID = c.URL, c.ServerID
+	// 旧模板只影响新用户创建，不能阻塞反代或下载设置。同服换址保留模板。
+	if !registration {
+		if previous.ServerID != c.ServerID {
+			settings.LibraryIDs = nil
+		}
+		return settings, nil
+	}
 	if len(settings.LibraryIDs) > 100 {
 		return settings, memberError("媒体库数量超过限制")
 	}
-	ids := make([]string, 0, len(settings.LibraryIDs))
-	if len(settings.LibraryIDs) > 0 && (!slices.Equal(settings.LibraryIDs, previous.LibraryIDs) || previous.ServerID != c.ServerID || previous.EmbyURL != c.URL) {
+	if len(settings.LibraryIDs) > 0 {
 		libraries, err := s.libraries(ctx, c)
 		if err != nil {
 			return settings, err
@@ -293,29 +379,89 @@ func (s *MemberPlaybackService) prepareSettings(ctx context.Context, c EmbyConfi
 		for _, library := range libraries {
 			available[library.ID] = library.ID != "" && library.GUID != ""
 		}
-		seen := make(map[string]bool)
 		for _, id := range settings.LibraryIDs {
 			if !available[id] {
 				return settings, memberError("所选媒体库已不存在，请刷新媒体库后重新选择")
 			}
-			if !seen[id] {
-				ids = append(ids, id)
-				seen[id] = true
-			}
 		}
-	} else {
-		ids = append(ids, settings.LibraryIDs...)
+		settings.LibraryIDs = slices.Clone(settings.LibraryIDs)
+		slices.Sort(settings.LibraryIDs)
+		settings.LibraryIDs = slices.Compact(settings.LibraryIDs)
 	}
-	for _, r := range s.Records() {
-		if r.EmbyURL != c.URL || r.ServerID != c.ServerID {
-			return settings, memberError("已有个人账号属于另一 Emby 服务，不能直接更换服务")
-		}
-	}
-	settings.LibraryIDs = ids
-	slices.Sort(settings.LibraryIDs)
-	settings.LibraryIDs = slices.Compact(settings.LibraryIDs)
-	settings.EmbyURL, settings.ServerID = c.URL, c.ServerID
 	return settings, nil
+}
+
+func (s *MemberPlaybackService) needsEmbyAddressLocked(serverID, address string) bool {
+	if s.settings.ServerID != "" && s.settings.ServerID != serverID {
+		return false
+	}
+	if s.settings.ServerID == serverID && s.settings.EmbyURL != address {
+		return true
+	}
+	for _, b := range s.bindings {
+		if b.ServerID == serverID && b.EmbyURL != address {
+			return true
+		}
+	}
+	// 用户发现可以先于首次反代或注册设置保存。
+	for _, r := range s.records {
+		if r.ServerID == serverID && r.EmbyURL != address {
+			return true
+		}
+	}
+	return false
+}
+
+// 仅迁移同一服务的连接。与手动保存共用事务和锁顺序，不校验或重置注册模板。
+func (s *MemberPlaybackService) syncEmbyAddress(ctx context.Context, serverID, address string) error {
+	s.mu.RLock()
+	needed := s.needsEmbyAddressLocked(serverID, address)
+	s.mu.RUnlock()
+	if !needed {
+		return nil
+	}
+	if err := s.lockCreation(ctx); err != nil {
+		return err
+	}
+	defer s.unlock()
+	s.lockSettings()
+	defer s.unlockSettings()
+	s.emby.mu.RLock()
+	defer s.emby.mu.RUnlock()
+	current := s.emby.config
+	if serverID == "" || current.ServerID != serverID || current.URL != address || current.APIKey == "" {
+		return memberError("Emby 服务配置已变化，请刷新后重试")
+	}
+	if !s.needsEmbyAddressLocked(serverID, address) {
+		return nil
+	}
+	settings := s.settings
+	old := settings.EmbyURL
+	if settings.ServerID == "" {
+		settings.ServerID = serverID
+		settings.LibraryIDs = nil
+		old = ""
+	}
+	settings.EmbyURL = address
+	settings.Enabled = false
+	var config EmbyProxyConfig
+	if s.proxy != nil {
+		config = s.proxy.Status().Config
+	}
+	if old != "" && config.URL == old {
+		// 已绑定的反代沿用监听端口和启停状态，更新上游与成员地址必须一起提交。
+		config.URL = address
+		if err := s.proxy.apply(ctx, config, func(ctx context.Context, raw string) error {
+			return s.proxy.store.SaveEmbyProxyConfig(ctx, raw, &settings)
+		}); err != nil {
+			return err
+		}
+	} else if err := s.db.SaveMemberPlaybackSettings(ctx, settings); err != nil {
+		return err
+	}
+	s.publishSettingsLocked(settings)
+	s.RequestSync()
+	return nil
 }
 
 // ApplyProxy 同时提交反代配置和下载设置，成功后才对外启用新配置。
@@ -343,21 +489,18 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 		if verified.URL != config.URL {
 			return memberError("反代原服务器地址须与已验证的 Emby 服务一致")
 		}
-		if settings.EmbyURL != verified.URL || settings.ServerID != verified.ServerID {
-			settings, err = s.prepareSettings(ctx, verified, previous, settings)
-			if err != nil {
-				return err
-			}
+		settings, err = s.prepareSettings(ctx, verified, previous, settings, false)
+		if err != nil {
+			return err
 		}
 	}
 	downloadChanged := settings.AllowDownload != previous.AllowDownload
-	identityChanged := settings.EmbyURL != previous.EmbyURL || settings.ServerID != previous.ServerID
 	var updatedSettings *model.MemberPlaybackSettings
-	if downloadChanged || identityChanged || (config.Enabled && !previous.Enabled) {
+	if downloadChanged || config.Enabled {
 		updatedSettings = &settings
 	}
 	// 与读取设置使用相同锁顺序，避免读到新下载权限和旧监听状态。
-	s.mu.Lock()
+	s.lockSettings()
 	err = proxy.apply(ctx, config, func(ctx context.Context, raw string) error {
 		if config.Enabled {
 			s.emby.mu.RLock()
@@ -371,11 +514,11 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 			return err
 		}
 		if updatedSettings != nil {
-			s.settings = settings
+			s.publishSettingsLocked(settings)
 		}
 		return nil
 	})
-	s.mu.Unlock()
+	s.unlockSettings()
 	if err != nil {
 		return err
 	}
@@ -433,7 +576,7 @@ func (s *MemberPlaybackService) RequestSync() {
 	}
 }
 func (s *MemberPlaybackService) portalUser(ctx context.Context, id string) (model.PortalUser, error) {
-	if s.deletionBlocked(id) {
+	if s.deletionBlocked(id) || s.binding(id).MemberID != "" {
 		return model.PortalUser{}, ErrLogin
 	}
 	if r := s.record(id); r.PlaybackOnly || (r.UserID != "" && !r.Provisioned) {
@@ -460,7 +603,7 @@ func (s *MemberPlaybackService) portalUser(ctx context.Context, id string) (mode
 		}
 		return u, ErrAuthUnavailable
 	}
-	if remote.Policy["IsDisabled"] == true || remote.Policy["IsAdministrator"] == true {
+	if !validPortalAccount(remote, u.EmbyID) {
 		return u, ErrLogin
 	}
 	if current := s.emby.snapshot(); current.ServerID != c.ServerID || current.URL != c.URL {
@@ -481,6 +624,10 @@ func (s *MemberPlaybackService) ensure(ctx context.Context, id string) (model.Me
 }
 
 type MemberPlaybackView struct {
+	Bindings           []model.MemberEmbyBinding `json:"bindings,omitempty"`
+	CanManageBindings  bool                      `json:"canManageBindings"`
+	CanBindEmby        bool                      `json:"canBindEmby"`
+	LoggedInViaBinding bool                      `json:"loggedInViaBinding,omitempty"`
 	DriveMembershipView
 	AccountID                  string                  `json:"accountId"`
 	Revision                   uint64                  `json:"revision"`
@@ -507,6 +654,14 @@ func (s *MemberPlaybackService) View(id string) MemberPlaybackView {
 	settings := s.Settings()
 	a := s.personalAccount(r)
 	v := MemberPlaybackView{Enabled: settings.Enabled, Stage: r.Stage, Message: r.Message, UID: a.UID, Connected: a.Cookie != "", EmbyName: r.EmbyName, EmbyURL: settings.PublicURL, Suspended: r.Suspended}
+	v.CanManageBindings = r.Provisioned && !r.Administrator && !r.PlaybackOnly && s.binding(id).MemberID == "" && !s.deletionBlocked(id)
+	v.CanBindEmby = v.CanManageBindings && !r.Suspended
+	for _, b := range s.bindingList() {
+		if b.MemberID == id {
+			b.EmbyURL = ""
+			v.Bindings = append(v.Bindings, b)
+		}
+	}
 	v.AllowDownload = settings.AllowDownload
 	v.CanPreparePersonal = r.Source == "personal" || r.AllowPersonalSwitch
 	v.Source = r.Source
@@ -666,7 +821,7 @@ func (s *MemberPlaybackService) PollQR(ctx context.Context, id, qrID string) (st
 // Managed users are always represented, even with an unavailable account.
 // Generic admin binding edits cannot remove this mandatory target.
 func (s *MemberPlaybackService) Bindings(c PlaybackCacheConfig) PlaybackCacheConfig {
-	records := s.Records()
+	records := s.playbackRecords()
 	owned := make(map[string]bool, len(records))
 	for _, r := range records {
 		if r.EmbyID != "" {
@@ -724,6 +879,17 @@ func (s *MemberPlaybackService) AuthorizeLogin(ctx context.Context, server, id, 
 	}
 	if s.emby == nil || s.deletionBlocked(embyProfileID(s.emby.snapshot().ServerID, id)) {
 		return ErrLogin
+	}
+	cfg := s.emby.snapshot()
+	if b := s.binding(embyProfileID(cfg.ServerID, id)); b.MemberID != "" {
+		if server != cfg.URL || cfg.APIKey == "" || s.deletionBlocked(b.MemberID) {
+			return ErrLogin
+		}
+		remote, err := s.NewEmby(cfg.URL, cfg.APIKey).ManagedUser(ctx, id)
+		if err != nil || remote.ID != id || remote.Policy["IsDisabled"] == true || reservedEmbyName(remote.Name) {
+			return ErrLogin
+		}
+		return nil
 	}
 	for _, r := range s.Records() {
 		if r.EmbyID != id || id == "" {

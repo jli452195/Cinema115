@@ -25,6 +25,18 @@ func (s *MemberPlaybackService) authorizePersonalDonor(ctx context.Context, a P1
 	return nil
 }
 
+// 只将实际发起请求的账号交给 Emby 核验，网盘归属仍使用原成员。
+func (s *MemberPlaybackService) playbackUserAs(ctx context.Context, r model.MemberPlayback, actual string) (emby.ManagedUser, error) {
+	if actual != "" {
+		r.EmbyID = actual
+	}
+	u, err := s.playbackUser(ctx, r)
+	if err == nil && reservedEmbyName(u.Name) {
+		return u, ErrLogin
+	}
+	return u, err
+}
+
 // Apply mandatory restrictions on first use, without requiring prior enrollment.
 func (s *MemberPlaybackService) ensureOriginalPlayback(ctx context.Context, r model.MemberPlayback, u emby.ManagedUser) error {
 	if memberPolicyMatchesExpected(u.Policy, playbackRestrictions(u.Policy)) {
@@ -34,23 +46,26 @@ func (s *MemberPlaybackService) ensureOriginalPlayback(ctx context.Context, r mo
 		return err
 	}
 	defer s.unlock()
-	_, client, err := s.config()
+	c, client, err := s.config()
 	if err != nil {
 		return err
 	}
-	latest, err := client.ManagedUser(ctx, r.EmbyID)
-	if err != nil || latest.ID != r.EmbyID {
+	if c.ServerID != r.ServerID || c.URL != r.EmbyURL || u.ID == "" {
+		return ErrAccountChanged
+	}
+	latest, err := client.ManagedUser(ctx, u.ID)
+	if err != nil || latest.ID != u.ID {
 		return memberError("无法核验 Emby 原文件播放限制")
 	}
 	if latest.Policy["IsDisabled"] == true || latest.Policy["EnableMediaPlayback"] != u.Policy["EnableMediaPlayback"] || latest.Policy["EnableContentDownloading"] != u.Policy["EnableContentDownloading"] {
 		return memberError("Emby 权限已变化，请重新发起请求")
 	}
 	policy := playbackRestrictions(latest.Policy)
-	if err := client.SetManagedPolicy(ctx, r.EmbyID, policy); err != nil {
+	if err := client.SetManagedPolicy(ctx, u.ID, policy); err != nil {
 		return memberError("无法应用 Emby 原文件播放限制，请稍后重试")
 	}
-	verified, err := client.ManagedUser(ctx, r.EmbyID)
-	if err != nil || verified.ID != r.EmbyID || !memberPolicyMatchesExpected(verified.Policy, policy) {
+	verified, err := client.ManagedUser(ctx, u.ID)
+	if err != nil || verified.ID != u.ID || !memberPolicyMatchesExpected(verified.Policy, policy) {
 		return memberError("Emby 尚未确认原文件播放限制")
 	}
 	return nil

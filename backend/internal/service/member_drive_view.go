@@ -18,12 +18,18 @@ type PersonalDriveView struct {
 }
 
 type MemberPlaybackAdminView struct {
-	EmbyState     MemberEmbyState `json:"embyState,omitempty"`
-	EmbyCheckedAt string          `json:"embyCheckedAt,omitempty"`
-	DriveStatus   DriveHealthView `json:"driveStatus"`
-	ChildUsed     *int            `json:"childUsed,omitempty"`
-	OwnerName     string          `json:"ownerName,omitempty"`
-	ImageTag      string          `json:"imageTag,omitempty"`
+	HasPersonalDrive    bool                      `json:"hasPersonalDrive,omitempty"`
+	BindableAsSecondary bool                      `json:"bindableAsSecondary"`
+	Bindings            []model.MemberEmbyBinding `json:"bindings,omitempty"`
+	BoundToMemberID     string                    `json:"boundToMemberId,omitempty"`
+	BoundToMemberName   string                    `json:"boundToMemberName,omitempty"`
+	BindingLoginAllowed bool                      `json:"bindingLoginAllowed,omitempty"`
+	EmbyState           MemberEmbyState           `json:"embyState,omitempty"`
+	EmbyCheckedAt       string                    `json:"embyCheckedAt,omitempty"`
+	DriveStatus         DriveHealthView           `json:"driveStatus"`
+	ChildUsed           *int                      `json:"childUsed,omitempty"`
+	OwnerName           string                    `json:"ownerName,omitempty"`
+	ImageTag            string                    `json:"imageTag,omitempty"`
 	model.MemberPlayback
 	PersonalDrive   PersonalDriveView `json:"personalDrive"`
 	Username        string            `json:"username"`
@@ -53,11 +59,24 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 		if strings.HasPrefix(strings.ToLower(u.Name), "c115_") {
 			continue
 		}
+		key := embyProfileID(c.ServerID, u.ID)
+		if b := s.binding(key); b.MemberID != "" {
+			if b.EmbyName != u.Name {
+				b.EmbyName = u.Name
+				if err := s.db.UpdateMemberEmbyBindingName(ctx, b); err != nil {
+					return nil, err
+				}
+				s.mu.Lock()
+				s.bindings[key] = b
+				s.mu.Unlock()
+			}
+			continue
+		}
 		if _, err := s.observeUser(ctx, c, emby.ManagedUser{ID: u.ID, Name: u.Name, Policy: map[string]any{"IsAdministrator": u.Policy.IsAdministrator}}); err != nil {
 			return nil, err
 		}
 	}
-	out := s.AdminMembers()
+	out := s.adminMembers(ctx)
 	counts, err := s.db.ChildUsage(ctx)
 	if err != nil {
 		return nil, err
@@ -86,6 +105,7 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 				out[i].ImageTag = u.PrimaryImageTag
 			}
 		}
+		out[i].BindableAsSecondary = out[i].BindableAsSecondary && out[i].EmbyState == MemberEmbyActive
 	}
 	return out, nil
 }
@@ -135,7 +155,17 @@ func (s *MemberPlaybackService) PersonalDriveStatuses() []PersonalDriveStatus {
 }
 
 func (s *MemberPlaybackService) AdminMembers() []MemberPlaybackAdminView {
-	records := s.Records()
+	return s.adminMembers(context.Background())
+}
+
+func (s *MemberPlaybackService) adminMembers(ctx context.Context) []MemberPlaybackAdminView {
+	records := s.directoryRecords()
+	c := s.emby.snapshot()
+	constraints, err := s.db.MemberBindingConstraints(ctx, c.ServerID)
+	byMember := make(map[string][]model.MemberEmbyBinding)
+	for _, b := range s.bindingList() {
+		byMember[b.MemberID] = append(byMember[b.MemberID], b)
+	}
 	out := make([]MemberPlaybackAdminView, 0, len(records))
 	for _, r := range records {
 		if s.deletionBlocked(r.UserID) {
@@ -145,7 +175,17 @@ func (s *MemberPlaybackService) AdminMembers() []MemberPlaybackAdminView {
 		if r.PlaybackOnly {
 			ownerName = s.record(r.OwnerUserID).EmbyName
 		}
-		out = append(out, MemberPlaybackAdminView{DriveStatus: s.DriveHealth(r), OwnerName: ownerName, MemberPlayback: adminPlaybackRecord(r), PersonalDrive: PersonalDriveView{Connected: s.personalAccount(r).Cookie != ""}, Username: r.EmbyName})
+		b := s.binding(r.UserID)
+		if b.MemberID != "" {
+			r.EmbyName = b.EmbyName
+		}
+		eligible := err == nil && r.ServerID == c.ServerID && r.EmbyURL == c.URL && r.UserID == embyProfileID(c.ServerID, r.EmbyID) && bindingCandidateError(r, constraints, b.MemberID != "", len(byMember[r.UserID]) > 0) == nil
+		out = append(out, MemberPlaybackAdminView{
+			Bindings: byMember[r.UserID], BoundToMemberID: b.MemberID, BoundToMemberName: s.record(b.MemberID).EmbyName, BindingLoginAllowed: b.LoginAllowed,
+			BindableAsSecondary: eligible, HasPersonalDrive: hasPersonalDrive(r),
+			DriveStatus: s.DriveHealth(r), OwnerName: ownerName, MemberPlayback: adminPlaybackRecord(r),
+			PersonalDrive: PersonalDriveView{Connected: s.personalAccount(r).Cookie != ""}, Username: r.EmbyName,
+		})
 	}
 	return out
 }

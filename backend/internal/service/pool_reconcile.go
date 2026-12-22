@@ -56,6 +56,7 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 	if current.ServerID != cfg.ServerID || current.URL != cfg.URL || current.APIKey != cfg.APIKey {
 		return
 	}
+	actors := make(map[string]playbackActor, len(sessions))
 	keys := make(map[string]bool, len(sessions))
 	playback := make(map[string]int64, len(sessions))
 	states := make(map[string]string, len(sessions))
@@ -71,6 +72,12 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 			continue
 		}
 		key := DirectLinkKey("pool-observation", cfg.ServerID, session.UserID, play, session.NowPlayingItem.ID)
+		// 旧主体与新主体可能具有完全相同的上游观测键，必须同时核对实际账号和绑定代次。
+		_, actor := s.currentPlaybackActor(cfg.ServerID, session.UserID)
+		if actor.member == "" {
+			continue
+		}
+		actors[key] = actor
 		keys[key] = true
 		playback[key] = session.LastPlaybackCheckIn.UnixMilli()
 		if session.PlayState.IsPaused != nil {
@@ -80,11 +87,11 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 			}
 		}
 	}
-	if err := p.reconcileObserved(ctx, playback); err != nil {
+	if err := p.reconcileActors(ctx, playback, actors); err != nil {
 		return
 	}
 	if s.UserPlayback != nil {
-		if err := s.UserPlayback.reconcilePlaybackStates(ctx, keys, playback, states); err != nil {
+		if err := s.UserPlayback.reconcilePlaybackStates(ctx, keys, playback, states, actors); err != nil {
 			return
 		}
 		// List deliberately redacts ObservationKey for the administrator API.
@@ -94,7 +101,7 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 		u.mu.Lock()
 		events := make([]PlaybackEvent, 0, len(playback))
 		for _, l := range u.doc.Leases {
-			if at := playback[l.ObservationKey]; freshPlaybackEvidence(at, now) && at >= l.IssuedAt {
+			if at := playback[l.ObservationKey]; actors[l.ObservationKey].matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) && freshPlaybackEvidence(at, now) && at >= l.IssuedAt {
 				events = append(events, PlaybackEvent{key: l.EventKey, userGeneration: l.Generation})
 			}
 		}
@@ -110,12 +117,18 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 // Only exact-match evidence renews a current lease. Missing fields or sessions,
 // offline Emby, and stopped/residual/expired leases retain conservative TTL.
 func (p *DynamicPool) reconcileObserved(ctx context.Context, playback map[string]int64) error {
+	return p.reconcileActors(ctx, playback, nil)
+}
+func (p *DynamicPool) reconcileActors(ctx context.Context, playback map[string]int64, actors map[string]playbackActor) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := p.clone()
 	now := p.now()
 	changed := false
 	for k, l := range d.Leases {
+		if actors != nil && !actors[l.ObservationKey].matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
+			continue
+		}
 		evidence := playback[l.ObservationKey]
 		if k != l.Key || !l.Issued || l.Stopped || l.ExpiresAt <= now.UnixMilli() || l.ObservationKey == "" || evidence < l.IssuedAt || !freshPlaybackEvidence(evidence, now) {
 			continue

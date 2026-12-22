@@ -55,12 +55,44 @@ func (s *Store) MemberPlaybackSettings(ctx context.Context) (model.MemberPlaybac
 	return settings, err
 }
 func (s *Store) SaveMemberPlaybackSettings(ctx context.Context, settings model.MemberPlaybackSettings) error {
-	return saveMemberPlaybackSettings(ctx, s.db, settings)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := saveMemberPlaybackSettings(ctx, tx, settings); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func saveMemberPlaybackSettings(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, settings model.MemberPlaybackSettings) error {
+func saveMemberPlaybackSettings(ctx context.Context, db *sql.Tx, settings model.MemberPlaybackSettings) error {
+	// 用户档案用服务和用户编号定位。仅同步同服的连接地址，保留注册及删除进度。
+	if settings.ServerID != "" && settings.EmbyURL != "" {
+		for _, query := range []string{
+			// 旧静态绑定只记录地址。仅在它与旧设置相符时迁址，禁止将原服务的裸用户编号带到新服务。
+			`UPDATE playback_settings SET record=CASE
+			 WHEN (SELECT record->>'serverId' FROM member_playback_settings WHERE id=1)=?2
+			 THEN json_set(record,'$.config.embyUrl',?1) ELSE json_set(record,'$.config.embyUrl',?1,'$.config.bindings',json('[]')) END
+			 WHERE id=1 AND record->>'$.config.embyUrl'=(SELECT record->>'embyUrl' FROM member_playback_settings WHERE id=1 AND record->>'serverId'<>''
+			 AND (record->>'serverId'<>?2 OR record->>'embyUrl'<>?1))`,
+			`UPDATE member_emby_bindings SET emby_url=?1 WHERE server_id=?2 AND emby_url<>?1`,
+			`UPDATE member_playback SET record=json_set(record,'$.embyUrl',?1)
+			  WHERE json_extract(record,'$.serverId')=?2 AND json_extract(record,'$.embyUrl') IS NOT ?1`,
+			`UPDATE playback_child_creations SET record=json_set(record,'$.embyUrl',?1)
+			  WHERE json_extract(record,'$.serverId')=?2 AND json_extract(record,'$.embyUrl') IS NOT ?1`,
+			`UPDATE portal_invites SET registration=json_set(registration,'$.embyUrl',?1)
+			  WHERE json_extract(NULLIF(registration,''),'$.serverId')=?2 AND json_extract(NULLIF(registration,''),'$.embyUrl') IS NOT ?1`,
+			`UPDATE member_deletions SET record=json_set(record,'$.targets',(
+				SELECT json_group_array(json(CASE WHEN value->>'serverId'=?2 THEN json_set(value,'$.embyUrl',?1) ELSE value END) ORDER BY key)
+				FROM json_each(record,'$.targets')))
+			  WHERE EXISTS (SELECT 1 FROM json_each(record,'$.targets') WHERE value->>'serverId'=?2 AND value->>'embyUrl' IS NOT ?1)`,
+		} {
+			if _, err := db.ExecContext(ctx, query, settings.EmbyURL, settings.ServerID); err != nil {
+				return fmt.Errorf("同步 Emby 连接地址: %w", err)
+			}
+		}
+	}
 	raw, err := json.Marshal(settings)
 	if err != nil {
 		return err

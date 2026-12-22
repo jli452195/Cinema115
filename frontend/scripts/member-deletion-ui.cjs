@@ -22,7 +22,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    const req = route.request(), p = new URL(req.url()).pathname, body = req.postDataJSON()
    if (p.endsWith('/deletions/preview')) {
     previews.push(body)
-    const result = { key: body.key, name: body.key, fingerprint: `fp-preview-${body.key}`, children: body.key === 'orphan' ? 0 : 1, personalDrives: 1, sessions: 1, embyStates: { [body.key]: 'active', Child: 'active' }, targets: [target(body.key), ...(body.key === 'orphan' ? [] : [target('Child', { ownerId: body.key })])] }
+    const result = { key: body.key, name: body.key, fingerprint: `fp-preview-${body.key}`, children: body.key === 'orphan' ? 0 : 1, bindings: 3, personalDrives: 1, sessions: 1, embyStates: { [body.key]: 'active', Child: 'active' }, targets: [target(body.key), ...(body.key === 'orphan' ? [] : [target('Child', { ownerId: body.key })])] }
     if (delayPreview) await new Promise(r => { resolvePreview = r })
     if (failPreview) return route.fulfill({ status: 503, json: { error: '无法核验 Emby 用户，未开始删除' } })
     return route.fulfill({ json: result })
@@ -60,6 +60,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    await page.locator('article.user-card').filter({ has: page.getByRole('heading', { name: 'Reader', exact: true }) }).getByRole('button', { name: '管理用户 Reader' }).click()
    const management = page.locator('dialog.member-dialog[open]'); await management.locator('summary').click(); await management.getByRole('button', { name: '预览删除影响' }).click()
    await dialog.getByText('Emby 账号仍存在，将永久删除账号及观看记录', { exact: true }).first().waitFor()
+   await dialog.getByText('将同时解除 3 个关联账号。仅解除本地关联，不删除被关联账号的 Emby 账号。').waitFor()
   }
   await entry.locator('.cleanup-badge').filter({ hasText: /^2$/ }).waitFor()
   assert.equal(await page.locator('select[aria-label="选择删除用户"]').count(), 0)
@@ -160,7 +161,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   pending = Array.from({ length: 5 }, (_, i) => target(`pending-${i}`, { name: '很长的未完成用户名'.repeat(10) }))
   jobs = [job('resume', 'long-user'.repeat(12)), ...Array.from({ length: 12 }, (_, i) => job(`history-${i}`, '历史用户名'.repeat(12), { stage: 'completed' }))]
   const artifacts = path.join(__dirname, '../test-results/member-deletion'); fs.mkdirSync(artifacts, { recursive: true })
-  for (const [width, height] of [[1440,1000], [1024,768], [768,900], [390,844], [320,568], [667,375]]) {
+  for (const [width, height] of [[1440,1000], [1024,768], [768,900], [390,844], [375,812], [320,568], [667,375]]) {
    await page.setViewportSize({ width, height })
    for (const dark of [false, true]) {
     await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark)
@@ -193,6 +194,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await entry.evaluate(e => e === document.activeElement), true)
   assert.deepEqual(errors, [])
   assert.equal(submissions.length, 3)
-  console.log('Account cleanup: header entry/badge, history, preview cancellation, name/children confirmation, failed-write recovery, original-task resume, busy guard, 6 viewports, light/dark and reduced motion passed')
+  console.log('Account cleanup: header entry/badge, history, preview cancellation, name/children confirmation, failed-write recovery, original-task resume, busy guard, 7 viewports, light/dark and reduced motion passed')
  } finally { await browser.close() }
 })().catch(e => { console.error(e); process.exit(1) })

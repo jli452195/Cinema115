@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 84
+const schemaVersion = 86
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -678,6 +678,30 @@ UPDATE ed2k_strm_resources SET record=json_remove(record,'$.settings','$.resourc
 			if _, err := tx.ExecContext(ctx, "ALTER TABLE telegram_notifications ADD COLUMN edit_message_id INTEGER NOT NULL DEFAULT 0"); err != nil {
 				return fmt.Errorf("迁移 Telegram 回执消息编号: %w", err)
 			}
+		}
+	}
+	if version < 85 {
+		// 仅保留归档身份摘要和失效代次，防止旧令牌复活及子账号被重新发现为普通用户。
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS member_archive_guards(
+			user_id TEXT PRIMARY KEY, token_version INTEGER NOT NULL, blocked INTEGER NOT NULL,
+			source TEXT NOT NULL DEFAULT '', paused INTEGER NOT NULL DEFAULT 0, suspended INTEGER NOT NULL DEFAULT 0)`); err != nil {
+			return fmt.Errorf("创建 Emby 归档身份保护表: %w", err)
+		}
+	}
+	if version < 86 {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS member_emby_bindings (
+ server_id TEXT NOT NULL,
+ emby_user_id TEXT NOT NULL,
+ member_id TEXT NOT NULL,
+ emby_url TEXT NOT NULL DEFAULT '',
+ emby_name TEXT NOT NULL DEFAULT '',
+ login_allowed INTEGER NOT NULL DEFAULT 0 CHECK(login_allowed IN (0,1)),
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL,
+ PRIMARY KEY(server_id,emby_user_id)
+);
+CREATE INDEX IF NOT EXISTS member_emby_bindings_member ON member_emby_bindings(member_id);`); err != nil {
+			return err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

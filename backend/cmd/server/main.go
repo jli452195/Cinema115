@@ -508,8 +508,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer embyProxy.Close()
-	memberPlayback.ProxyStatus = embyProxy.Status
-	memberPlayback.ClearDirectLinks = func() { embyProxy.ClearDirectLinks("") }
+	memberPlayback.BindProxy(embyProxy)
 	httpapi.RegisterMemberPlayback(member, admin, memberPlayback)
 	httpapi.RegisterEmbyProxy(admin, embyProxy, memberPlayback)
 	httpapi.RegisterPlaybackCache(admin, playbackCache, embyProxy, embyService)
@@ -803,7 +802,7 @@ func main() {
 func corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Writer.Header().Set("Access-Control-Allow-Origin", "http://localhost:5173")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Accept, Authorization")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)

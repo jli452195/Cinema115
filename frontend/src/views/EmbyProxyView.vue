@@ -3,6 +3,7 @@ import { IconCheck, IconChevronDown, IconRefresh, IconServer } from '@tabler/ico
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import PlaybackDevicePolicy from '../components/PlaybackDevicePolicy.vue'
+import EmbyForeignServerNotice from '../components/EmbyForeignServerNotice.vue'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import P115PrimaryStatus from '../components/P115PrimaryStatus.vue'
 import SettingSwitch from '../components/SettingSwitch.vue'
@@ -20,12 +21,14 @@ const config = ref<Config>({ ...defaults })
 const allowDownload = ref(false)
 const status = ref<Status>()
 const devicePolicy = ref<InstanceType<typeof PlaybackDevicePolicy>>()
+const foreignNotice = ref<InstanceType<typeof EmbyForeignServerNotice>>()
+const archiving = ref(false)
 const accounts = ref<P115Account[]>([])
 const operation = ref<'load' | 'save'>()
 const accountsLoaded = ref(false)
 const readError = ref(''), accountError = ref(''), saveError = ref(''), notice = ref('')
 const lifecycle = new AbortController()
-const busy = computed(() => !!operation.value)
+const busy = computed(() => !!operation.value || archiving.value)
 const loaded = computed(() => !!status.value)
 const configDirty = computed(() => loaded.value && JSON.stringify(config.value) !== JSON.stringify(status.value?.config))
 const downloadDirty = computed(() => loaded.value && allowDownload.value !== status.value?.allowDownload)
@@ -43,6 +46,7 @@ const hasUnfinishedWork = computed(() => dirty.value || devicePolicy.value?.dirt
 async function load() {
   if (busy.value) return
   operation.value = 'load'
+  void foreignNotice.value?.refresh()
   readError.value = ''
   accountError.value = ''
   const results = await Promise.allSettled([
@@ -61,6 +65,11 @@ async function load() {
     else accountError.value = accountList.reason instanceof Error ? accountList.reason.message : '加载网盘账号失败'
   }
   operation.value = undefined
+}
+function afterArchive() {
+  saveError.value = ''
+  notice.value = ''
+  void load()
 }
 async function save() {
   if (busy.value || !loaded.value) return
@@ -113,6 +122,7 @@ onBeforeUnmount(() => { lifecycle.abort(); window.removeEventListener('beforeunl
     @logout="$emit('logout')"
   >
     <div class="proxy-page">
+      <EmbyForeignServerNotice ref="foreignNotice" :token="token" :disabled="busy" @busy="archiving = $event" @archived="afterArchive" />
       <section class="proxy-card" aria-labelledby="proxy-service-title">
         <div class="proxy-status-heading">
           <div class="proxy-status-main">

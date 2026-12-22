@@ -14,6 +14,9 @@ type PlaybackPoolSettings struct {
 }
 
 type PlaybackPoolLease struct {
+	ActorEmbyID        string `json:"actorEmbyId,omitempty"`
+	BindingVersion     int64  `json:"bindingVersion,omitempty"`
+	ServerID           string `json:"serverId,omitempty"`
 	UserTarget         bool   `json:"userTarget,omitempty"`
 	SlotKey            string `json:"slotKey,omitempty"`
 	BorrowedKey        string `json:"borrowedKey,omitempty"`

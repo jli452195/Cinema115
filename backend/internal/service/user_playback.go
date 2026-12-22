@@ -99,6 +99,9 @@ func (p *UserPlayback) Acquire(ctx context.Context, r model.MemberPlayback, req 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if req.bindingCurrent != nil && !req.bindingCurrent() {
+		return nil, ErrAccountChanged
+	}
 	d := p.clone()
 	p.prune(&d)
 	key := userPlaybackKey(r, req)
@@ -125,6 +128,10 @@ func (p *UserPlayback) Acquire(ctx context.Context, r model.MemberPlayback, req 
 	}
 	d.Generation++
 	l := model.UserPlaybackLease{Key: key, UserID: r.UserID, ServerID: r.ServerID, SessionDigest: session, EventKey: event, Item: req.Item, Generation: d.Generation, UpdatedAt: p.now().UnixMilli(), ExpiresAt: p.now().Add(95 * time.Second).UnixMilli()}
+	l.ActorEmbyID, l.BindingVersion = req.actor.emby, req.actor.version
+	if l.ActorEmbyID == "" {
+		l.ActorEmbyID = r.EmbyID
+	}
 	l.Device, l.PlaybackSource = req.Device, r.Source
 	l.AuthSession = req.Session
 	var handoff *model.UserPlaybackLease
@@ -158,7 +165,7 @@ func (p *UserPlayback) Acquire(ctx context.Context, r model.MemberPlayback, req 
 		}
 	}
 	if req.PlaySession != "" {
-		l.ObservationKey = DirectLinkKey("pool-observation", r.ServerID, r.EmbyID, req.PlaySession, req.Item)
+		l.ObservationKey = req.observationKeyFor(r)
 	}
 	d.Leases[key] = l
 	if err := p.save(ctx, d); err != nil {
@@ -289,10 +296,10 @@ func (p *UserPlayback) Reconcile(ctx context.Context, keys map[string]bool) erro
 }
 
 func (p *UserPlayback) reconcilePlayback(ctx context.Context, keys map[string]bool, playback map[string]int64) error {
-	return p.reconcilePlaybackStates(ctx, keys, playback, nil)
+	return p.reconcilePlaybackStates(ctx, keys, playback, nil, nil)
 }
 
-func (p *UserPlayback) reconcilePlaybackStates(ctx context.Context, keys map[string]bool, playback map[string]int64, states map[string]string) error {
+func (p *UserPlayback) reconcilePlaybackStates(ctx context.Context, keys map[string]bool, playback map[string]int64, states map[string]string, actors map[string]playbackActor) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := p.clone()
@@ -300,6 +307,9 @@ func (p *UserPlayback) reconcilePlaybackStates(ctx context.Context, keys map[str
 	changed := len(d.Leases) != len(p.doc.Leases) || len(d.Stopped) != len(p.doc.Stopped)
 	for k, l := range d.Leases {
 		if !l.Issued || l.ObservationKey == "" || !keys[l.ObservationKey] {
+			continue
+		}
+		if actors != nil && !actors[l.ObservationKey].matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
 			continue
 		}
 		// LastActivityDate includes browsing. Only an actual playback check-in
@@ -339,6 +349,7 @@ func (p *UserPlayback) List() []model.UserPlaybackLease {
 			l.EventFallback = ""
 			l.Device = ""
 			l.AuthSession = ""
+			l.ActorEmbyID, l.BindingVersion = "", 0
 			out = append(out, l)
 		}
 	}

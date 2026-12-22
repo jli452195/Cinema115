@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -37,18 +38,25 @@ func (s *Store) SavePlaybackStateChanges(ctx context.Context, user *model.UserPl
 		return fmt.Errorf("begin playback handoff: %w", err)
 	}
 	defer tx.Rollback()
-	if user != nil {
+	if err := savePlaybackDocuments(ctx, tx, u, p); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit playback handoff: %w", err)
+	}
+	return nil
+}
+
+func savePlaybackDocuments(ctx context.Context, tx *sql.Tx, u, p []byte) error {
+	if u != nil {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO user_playback_leases(id,record) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record`, string(u)); err != nil {
 			return fmt.Errorf("save playback sessions: %w", err)
 		}
 	}
-	if pool != nil {
+	if p != nil {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO playback_pool(id,record) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record`, string(p)); err != nil {
 			return fmt.Errorf("save playback pool: %w", err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit playback handoff: %w", err)
 	}
 	return nil
 }

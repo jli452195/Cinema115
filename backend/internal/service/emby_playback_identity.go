@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,7 +65,16 @@ func (s *EmbyPlaybackIdentities) Device(server, token string) string {
 	return e.Device
 }
 
-// Device and client must come from the same authenticated login response.
+// 新登录以可信播放器摘要和解析后的成员生成设备标识。旧摘要已包含账号，
+// 无法逆推出播放器身份，继续沿用到客户端重新登录，避免中断已有租约。
+func playbackDeviceForMember(serverID, memberID, device string) string {
+	if strings.HasPrefix(device, "player:") {
+		return DirectLinkKey("member-player", serverID, memberID, device)
+	}
+	return device
+}
+
+// 设备和播放器只取自同一次成功的上游登录。
 func (s *EmbyPlaybackIdentities) RememberDevice(server, token, userID, device, client string) error {
 	if server == "" || token == "" || len(token) > 2048 || userID == "" || len(userID) > 128 {
 		return fmt.Errorf("Emby 登录身份无效")
@@ -92,7 +102,8 @@ func (s *EmbyPlaybackIdentities) RememberDevice(server, token, userID, device, c
 	}
 	fingerprint := ""
 	if device != "" && client != "" && len(device) <= 256 && len(client) <= 128 {
-		fingerprint = DirectLinkKey("playback-device", server, userID, device, client)
+		// 这里只保存成功登录返回的设备与播放器摘要。策略比较和池槽位使用解析后的主成员编号。
+		fingerprint = "player:" + DirectLinkKey("playback-player", device, client)
 	}
 	entries[key] = embyPlaybackIdentity{UserID: userID, Device: fingerprint, Created: time.Now()}
 	if s.store != nil {

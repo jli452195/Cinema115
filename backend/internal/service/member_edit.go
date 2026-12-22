@@ -28,6 +28,9 @@ func (s *MemberPlaybackService) EditMember(ctx context.Context, id string, in Me
 		return err
 	}
 	defer s.unlock()
+	if s.binding(id).MemberID != "" {
+		return errBoundMember
+	}
 	r := s.record(id)
 	if r.UserID == "" || memberEditValues(r) != in.Expected {
 		return memberError("用户配置已变化，请关闭弹窗并刷新后重试")

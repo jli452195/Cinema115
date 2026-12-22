@@ -24,6 +24,9 @@ func proxyPlaybackState(r model.MemberPlayback) MemberProxyPlaybackState {
 
 func (s *MemberPlaybackService) proxyPlaybackTarget(id string) (model.MemberPlayback, error) {
 	r := s.record(id)
+	if s.binding(id).MemberID != "" {
+		return r, errBoundMember
+	}
 	c := s.emby.snapshot()
 	if c.ServerID == "" || r.UserID == "" || !r.Provisioned || r.PlaybackOnly || r.Administrator ||
 		r.EmbyID == "" || r.UserID != embyProfileID(c.ServerID, r.EmbyID) || r.ServerID != c.ServerID || r.EmbyURL != c.URL ||

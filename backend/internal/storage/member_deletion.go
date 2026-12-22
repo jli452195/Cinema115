@@ -99,6 +99,7 @@ func (s *Store) FinishMemberDeletion(ctx context.Context, job model.MemberDeleti
 	}{
 		{`UPDATE portal_invites SET revoked_at=CASE WHEN revoked_at=0 THEN unixepoch() ELSE revoked_at END, registration='' WHERE id=? OR (registration<>'' AND json_extract(registration,'$.serverId')=? AND json_extract(registration,'$.embyId')=? AND ?<>'')`, []any{target.InviteID, target.ServerID, target.EmbyID, target.EmbyID}},
 		{`DELETE FROM playback_child_creations WHERE id=? OR (json_extract(record,'$.serverId')=? AND json_extract(record,'$.embyId')=? AND ?<>'')`, []any{target.ChildID, target.ServerID, target.EmbyID, target.EmbyID}},
+		{`DELETE FROM member_emby_bindings WHERE member_id=? OR (server_id=? AND emby_user_id=?)`, []any{target.UserID, target.ServerID, target.EmbyID}},
 		{`DELETE FROM member_playback WHERE user_id=?`, []any{target.UserID}},
 		{`DELETE FROM user_follows WHERE user_id=?`, []any{target.UserID}},
 		{`DELETE FROM website_notifications WHERE user_id=?`, []any{target.UserID}},

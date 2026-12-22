@@ -82,7 +82,30 @@ func (s *MemberPlaybackService) PersistPoolCooling() error {
 	return p.save(ctx, d)
 }
 
+// 实际账号隔离播放生命周期，设备与池分配仍按主成员合并。
+func playbackSessionKeys(r model.MemberPlayback, actual, session, client string) (string, string) {
+	if actual != r.EmbyID {
+		if session != "" {
+			session = DirectLinkKey("bound-session", actual, session)
+		}
+		if client != "" {
+			client = DirectLinkKey("bound-client", actual, client)
+		}
+	}
+	return session, client
+}
+
+func (req PoolRequest) observationKeyFor(r model.MemberPlayback) string {
+	id := r.EmbyID
+	if req.actor.emby != "" {
+		id = req.actor.emby
+	}
+	return DirectLinkKey("pool-observation", r.ServerID, id, req.PlaySession, req.Item)
+}
+
 type PoolRequest struct {
+	actor            playbackActor
+	bindingCurrent   func() bool
 	transferCapacity bool // Set only after authenticated user-device admission.
 	Device           string
 	handoff          *model.UserPlaybackLease
@@ -141,7 +164,7 @@ func (s *MemberPlaybackService) poolAuthorization(ctx context.Context, r model.M
 			req.transferCapacity = holder.lease.policyMode == DevicePolicyHeartbeat
 		}
 		if req.PlaySession != "" && len(req.PlaySession) <= 256 {
-			req.observationKey = DirectLinkKey("pool-observation", r.ServerID, r.EmbyID, req.PlaySession, req.Item)
+			req.observationKey = req.observationKeyFor(r)
 		}
 	}
 	ctx = WithPoolRequest(ctx, req)
@@ -182,7 +205,11 @@ func (a *MediaAuthorization) PoolSelection(snap PlaybackCacheSnapshot) *Playback
 		return nil
 	}
 	t := a.account
-	return &PlaybackCacheSelection{binding: PlaybackBinding{UserID: a.record.EmbyID, AccountID: t.ID, ParentCID: t.PlaybackParentCID}, donors: snap.donors, accountName: t.Name, accountRevision: t.Revision, cookie: t.Cookie, uid: t.UID, poolGeneration: a.poolLease.Record.Generation}
+	actual := a.actualID
+	if actual == "" {
+		actual = a.record.EmbyID
+	}
+	return &PlaybackCacheSelection{binding: PlaybackBinding{UserID: actual, AccountID: t.ID, ParentCID: t.PlaybackParentCID}, donors: snap.donors, accountName: t.Name, accountRevision: t.Revision, cookie: t.Cookie, uid: t.UID, poolGeneration: a.poolLease.Record.Generation}
 }
 func (a *MediaAuthorization) Close() error {
 	if a != nil && a.releaseMember != nil {
@@ -250,5 +277,6 @@ func (s *MemberPlaybackService) IsPoolUser(server, id string) bool {
 	if s.deletionBlocked(embyProfileID(c.ServerID, id)) {
 		return false
 	}
-	return c.URL == server && s.playbackRecord(c.ServerID, id).Source == "assigned"
+	r := s.playbackRecord(c.ServerID, id)
+	return c.URL == server && !s.deletionBlocked(r.UserID) && r.Source == "assigned"
 }

@@ -6,7 +6,8 @@ import ManagementLayout from '../components/ManagementLayout.vue'
 import MemberPlaybackEditor from '../components/MemberPlaybackEditor.vue'
 import UserPlaybackSessions from '../components/UserPlaybackSessions.vue'
 import MemberDeletionPanel from '../components/MemberDeletionPanel.vue'
-import { memberRequest, memberNeedsReview, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
+import EmbyForeignServerNotice from '../components/EmbyForeignServerNotice.vue'
+import { memberRequest, memberNeedsReview, type MemberBindingResult, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
 import { playbackActivity, playbackTargetName, type PlaybackSessionsSnapshot, type PlaybackCardSummary, type UserPlaybackSession } from '../types/userPlayback'
 const props = defineProps<{ token: string }>()
 defineEmits<{ logout: [] }>()
@@ -19,6 +20,7 @@ const dirtyUsers = ref(new Set<string>()), busyUsers = ref(new Set<string>())
 const generation = ref(0), confirmDiscard = ref(false)
 const childOwner = ref('')
 const deletionPanel = ref<InstanceType<typeof MemberDeletionPanel>>()
+const foreignNotice = ref<InstanceType<typeof EmbyForeignServerNotice>>()
 const playbackSessions = ref<InstanceType<typeof UserPlaybackSessions>>()
 const playbackSnapshot = ref<PlaybackSessionsSnapshot>({ sessions: [], loaded: false, stale: false, now: Date.now() })
 const playbackRows = computed(() => playbackSnapshot.value.sessions)
@@ -73,16 +75,25 @@ function showChildren(owner: string) {
 }
 const busy = computed(() => loading.value || busyUsers.value.size > 0)
 const lifecycle = new AbortController()
+const memberById = computed(() => new Map(members.value.map(m => [m.userId, m])))
 const visible = computed(() => new Set(members.value.filter(m => {
- const matches = `${m.embyName} ${m.embyId} ${m.ownerName || ''}`.toLowerCase().includes(query.value.trim().toLowerCase())
- const state = filter.value === 'all' || m.source === filter.value || filter.value === 'pending' && ((m.driveStatus ? m.driveStatus.state !== 'ready' : m.stage !== 'ready') || m.embyState !== 'active' || m.childPaused || m.childDisabled || m.childRevoked)
+ const term = query.value.trim().toLowerCase()
+ const matches = [m.embyName, m.embyId, m.ownerName, m.boundToMemberName].some(value => value?.toLowerCase().includes(term))
+  || m.bindings?.some(b => b.embyName.toLowerCase().includes(term) || b.embyUserId.toLowerCase().includes(term))
+ const drive = m.boundToMemberId ? memberById.value.get(m.boundToMemberId) : m
+ const state = filter.value === 'all' || drive?.source === filter.value || filter.value === 'pending' && ((drive?.driveStatus ? drive.driveStatus.state !== 'ready' : drive?.stage !== 'ready') || m.embyState !== 'active' || m.childPaused || m.childDisabled || m.childRevoked)
  return matches && state && (!childOwner.value || m.ownerUserId === childOwner.value)
 }).map(m => m.userId)))
 function mark(set: Set<string>, id: string, value: boolean) { if (value) set.add(id); else set.delete(id) }
+function afterArchive() {
+ deletionPanel.value?.refresh()
+ void load(false, false)
+}
 async function load(discard = false, checkDrives = true) {
  if (busy.value) return
  if (dirtyUsers.value.size && !discard) { confirmDiscard.value = true; return }
  loading.value = true; error.value = ''; statusGeneration++
+ void foreignNotice.value?.refresh()
  let directoryLoaded = false
  try {
   const [data, serviceStatus] = await Promise.all([memberRequest(props.token, lifecycle.signal, '/users'), memberRequest(props.token, lifecycle.signal, '/settings')])
@@ -90,7 +101,9 @@ async function load(discard = false, checkDrives = true) {
   directoryLoaded = true
   directoryKnown.value = true
   settings.value = data.settings; proxyListening.value = serviceStatus.proxy.listening; statusLoaded.value = true
-  dirtyUsers.value.clear(); generation.value++; confirmDiscard.value = false
+  dirtyUsers.value.clear()
+  if (discard || !document.querySelector('dialog.member-dialog[open]')) generation.value++
+  confirmDiscard.value = false
   if (checkDrives) {
    const result = await memberRequest(props.token, lifecycle.signal, '/refresh', {})
    applyDriveStatuses(result.members || [])
@@ -106,6 +119,37 @@ function updated(member: MemberPlayback, next: MemberSettings) {
  members.value = members.value.map(m => m.userId === member.userId ? member : m)
  settings.value = next
  scheduleStatusPoll()
+}
+function bindingsUpdated(result: MemberBindingResult) {
+ statusGeneration++
+ const directory = memberById.value
+ const directoryChanged = directory.size !== result.members.length || result.members.some(m => {
+  const prev = directory.get(m.userId)
+  return !prev || (prev.boundToMemberId && !m.boundToMemberId)
+ })
+ // 关联接口返回完整本地快照，未重查 Emby 时仅沿用目录核验结果和子账号计数。
+ const refreshed = result.members.map(next => {
+  const prev = directory.get(next.userId)
+  if (!prev || next.embyState) return next
+  return { ...next, embyState: prev.embyState, embyCheckedAt: prev.embyCheckedAt,
+   disabled: prev.disabled, imageTag: prev.imageTag, administrator: prev.administrator,
+   playbackAllowed: prev.playbackAllowed, downloadAllowed: prev.downloadAllowed,
+   childUsed: next.childUsed ?? prev.childUsed }
+ })
+ if (directoryChanged) {
+  // 暂时保留待核实账号的弹窗与焦点，目录核实完成前不显示独立设置。
+  const returned = new Set(result.members.map(m => m.userId))
+  for (const prev of directory.values()) {
+   if (prev.boundToMemberId && !returned.has(prev.userId)) {
+    refreshed.push({ ...prev, boundToMemberId: undefined, boundToMemberName: undefined, bindingLoginAllowed: undefined, embyState: 'unknown' })
+   }
+  }
+ }
+ members.value = refreshed.sort((a, b) => a.embyName.localeCompare(b.embyName, 'zh-CN', { numeric: true }) || a.userId.localeCompare(b.userId))
+ settings.value = result.settings
+ scheduleStatusPoll()
+ // 纯关联账号解绑后可能从本地快照消失，等编辑器解除忙碌状态后再核验完整目录。
+ if (directoryChanged) void nextTick(() => load(false, false))
 }
 function proxyPlayback(state: MemberProxyPlaybackState) {
  members.value = members.value.map(member => member.userId === state.userId ? { ...member, proxyPlaybackDisabled: !state.enabled, proxyPlaybackRevision: state.revision } : member)
@@ -141,6 +185,8 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
 <template>
  <ManagementLayout title="用户管理" description="管理播放网盘和子账号；用户播放及媒体库权限由 Emby 管理。" :parent="{ label: '用户与邀请', to: '/users' }" @logout="$emit('logout')">
   <template #actions><div class="users-page-actions flex flex-wrap justify-end gap-2"><RouterLink to="/helper115#pool" class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">共享小号池</RouterLink><RouterLink to="/users/invites" class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">注册邀请</RouterLink><MemberDeletionPanel ref="deletionPanel" :token="token" :disabled="loading || dirtyUsers.size > 0 || [...busyUsers].some(id => id !== 'deletion')" @busy="mark(busyUsers, 'deletion', $event)" @changed="load(false, false)" /></div></template>
+  <EmbyForeignServerNotice ref="foreignNotice" :token="token" class="mb-5" :disabled="busy || dirtyUsers.size > 0"
+    @busy="mark(busyUsers, 'archive', $event)" @archived="afterArchive" />
   <section v-if="statusLoaded" class="mb-5 flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300" aria-label="全局媒体访问状态"><span>反代：{{ proxyListening ? '运行中' : '未运行，播放和下载入口不可用' }}</span><span v-if="proxyListening">播放需 Emby 授权及有效网盘</span><span>原文件下载：{{ settings.allowDownload ? (proxyListening ? '已开放' : '已允许，待 302 启动') : '已关闭' }}</span><RouterLink to="/emby/proxy" class="text-blue-600 dark:text-blue-300">管理播放与下载</RouterLink></section>
   <section class="users-toolbar" aria-label="用户筛选">
    <div class="users-toolbar-heading">
@@ -159,7 +205,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
   <div v-if="confirmDiscard" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">刷新会丢弃未保存的修改。<button class="underline" :disabled="busy" @click="load(true)">放弃修改并刷新</button><button @click="confirmDiscard = false">继续编辑</button></div>
   <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
    <div v-for="m in currentMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-    <MemberPlaybackEditor :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+    <MemberPlaybackEditor :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
    </div>
   </div>
   <details v-if="reviewMembers.length" :open="reviewOpen || !!query || !!childOwner" class="mt-6 rounded-2xl border border-amber-200 bg-white p-5 dark:border-amber-900 dark:bg-slate-900" @toggle="reviewOpen = ($event.target as HTMLDetailsElement).open">
@@ -167,7 +213,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
    <p class="my-4 text-xs leading-6 text-slate-500 dark:text-slate-400">保留原业务关联，核实后可预览清理影响。不会因刷新自动清理，也不会关联同名新账号。</p>
    <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
     <div v-for="m in reviewMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-     <MemberPlaybackEditor :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+     <MemberPlaybackEditor :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
     </div>
    </div>
    <p v-if="!reviewMembers.some(m => visible.has(m.userId))" class="text-sm text-slate-500 dark:text-slate-400">没有符合筛选条件的待核实或待清理记录</p>

@@ -25,6 +25,7 @@ type MemberDeletePreview struct {
 	Name           string                       `json:"name"`
 	Fingerprint    string                       `json:"fingerprint"`
 	Targets        []model.MemberDeletionTarget `json:"targets"`
+	Bindings       int                          `json:"bindings"`
 	Children       int                          `json:"children"`
 	PersonalDrives int                          `json:"personalDrives"`
 	Sessions       int                          `json:"sessions"`
@@ -101,7 +102,7 @@ func (s *MemberPlaybackService) DeletionDirectory(ctx context.Context) ([]model.
 
 func (s *MemberPlaybackService) deletionTargets(ctx context.Context) (map[string]model.MemberDeletionTarget, error) {
 	out := make(map[string]model.MemberDeletionTarget)
-	for _, r := range s.Records() {
+	for _, r := range s.directoryRecords() {
 		out[r.UserID] = model.MemberDeletionTarget{Key: r.UserID, UserID: r.UserID, ServerID: r.ServerID, EmbyURL: r.EmbyURL, EmbyID: r.EmbyID, Name: r.EmbyName, OwnerID: r.OwnerUserID, Started: true}
 	}
 	pending, err := s.db.IncompleteMembers(ctx, true)
@@ -207,6 +208,11 @@ func (s *MemberPlaybackService) previewDeletion(ctx context.Context, key string)
 		selected = append(selected[1:], selected[0])
 	}
 	out = MemberDeletePreview{Key: key, Name: selected[len(selected)-1].Name, Targets: selected, Children: len(selected) - 1}
+	for _, b := range s.bindingList() {
+		if b.MemberID == t.UserID {
+			out.Bindings++
+		}
+	}
 	verifyCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	byID := make(map[string]emby.User, len(users))
@@ -432,18 +438,7 @@ func (s *MemberPlaybackService) finishDeletionTarget(ctx context.Context, job *m
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ud, pd := u.clone(), p.clone()
-	for k, l := range ud.Leases {
-		if l.UserID == t.UserID && t.UserID != "" {
-			delete(ud.Leases, k)
-			delete(ud.Stopped, l.EventKey)
-		}
-	}
-	for k, l := range pd.Leases {
-		if l.UserID == t.UserID && t.UserID != "" {
-			delete(pd.Leases, k)
-		}
-	}
-	delete(pd.Assignments, t.UserID)
+	retirePlaybackActor(&ud, &pd, t.ServerID, t.EmbyID, t.UserID)
 	job.Targets[index].Completed = true
 	if err := s.db.FinishMemberDeletion(ctx, *job, t, ud, pd); err != nil {
 		job.Targets[index].Completed = false
@@ -452,6 +447,11 @@ func (s *MemberPlaybackService) finishDeletionTarget(ctx context.Context, job *m
 	u.doc, p.doc = ud, pd
 	s.mu.Lock()
 	delete(s.records, t.UserID)
+	for id, b := range s.bindings {
+		if b.MemberID == t.UserID || b.ServerID == t.ServerID && b.EmbyUserID == t.EmbyID {
+			delete(s.bindings, id)
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }

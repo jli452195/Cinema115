@@ -172,7 +172,7 @@ func (s *PlaybackCache) UpdateBinding(embyURL string, binding PlaybackBinding, e
 		return fmt.Errorf("个人网盘不能分配给其他 Emby 用户，请使用个人播放管理")
 	}
 	if s.Members != nil {
-		for _, r := range s.Members.Records() {
+		for _, r := range s.Members.directoryRecords() {
 			if r.EmbyID == binding.UserID {
 				return fmt.Errorf("该用户的播放来源由个人播放管理统一授权，请前往个人播放管理修改")
 			}
@@ -193,7 +193,7 @@ func (s *PlaybackCache) UpdateBinding(embyURL string, binding PlaybackBinding, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Members != nil {
-		for _, r := range s.Members.Records() {
+		for _, r := range s.Members.directoryRecords() {
 			if r.EmbyID == binding.UserID {
 				return ErrPlaybackBindingChanged
 			}
@@ -245,7 +245,7 @@ func (s *PlaybackCache) applyConfig(c PlaybackCacheConfig, bindingsOnly bool) er
 	seen := make(map[string]bool, len(c.Bindings))
 	for _, b := range c.Bindings {
 		if s.Members != nil {
-			for _, member := range s.Members.Records() {
+			for _, member := range s.Members.directoryRecords() {
 				if member.EmbyID == b.UserID {
 					return fmt.Errorf("该用户的播放来源由个人播放管理统一授权")
 				}
@@ -266,7 +266,7 @@ func (s *PlaybackCache) applyConfig(c PlaybackCacheConfig, bindingsOnly bool) er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Members != nil {
-		for _, r := range s.Members.Records() {
+		for _, r := range s.Members.directoryRecords() {
 			for _, b := range c.Bindings {
 				if r.EmbyID == b.UserID {
 					return ErrPlaybackBindingChanged

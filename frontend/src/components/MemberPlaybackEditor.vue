@@ -1,22 +1,23 @@
 <script setup lang="ts">
 import { createDialogLifecycle } from '../lib/dialog-lifecycle'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import MemberEmbyBindings from './MemberEmbyBindings.vue'
 import EmbyUserAvatar from './EmbyUserAvatar.vue'
 import MemberDriveSourceIcon from './MemberDriveSourceIcon.vue'
 import MemberProxyPlaybackSwitch from './MemberProxyPlaybackSwitch.vue'
 import { vAmbientVisibility } from '../directives/ambientVisibility'
 import { useToast } from '../composables/useToast'
-import { memberRequest, memberStage, memberEmbyLabel, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
+import { memberRequest, memberStage, memberEmbyLabel, type MemberBindingResult, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
 import type { PlaybackActivity, PlaybackCardSummary } from '../types/userPlayback'
 
-const props = defineProps<{ token: string; member: MemberPlayback; disabled: boolean; deleteDisabled?: boolean; playback?: PlaybackCardSummary; playbackStale?: boolean; playbackActivity?: PlaybackActivity }>()
+const props = defineProps<{ token: string; members: MemberPlayback[]; member: MemberPlayback; disabled: boolean; deleteDisabled?: boolean; playback?: PlaybackCardSummary; playbackStale?: boolean; playbackActivity?: PlaybackActivity }>()
 const activity = computed(() => props.playbackActivity || 'idle')
 const activityPhase = computed(() => {
  let hash = 0
  for (const char of props.member.userId) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0
  return { '--playback-delay-a': `-${hash % 7000}ms`, '--playback-delay-b': `-${(Math.imul(hash, 17) >>> 0) % 11000}ms` }
 })
-const emit = defineEmits<{ proxyPlayback: [state: MemberProxyPlaybackState]; updated: [member: MemberPlayback, settings: MemberSettings]; busy: [value: boolean]; dirty: [value: boolean]; children: [owner: string]; delete: [id: string]; refresh: []; sessions: [userId: string, event: MouseEvent] }>()
+const emit = defineEmits<{ bindingsUpdated: [result: MemberBindingResult]; proxyPlayback: [state: MemberProxyPlaybackState]; updated: [member: MemberPlayback, settings: MemberSettings]; busy: [value: boolean]; dirty: [value: boolean]; children: [owner: string]; delete: [id: string]; refresh: []; sessions: [userId: string, event: MouseEvent] }>()
 interface Values { source: string; accountId: string; childLimit: number }
 function values(m: MemberPlayback): Values { return { source: m.source || 'primary', accountId: '', childLimit: m.childLimit || 0 } }
 const initial = ref(values(props.member)), source = ref(props.member.source || 'primary')
@@ -31,7 +32,14 @@ const changed = computed(() => JSON.stringify(draft.value) !== JSON.stringify(in
 const state = computed(() => props.member.childRevoked ? '共享已撤销' : props.member.childDisabled ? '所有者已停用登录' : props.member.childPaused ? '所有者已暂停播放' : props.member.driveStatus?.message || memberStage(props.member))
 const identity = computed(() => props.member.playbackOnly ? '播放子账号' : props.member.administrator ? '管理员' : props.member.createdByCinema ? '邀请注册用户' : 'Emby 原有账号')
 const available = computed(() => props.member.embyState === 'active' || props.member.embyState === 'disabled')
-const canToggleProxy = computed(() => available.value && !props.member.administrator && !props.member.playbackOnly && props.member.provisioned !== false)
+const editable = computed(() => available.value && !props.member.playbackOnly && !props.member.boundToMemberId)
+const linkedTo = computed(() => props.member.boundToMemberName || props.member.boundToMemberId)
+function bindingBusy(value: boolean) {
+ action.value = value ? 'binding' : ''
+ if (value) { error.value = ''; notice.value = '' }
+ emit('busy', value)
+}
+const canToggleProxy = computed(() => editable.value && !props.member.administrator && props.member.provisioned !== false)
 const embyDisabled = computed(() => props.member.embyState === 'disabled' || props.member.disabled)
 const accountLabel = computed(() => ({ active: '账号正常', disabled: '已停用', deleted: '已删除', missing: '待核实', other_server: '其他服务', unknown: '待核实' })[props.member.embyState || 'unknown'])
 const accountHint = computed(() => {
@@ -132,7 +140,7 @@ async function mutate(suffix: string, body: object, save = false) {
   const updated = (data.members as MemberPlayback[]).find(m => m.userId === props.member.userId)
   if (!updated) throw new Error('状态未返回，请刷新核查；请勿重复提交')
   const merged = { ...props.member, ...updated, disabled: props.member.disabled, imageTag: props.member.imageTag, embyState: props.member.embyState, embyCheckedAt: props.member.embyCheckedAt }
-  // Health checks retain both the draft and its original write baseline.
+  // 检查网盘时保留草稿及原始配置。
   if (save) reset(merged)
   emit('updated', merged, data.settings)
   notice.value = save ? '设置已保存。' : '已更新网盘检查结果。'
@@ -143,7 +151,7 @@ async function mutate(suffix: string, body: object, save = false) {
  } }
  finally { action.value = ''; emit('busy', false) }
 }
-function save() { if (available.value && !props.member.playbackOnly && changed.value && !confirmClose.value) void mutate('/settings', { ...draft.value, expected: initial.value }, true) }
+function save() { if (editable.value && changed.value && !confirmClose.value) void mutate('/settings', { ...draft.value, expected: initial.value }, true) }
 onBeforeUnmount(() => {
  lifecycle.abort()
  if (opened.value) dialog.value?.close()
@@ -164,11 +172,17 @@ onBeforeUnmount(() => {
    <span v-else-if="member.embyState === 'active'" class="member-account-ok" role="img" aria-label="账号已启用" :title="memberEmbyLabel(member.embyState)"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9" /><path d="m8 12 2.5 2.5 5-5" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
    <span v-else class="member-account-badge" :class="member.embyState === 'disabled' ? 'is-disabled' : 'is-unverified'" :title="memberEmbyLabel(member.embyState)">{{ accountLabel }}</span>
   </header>
-  <section v-if="available" class="member-drive-summary" aria-label="网盘摘要">
-   <span class="member-source-symbol member-source-icon" :class="`source-${savedSource}`"><MemberDriveSourceIcon :source="savedSource" /></span>
+  <section v-if="available || member.boundToMemberId" class="member-drive-summary" :aria-label="member.boundToMemberId ? '关联状态' : '网盘摘要'">
+   <span v-if="!member.boundToMemberId" class="member-source-symbol member-source-icon" :class="`source-${savedSource}`"><MemberDriveSourceIcon :source="savedSource" /></span>
    <div class="member-source-copy">
+    <template v-if="member.boundToMemberId">
+     <p class="member-source-name truncate" :title="linkedTo">已关联至 {{ linkedTo }}</p>
+     <p class="member-caption member-muted">共享主成员的 115 来源和反代开关，Emby 媒体库与播放权限独立。</p>
+    </template>
+    <template v-else>
     <p class="member-source-name">{{ sourceLabel }}</p>
     <p v-if="!playback || error || statusTone === 'warning' || statusTone === 'error'" class="member-drive-state" :class="error ? 'tone-error' : `tone-${statusTone}`"><span>{{ error || statusText }}</span><time v-if="checkedTime && !error" class="member-checked-time member-muted" :datetime="member.driveStatus?.checkedAt"><span class="sr-only">最近检查时间：</span>{{ checkedTime }}</time></p>
+    </template>
     <button v-if="playback" type="button" class="member-playback-link" :class="{ 'is-stale': playbackStale }" :aria-label="`${member.embyName}，${playbackStale ? '取链状态待核实' : playback.detail}，查看播放会话`" aria-haspopup="dialog" @click="emit('sessions', member.userId, $event)">
      <template v-if="!playbackStale"><span class="member-playback-label">{{ playback.label }}</span><span v-if="playback.name" class="member-playback-name" :title="playback.name">{{ playback.name }}</span><span v-if="playback.suffix" class="member-playback-suffix">{{ playback.suffix }}</span></template>
      <span v-else class="member-playback-label">取链状态待核实</span>
@@ -178,7 +192,9 @@ onBeforeUnmount(() => {
   </section>
   <section v-else class="member-summary-warning"><p>{{ accountHint }}</p></section>
   <footer class="member-card-footer">
-   <p v-if="member.playbackOnly" class="member-footer-summary" :title="member.ownerName || member.ownerUserId"><span class="member-muted">所有者</span><strong>{{ member.ownerName || member.ownerUserId || '待核实' }}</strong></p>
+   <p v-if="member.boundToMemberId" class="member-footer-summary member-muted">{{ member.bindingLoginAllowed ? '可登录个人中心' : '仅播放' }}</p>
+   <p v-else-if="member.bindings?.length" class="member-footer-summary"><span>关联账号 {{ member.bindings.length }} 个</span><span v-if="member.childUsed || member.childLimit" class="member-muted">子账号 {{ usage }} / {{ member.childLimit }}</span></p>
+   <p v-else-if="member.playbackOnly" class="member-footer-summary" :title="member.ownerName || member.ownerUserId"><span class="member-muted">所有者</span><strong>{{ member.ownerName || member.ownerUserId || '待核实' }}</strong></p>
    <p v-else-if="!member.administrator && available" class="member-footer-summary"><span v-if="member.childUsed === 0 && !member.childLimit" class="member-muted">未开放子账号</span><template v-else><span class="member-muted">子账号</span><strong>{{ usage }} / {{ member.childLimit || 0 }}</strong></template></p>
    <p v-else class="member-muted member-caption">{{ member.administrator ? '管理员账号' : '原业务关联保留' }}</p>
    <button ref="trigger" type="button" class="member-button member-button-secondary member-manage-button" :disabled="locked" :aria-label="`${available ? '管理用户' : '查看记录'} ${member.embyName}`" aria-haspopup="dialog" :aria-expanded="opened" :aria-controls="opened ? dialogID : undefined" @click="openDialog">{{ available ? '管理用户' : '查看记录' }}</button>
@@ -194,7 +210,7 @@ onBeforeUnmount(() => {
     </header>
     <div class="member-dialog-body" :inert="confirmClose" @focusin="rememberField">
      <section v-if="!available" class="member-message member-message-warning"><p>{{ accountHint }}</p><p v-if="member.embyCheckedAt" class="member-caption">最近核查：{{ new Date(member.embyCheckedAt).toLocaleString('zh-CN') }}</p><button type="button" :disabled="locked" class="member-button member-button-text" @click="refreshAccount">重新核实</button></section>
-     <fieldset v-if="available && !member.playbackOnly" class="member-section" :disabled="locked || embyDisabled">
+     <fieldset v-if="editable" class="member-section" :disabled="locked || embyDisabled">
       <legend>播放来源</legend>
       <div class="member-source-options">
        <label v-for="option in sourceOptions" :key="option.value" class="member-source-option" :class="{ 'is-selected': source === option.value, 'is-locked': locked || embyDisabled }">
@@ -208,25 +224,27 @@ onBeforeUnmount(() => {
       <p v-if="source === 'personal'" class="member-hint">{{ member.personalDrive?.connected ? '个人网盘已连接，由本人管理。' : '待用户在个人中心扫码并选择目录。' }}</p>
       <p v-if="embyDisabled" class="member-hint tone-warning">Emby 已停用，恢复后可修改播放来源。</p>
      </fieldset>
-     <section v-else-if="available" class="member-section"><h3>播放来源</h3><div class="member-readonly-source"><span class="member-source-icon source-personal_shared"><MemberDriveSourceIcon source="personal_shared" /></span><div><strong>所有者个人网盘</strong><p class="member-muted member-caption">所有者：{{ member.ownerName || member.ownerUserId || '待核实' }}</p></div></div><p class="member-hint">仅允许 Emby 播放，不允许网站登录；共享状态由所有者管理。</p></section>
-     <section v-if="available && !member.playbackOnly && !member.administrator" class="member-section">
+     <section v-else-if="available && member.playbackOnly" class="member-section"><h3>播放来源</h3><div class="member-readonly-source"><span class="member-source-icon source-personal_shared"><MemberDriveSourceIcon source="personal_shared" /></span><div><strong>所有者个人网盘</strong><p class="member-muted member-caption">所有者：{{ member.ownerName || member.ownerUserId || '待核实' }}</p></div></div><p class="member-hint">仅允许 Emby 播放，不允许网站登录；共享状态由所有者管理。</p></section>
+     <section v-if="editable && !member.administrator" class="member-section">
       <div class="member-section-heading"><label :for="`${dialogID}-limit`">子账号名额</label><button v-if="member.childUsed" type="button" :disabled="locked || changed" class="member-button member-button-text" @click="showChildren">查看子账号</button></div>
       <div class="member-quota-row"><input :id="`${dialogID}-limit`" v-model.number="childLimit" aria-label="子账号名额" type="number" required min="0" max="20" step="1" :disabled="locked" /><p class="member-muted member-caption">已使用 <strong>{{ usage }}</strong> 个，不包含本人</p></div>
       <p class="member-hint">可设 0–20 个。填 0 停止新建，已有子账号保留。</p>
       <p v-if="member.childUsed && childLimit < member.childUsed" class="member-caption tone-warning">设置少于已使用数量，保存后暂时不能新建。</p>
      </section>
-     <section v-if="available" class="member-section member-health" aria-label="网盘检查">
+     <MemberEmbyBindings v-if="editable || member.boundToMemberId" :token="token" :members="members" :member="member" :changed="changed" :disabled="locked"
+       @busy="bindingBusy" @updated="emit('bindingsUpdated', $event)" />
+     <section v-if="available && !member.boundToMemberId" class="member-section member-health" aria-label="网盘检查">
       <div class="member-section-heading"><h3>网盘检查</h3><button type="button" :disabled="locked" class="member-button member-button-secondary" @click="mutate('/sync', {})">{{ action === 'check' ? '检查中…' : '检查网盘' }}</button></div>
       <p :class="`tone-${statusTone}`">{{ statusText }}</p>
       <p class="member-hint">{{ poolScheduled ? '共享池在播放时实时核验，不记录统一检查时间。' : checkedTime ? `最近检查：${checkedTime}` : '尚无网盘检查记录。' }}</p>
       <p v-if="changed" class="member-hint">检查使用已保存配置，保留当前未保存的修改。</p>
      </section>
      <p v-if="error" role="alert" class="member-message member-message-error">{{ error }}</p><p v-if="notice" role="status" class="member-message member-message-success">{{ notice }}</p>
-     <details class="member-more"><summary>更多信息与操作</summary><p class="member-id member-muted">Emby ID：{{ member.embyId }}</p><p class="member-hint">媒体库、分级、设备及下载权限在 Emby 中管理。</p><button v-if="!member.administrator && (available || member.embyState === 'deleted' || member.embyState === 'missing')" type="button" :disabled="locked || changed || deleteDisabled" class="member-button member-button-danger" @click="inspectDeletion">{{ member.embyState === 'deleted' || member.embyState === 'missing' ? '预览清理影响' : '预览删除影响' }}</button><p v-if="changed" class="member-hint">查看子账号或删除影响前，请先保存或取消修改。</p></details>
+     <details class="member-more"><summary>更多信息与操作</summary><p class="member-id member-muted">Emby ID：{{ member.embyId }}</p><p class="member-hint">媒体库、分级、设备及下载权限在 Emby 中管理。</p><button v-if="!member.boundToMemberId && !member.administrator && (available || member.embyState === 'deleted' || member.embyState === 'missing')" type="button" :disabled="locked || changed || deleteDisabled" class="member-button member-button-danger" @click="inspectDeletion">{{ member.embyState === 'deleted' || member.embyState === 'missing' ? '预览清理影响' : '预览删除影响' }}</button><p v-if="changed" class="member-hint">查看子账号或删除影响前，请先保存或取消修改。</p></details>
     </div>
     <footer class="member-dialog-footer">
      <template v-if="confirmClose"><p role="status" class="member-caption tone-warning">有未保存的修改，是否放弃？</p><div class="member-dialog-actions"><button ref="continueButton" type="button" class="member-button member-button-secondary" @click="continueEditing">继续编辑</button><button type="button" class="member-button member-button-danger" @click="discardAndClose">放弃并关闭</button></div></template>
-     <template v-else><p class="member-caption member-muted">{{ action === 'check' ? '正在检查，请稍候' : changed ? '有未保存的修改' : available ? '设置保存后生效' : '仅查看保留的业务关联' }}</p><div class="member-dialog-actions"><button type="button" :disabled="!!action" class="member-button member-button-secondary" @click="requestClose">{{ available ? '取消' : '关闭' }}</button><button v-if="available && !member.playbackOnly" type="submit" :disabled="locked || !changed" class="member-button member-button-primary">{{ action === 'save' ? '保存中…' : '保存更改' }}</button></div></template>
+     <template v-else><p class="member-caption member-muted">{{ action === 'check' ? '正在检查，请稍候' : changed ? '有未保存的修改' : member.boundToMemberId ? '播放来源由主成员管理' : available ? '设置保存后生效' : '仅查看保留的业务关联' }}</p><div class="member-dialog-actions"><button type="button" :disabled="!!action" class="member-button member-button-secondary" @click="requestClose">{{ editable ? '取消' : '关闭' }}</button><button v-if="editable" type="submit" :disabled="locked || !changed" class="member-button member-button-primary">{{ action === 'save' ? '保存中…' : '保存更改' }}</button></div></template>
     </footer>
    </form>
   </dialog>
@@ -258,6 +276,7 @@ onBeforeUnmount(() => {
 .member-account-badge.is-disabled, .member-account-badge.is-unverified { padding: 4px 7px; color: var(--member-warning); background: var(--member-warning-bg); }
 .member-drive-summary { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; column-gap: 10px; }
 .member-source-copy { min-width: 0; }
+.member-source-copy:only-child { grid-column: 1 / -1; }
 .member-source-symbol.member-source-icon { flex-basis: 28px; width: 28px; height: 28px; margin-top: -4px; border-radius: 8px; }
 .member-source-icon { display: flex; flex: 0 0 30px; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 9px; color: #7555c9; background: #ede8fb; }
 .source-assigned { color: #2868d9; background: #e0ecff; }

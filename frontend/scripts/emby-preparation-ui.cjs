@@ -6,6 +6,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' })
     await context.addInitScript(() => localStorage.setItem('admin_token', 'mock'))
     const page = await context.newPage(), errors = [], writes = [], memberRequests = []
+    page.setDefaultTimeout(10000)
     page.on('pageerror', e => errors.push(e.message))
     page.on('dialog', d => d.accept())
     let proxy = { enabled: true, debug: false, port: 8097, url: 'http://emby:8096', accountId: 'main', directLinkCacheMinutes: 9 }
@@ -13,11 +14,36 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     const playbackSettings = { allowDownload: false, publicUrl: savedPublicUrl, libraryIds: [...savedLibraryIds] }
     let policy = { mode: 'heartbeat_takeover', silenceSeconds: 60 }
     let failProxyRead = false, failAccountRead = false, failProxyWrite = false
+    const foreignPath = '/api/admin/members/foreign-server'
+    const current = { currentServerId: 'current-server', currentUrl: proxy.url }
+    const archived = { members: 12, children: 4, bindings: 5, personalDrives: 6, incomplete: 2, invites: 3 }
+    const oldServer = { serverId: 'previous-server', embyUrl: 'https://old.example.org/' + 'media'.repeat(25), ...archived }
+    const summary = () => hasForeign
+      ? { ...current, hasForeign, totalMembers: 12, totalChildren: 4, totalBindings: 5, totalPersonalDrives: 6, totalIncomplete: 2, totalInvites: 3, servers: [oldServer] }
+      : { ...current, hasForeign, totalMembers: 0, totalChildren: 0, totalPersonalDrives: 0, totalIncomplete: 0, totalInvites: 0, servers: [] }
+    let hasForeign = false, failSummary = true, failArchive = false, userPage = false
+    let proxyReads = 0, summaryReads = 0, userReads = 0, settingsReads = 0
     await page.route('**/api/**', async route => {
       const req = route.request(), p = new URL(req.url()).pathname; let data = {}, status = 200
       if (req.method() !== 'GET') writes.push({ p, body: req.postDataJSON() })
       if (p === '/api/auth/me') data = { user: { id: 'admin', username: 'admin', role: 'admin' } }
-      else if (p === '/api/admin/p115/accounts') {
+      else if (p === foreignPath && req.method() === 'GET') {
+        summaryReads++
+        if (failSummary) return route.fulfill({ status: 503, json: { error: '模拟摘要暂不可用' } })
+        data = summary()
+      } else if (p === foreignPath + '/archive' && req.method() === 'POST') {
+        if (failArchive) return route.fulfill({ status: 400, json: { error: '当前 Emby 服务已变更，请刷新后重试' } })
+        if (req.postDataJSON().confirmServerId !== current.currentServerId) return route.fulfill({ status: 400, json: { error: '服务 ID 不匹配' } })
+        hasForeign = false
+        playbackSettings.libraryIds = []
+        data = { archived, settings: playbackSettings, foreignServer: summary() }
+      } else if (userPage && p.startsWith('/api/admin/member-playback/')) {
+        if (p.endsWith('/users')) userReads++
+        if (p.endsWith('/settings')) settingsReads++
+        const members = hasForeign ? [{ userId: 'old-user', embyId: 'old-id', embyName: '旧用户', embyState: 'other_server', source: 'primary' }] : []
+        const pending = p.endsWith('/deletions') && hasForeign ? [{ key: 'old-pending', name: '旧服务未完成创建' }] : []
+        data = { members, settings: playbackSettings, proxy: { listening: proxy.enabled }, pending, jobs: [], sessions: [] }
+      } else if (p === '/api/admin/p115/accounts') {
         if (failAccountRead) { status = 500; data = { error: '模拟账号读取失败' } }
         else data = { accounts: [{ id: 'main', primary: true, configured: true, name: '主账号' }, { id: 'pool', primary: false, configured: true, name: '小号 A' }] }
       } else if (p.endsWith('/device-policy')) { if (req.method() === 'POST') policy = req.postDataJSON(); data = policy }
@@ -28,6 +54,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       } else if (p.endsWith('/proxy')) {
         if (req.method() === 'POST') {
           const { allowDownload, ...draft } = req.postDataJSON()
+          if (draft.enabled && hasForeign) return route.fulfill({ status: 400, json: { error: '已有个人账号属于另一 Emby 服务，不能直接更换服务' } })
           if (failProxyWrite) {
             status = 500
             data = { error: '模拟反代配置保存失败' }
@@ -35,7 +62,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
             proxy = draft
             if (typeof allowDownload === 'boolean') playbackSettings.allowDownload = allowDownload
           }
-        } else if (failProxyRead) { status = 500; data = { error: '模拟反代读取失败' } }
+        } else {
+          proxyReads++
+          if (failProxyRead) { status = 500; data = { error: '模拟反代读取失败' } }
+        }
         if (status === 200) data = { config: proxy, listening: proxy.enabled, error: '', allowDownload: playbackSettings.allowDownload }
       }
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) })
@@ -147,6 +177,89 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.equal(await saveProxy.isDisabled(), false)
     assert.equal(await downloadSwitch.isChecked(), true)
     assert.deepEqual(memberRequests, [])
+    assert(summaryReads > 0)
+    assert.equal(await page.getByText('模拟摘要暂不可用').count(), 0)
+
+    const warning = page.getByRole('region', { name: '检测到属于旧 Emby 服务的本地账号记录' })
+    const clean = warning.getByRole('button', { name: '清理旧 Emby 本地记录' })
+    const confirm = warning.getByRole('button', { name: '确认清理并切换' })
+    const archiveCalls = () => writes.filter(w => w.p === foreignPath + '/archive')
+    async function verifyWarning() {
+      await warning.waitFor()
+      for (const text of ['本地成员 12', '子账号 4', '关联账号 5', '个人 115 绑定 6', '未完成创建 2', '邀请 3', oldServer.serverId, oldServer.embyUrl,
+        '同时清理旧服务对应的追更与站内通知记录', '不会连接旧 Emby 删除账号', '不会删除 115 网盘文件', '管理员主账号和小号池不受影响']) await warning.getByText(text).waitFor()
+      const before = archiveCalls().length
+      await clean.click()
+      await warning.getByText(/current-server/).waitFor()
+      for (const width of [1440, 375]) {
+        await page.setViewportSize({ width, height: width === 375 ? 812 : 1000 })
+        for (const dark of [false, true]) {
+          const fits = await warning.evaluate(async (card, dark) => {
+            document.documentElement.classList.toggle('dark', dark)
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+            return document.documentElement.scrollWidth <= innerWidth && [card, ...card.querySelectorAll('li, .confirm-card, button')].every(el => el.scrollWidth <= el.clientWidth)
+          }, dark)
+          assert(fits, `旧服务卡片溢出：${width}px，深色=${dark}`)
+        }
+      }
+      await warning.getByRole('button', { name: '取消' }).click()
+      assert.equal(archiveCalls().length, before)
+      await clean.click()
+      assert.equal(archiveCalls().length, before)
+    }
+    async function confirmArchive() {
+      const before = archiveCalls().length
+      await confirm.click()
+      await warning.waitFor({ state: 'detached' })
+      await page.getByText('已清理旧 Emby 本地记录，现在可以开启 302 或重新选择注册媒体库。').first().waitFor()
+      assert.equal(archiveCalls().length, before + 1)
+      assert.deepEqual(archiveCalls().at(-1).body, { confirmServerId: current.currentServerId })
+    }
+    failSummary = false
+    proxy.enabled = false
+    hasForeign = true
+    await proxyStatus.getByRole('button', { name: '刷新状态' }).click()
+    await runtimeStatus.filter({ hasText: '反代已停止' }).waitFor()
+    await proxySettings.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
+    await saveProxy.click()
+    await proxySettings.getByRole('alert').filter({ hasText: '已有个人账号属于另一 Emby 服务' }).waitFor()
+    await verifyWarning()
+    failArchive = true
+    await confirm.click()
+    await warning.getByRole('alert').filter({ hasText: '当前 Emby 服务已变更' }).waitFor()
+    failArchive = false
+    current.currentServerId = 'current-server-2'
+    await proxyStatus.getByRole('button', { name: '刷新状态' }).click()
+    await clean.click()
+    await warning.getByText(/current-server-2/).waitFor()
+    const previousReads = proxyReads
+    await confirmArchive()
+    await saveProxy.and(page.locator(':enabled')).waitFor()
+    assert(proxyReads > previousReads)
+    assert.equal(await proxySettings.getByRole('alert').count(), 0)
+    assert(await proxySettings.getByRole('switch', { name: '启用 302 并接管播放' }).isChecked())
+    await saveProxy.click()
+    await runtimeStatus.filter({ hasText: '反代正在监听' }).waitFor()
+    assert(proxy.enabled)
+
+    userPage = true
+    hasForeign = true
+    await page.goto(base + '/users/list')
+    const review = page.locator('summary').filter({ hasText: '待核实 / 待清理记录' })
+    await review.waitFor()
+    const cleanup = page.getByRole('button', { name: /账号清理/ })
+    await cleanup.getByLabel('1 项待处理').waitFor()
+    await verifyWarning()
+    const previousUsers = userReads, previousSettings = settingsReads
+    const taskRefresh = page.waitForResponse(response => response.url().endsWith('/member-playback/deletions') && response.request().method() === 'GET')
+    await confirmArchive()
+    assert((await taskRefresh).ok())
+    await cleanup.locator('.cleanup-badge').waitFor({ state: 'detached' })
+    assert(await cleanup.isVisible())
+    await review.waitFor({ state: 'detached' })
+    assert(userReads > previousUsers && settingsReads > previousSettings)
+    assert.equal(writes.some(w => w.p.includes('/deletions')), false)
+    console.log('旧服务本地清理回归通过，覆盖双入口、清理范围、摘要降级、取消、服务变更、清理任务角标刷新、302 启用及 1440px 和 375px 双主题布局')
     assert.deepEqual(errors, [])
     console.log('Proxy mocked UI passed: combined saves and retry, native validity, preserved settings and drafts, runtime status, six sizes/light+dark')
   } finally { await browser.close() }

@@ -15,6 +15,8 @@ import (
 // MediaAuthorization belongs to one HTTP request. Never share it across requests.
 type MediaAuthorization struct {
 	releaseMember  func()
+	actualID       string
+	bindingCreated int64
 	retiredDevices int
 	userLease      *UserPlaybackLease
 	poolLease      *PoolLease
@@ -59,7 +61,14 @@ func playbackDirectShare(ctx context.Context) bool {
 func (s *MemberPlaybackService) playbackRecord(serverID, embyID string) model.MemberPlayback {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if r, ok := s.records[embyProfileID(serverID, embyID)]; ok {
+	return s.playbackRecordLocked(serverID, embyID, embyProfileID(serverID, embyID))
+}
+
+func (s *MemberPlaybackService) playbackRecordLocked(serverID, embyID, key string) model.MemberPlayback {
+	if b, ok := s.bindings[key]; ok {
+		return s.records[b.MemberID]
+	}
+	if r, ok := s.records[key]; ok {
 		return r
 	}
 	// Records created by internal callers can use an explicit profile key.
@@ -85,11 +94,23 @@ func (s *MemberPlaybackService) AuthorizeNegotiation(ctx context.Context, server
 }
 
 func (s *MemberPlaybackService) beginMediaAuthorization(ctx context.Context, server, id string, download bool, verified *emby.ManagedUser, selectAccount bool) (*MediaAuthorization, error) {
-	release, err := s.useMember(embyProfileID(s.emby.snapshot().ServerID, id))
+	cfg := s.emby.snapshot()
+	actual := embyProfileID(cfg.ServerID, id)
+	release, err := s.useMember(actual)
 	if err != nil {
 		return nil, err
 	}
-	grant, err := s.beginMediaAuthorizationTracked(ctx, server, id, download, verified, selectAccount)
+	binding := s.binding(actual)
+	if binding.MemberID != "" {
+		releaseOwner, err := s.useMember(binding.MemberID)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		releaseActual := release
+		release = func() { releaseOwner(); releaseActual() }
+	}
+	grant, err := s.beginMediaAuthorizationTracked(ctx, server, id, download, verified, selectAccount, cfg, binding)
 	if err != nil || grant == nil {
 		release()
 	} else {
@@ -98,16 +119,20 @@ func (s *MemberPlaybackService) beginMediaAuthorization(ctx context.Context, ser
 	return grant, err
 }
 
-func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Context, server, id string, download bool, verified *emby.ManagedUser, selectAccount bool) (*MediaAuthorization, error) {
+func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Context, server, id string, download bool, verified *emby.ManagedUser, selectAccount bool, c EmbyConfig, binding model.MemberEmbyBinding) (*MediaAuthorization, error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c := s.emby.snapshot()
 	if id == "" || c.URL != server || c.ServerID == "" || c.APIKey == "" {
 		return nil, ErrLogin
 	}
 	r := s.playbackRecord(c.ServerID, id)
+	if binding.MemberID != "" {
+		if r.UserID != binding.MemberID || r.PlaybackOnly || r.ServerID != c.ServerID {
+			return nil, ErrAccountChanged
+		}
+	}
 	if r.UserID != "" {
 		if err := s.checkMediaLocal(r, server, download); err != nil {
 			return nil, err
@@ -118,7 +143,7 @@ func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Conte
 		remote = *verified
 	} else if r.UserID != "" {
 		var err error
-		remote, err = s.playbackUser(ctx, r)
+		remote, err = s.playbackUserAs(ctx, r, id)
 		if err != nil {
 			return nil, err
 		}
@@ -165,9 +190,20 @@ func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Conte
 	if !selectAccount {
 		return nil, nil
 	}
+	req, _ := ctx.Value(poolRequestKey{}).(PoolRequest)
+	req.Device = playbackDeviceForMember(r.ServerID, r.UserID, req.Device)
+	req.Session, req.Client = playbackSessionKeys(r, id, req.Session, req.Client)
+	req.actor = playbackActor{r.ServerID, id, r.UserID, binding.CreatedAt}
+	if binding.MemberID != "" {
+		// 防止已解绑请求在退休事务完成后又创建旧主体的租约。
+		req.bindingCurrent = func() bool {
+			b := s.binding(embyProfileID(c.ServerID, id))
+			return b.MemberID == r.UserID && b.CreatedAt == binding.CreatedAt
+		}
+	}
+	ctx = WithPoolRequest(ctx, req)
 	var userLease *UserPlaybackLease
 	if holder, _ := ctx.Value(userPlaybackRequestKey{}).(*UserPlaybackRequest); holder != nil && !download {
-		req, _ := ctx.Value(poolRequestKey{}).(PoolRequest)
 		if !req.Task {
 			if s.UserPlayback == nil {
 				return nil, ErrUserPlaybackBusy
@@ -204,7 +240,7 @@ func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	grant := &MediaAuthorization{service: s, record: r, account: a, download: download, checkedAt: started, poolLease: lease, userLease: userLease}
+	grant := &MediaAuthorization{service: s, actualID: id, bindingCreated: binding.CreatedAt, record: r, account: a, download: download, checkedAt: started, poolLease: lease, userLease: userLease}
 	grant.deferredRead = deferredPlaybackRead(ctx) && !download && !a.Primary && (lease == nil || lease.skipHealthRefresh)
 	if err := grant.CheckCurrent(ctx); err != nil {
 		return nil, errors.Join(err, grant.Close())
@@ -359,6 +395,24 @@ func (a *MediaAuthorization) CheckCurrent(ctx context.Context) error {
 		return ErrUserPlaybackStopped
 	}
 	s := a.service
+	if a.actualID != "" {
+		_, actor := s.currentPlaybackActor(a.record.ServerID, a.actualID)
+		if actor.member != a.record.UserID || actor.version != a.bindingCreated {
+			return ErrAccountChanged
+		}
+		if a.userLease != nil {
+			l := a.userLease.Record
+			if !actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
+				return ErrAccountChanged
+			}
+		}
+		if a.poolLease != nil {
+			l := a.poolLease.Record
+			if !actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) {
+				return ErrAccountChanged
+			}
+		}
+	}
 	r := s.record(a.record.UserID)
 	if err := s.checkMediaLocal(r, a.record.EmbyURL, a.download); err != nil {
 		return err
@@ -395,7 +449,7 @@ func (a *MediaAuthorization) MatchesSelection(primary P115Account, selected *Pla
 	if a.record.Source == "primary" {
 		return selected == nil && primary.ID == a.account.ID && primary.Revision == a.account.Revision
 	}
-	return selected != nil && selected.binding.AccountID == a.account.ID && selected.accountRevision == a.account.Revision && selected.cookie == a.account.Cookie && selected.binding.ParentCID == a.account.PlaybackParentCID
+	return selected != nil && (a.actualID == "" || selected.binding.UserID == a.actualID) && selected.binding.AccountID == a.account.ID && selected.accountRevision == a.account.Revision && selected.cookie == a.account.Cookie && selected.binding.ParentCID == a.account.PlaybackParentCID
 }
 
 // Slow file preparation must re-read Emby before issuing a new CDN URL.
@@ -404,7 +458,7 @@ func (a *MediaAuthorization) Revalidate(ctx context.Context) error {
 		return err
 	}
 	if time.Since(a.checkedAt) >= 5*time.Second {
-		u, err := a.service.playbackUser(ctx, a.service.record(a.record.UserID))
+		u, err := a.service.playbackUserAs(ctx, a.record, a.actualID)
 		if err != nil {
 			return err
 		}

@@ -91,7 +91,15 @@ func TestPoolProtocolNegotiationRedirectAndStop(t *testing.T) {
 	}
 }
 
+func TestEmbyProxyMemberBindingPoolEvents(t *testing.T) {
+	checkPoolProtocolForIdentity(t, false, true)
+}
+
 func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pickcode ...bool) {
+	checkPoolProtocolForIdentity(t, legacy, false, pickcode...)
+}
+
+func checkPoolProtocolForIdentity(t *testing.T, legacy, boundAccount bool, pickcode ...bool) {
 	fileReuse := len(pickcode) > 0 && pickcode[0]
 	coldTarget := len(pickcode) > 1 && pickcode[1]
 	sourcePath := "http://nas/api/share115/abc/0123456789ABCDEF0123456789ABCDEF01234567/pass/123"
@@ -106,7 +114,11 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 	}
 	ctx := context.Background()
 	const uid = "ff7da35afaaa40cd80e0c6c9a6bce2a6"
-	profileID := fmt.Sprintf("%x", sha256.Sum256([]byte("server\x00"+uid)))
+	owner := uid
+	if boundAccount {
+		owner = strings.Repeat("d", 32)
+	}
+	profileID := fmt.Sprintf("%x", sha256.Sum256([]byte("server\x00"+owner)))
 	accepted := true
 	acceptedPing := true
 	bodySeen := ""
@@ -160,10 +172,16 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err = db.SaveEmbyProfile(ctx, model.PortalUser{ID: profileID, ServerID: "server", EmbyID: uid, Username: "viewer"}); err != nil {
+	if boundAccount {
+		// 主成员仅提供播放来源。上游故意只提供关联账号的用户与媒体接口。
+		if err = db.SaveMemberEmbyBinding(ctx, model.MemberEmbyBinding{ServerID: "server", EmbyUserID: uid, EmbyURL: upstream.URL, MemberID: profileID, CreatedAt: 1, UpdatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.SaveEmbyProfile(ctx, model.PortalUser{ID: profileID, ServerID: "server", EmbyID: owner, Username: "viewer"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.SaveMemberPlayback(ctx, model.MemberPlayback{UserID: profileID, ServerID: "server", EmbyURL: upstream.URL, EmbyID: uid, Source: "assigned", Stage: "ready", Provisioned: true}); err != nil {
+	if err = db.SaveMemberPlayback(ctx, model.MemberPlayback{UserID: profileID, ServerID: "server", EmbyURL: upstream.URL, EmbyID: owner, Source: "assigned", Stage: "ready", Provisioned: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.SaveMemberPlaybackSettings(ctx, model.MemberPlaybackSettings{Enabled: true, ServerID: "server", EmbyURL: upstream.URL}); err != nil {
@@ -534,7 +552,7 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 	}
 	var oldEvent string
 	for key, l := range ud.Leases {
-		l.Device = h.identities.Device(upstream.URL, "token")
+		l.Device = service.DirectLinkKey("member-player", "server", profileID, h.identities.Device(upstream.URL, "token"))
 		l.IssuedAt = time.Now().Add(-40 * time.Second).UnixMilli()
 		l.UpdatedAt, l.LastPlaybackAt = l.IssuedAt, l.IssuedAt
 		ud.Leases[key] = l
@@ -628,8 +646,12 @@ func checkPoolProtocolNegotiationRedirectAndStop(t *testing.T, legacy bool, pick
 			t.Fatal(err)
 		}
 		matched := false
+		expectedSession := service.DirectLinkKey("token", "device-next-99")
+		if boundAccount {
+			expectedSession = service.DirectLinkKey("bound-session", uid, expectedSession)
+		}
 		for _, l := range ud.Leases {
-			if l.AuthSession == service.DirectLinkKey("token", "device-next-99") {
+			if l.AuthSession == expectedSession && l.UserID == profileID {
 				matched = l.LastPlaybackAt > 0
 			}
 		}

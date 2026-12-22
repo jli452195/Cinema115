@@ -5,8 +5,9 @@ import (
 	"fmt"
 )
 
-// ResetPortal is an explicit offline test-data reset, never a login migration.
-// The caller must back up the database and stop the application first.
+// ResetPortal 仅用于停服备份后的测试环境重置。清除关联、播放租约和用户分配，
+// 保留设备策略、管理员池配置、健康状态与代次。归档拒绝记录不能随重置丢失，
+// 否则已撤销的子账号重新出现时可能取得主网盘权限。
 func (s *Store) ResetPortal(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -18,6 +19,13 @@ func (s *Store) ResetPortal(ctx context.Context) error {
 		`DELETE FROM p115_accounts WHERE ownership='member' OR owner_user_id<>''`,
 		`UPDATE p115_account_state SET revision=revision+1`,
 		`DELETE FROM playback_settings`,
+		`DELETE FROM member_emby_bindings`,
+		`UPDATE user_playback_leases SET record=json_set(record,'$.leases',json('{}'),'$.stopped',json('{}'))`,
+		`UPDATE playback_pool SET record=json_set(record,'$.leases',json('{}'),'$.assignments',json('{}'))`,
+		`INSERT INTO member_archive_guards(user_id,token_version,blocked)
+ SELECT p.id,p.token_version+1,COALESCE(m.record->>'playbackOnly',0)
+ FROM emby_profiles p LEFT JOIN member_playback m ON m.user_id=p.id WHERE true
+ ON CONFLICT(user_id) DO UPDATE SET token_version=max(token_version,excluded.token_version),blocked=max(blocked,excluded.blocked)`,
 		`DELETE FROM user_follows`,
 		`DELETE FROM website_notifications`,
 		`DROP TABLE IF EXISTS member_playback`,

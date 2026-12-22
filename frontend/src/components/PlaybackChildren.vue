@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import P115SidePanel from './P115SidePanel.vue'
 import P115Icon from './P115Icon.vue'
 
-const props = defineProps<{ token: string; driveReady: boolean; playbackLoaded: boolean }>()
+const props = defineProps<{ token: string; driveReady: boolean; playbackLoaded: boolean; readOnly?: boolean }>()
 interface Child { requestId: string; userId: string; name: string; completed: boolean; paused: boolean; disabled: boolean; revoked: boolean; blocked: boolean; revision: number; stage: string; message: string }
 interface Children { limit: number; used: number; items: Child[] }
 const data = ref<Children>(), busy = ref(false), loading = ref(true), error = ref(''), notice = ref('')
@@ -13,7 +13,8 @@ const selectedID = ref(''), newPassword = ref('')
 const lifecycle = new AbortController()
 const selected = computed(() => data.value?.items.find(child => child.requestId === selectedID.value))
 const items = computed(() => [...(data.value?.items || [])].sort((a, b) => Number(!b.completed && !b.revoked) - Number(!a.completed && !a.revoked)))
-const canCreate = computed(() => props.playbackLoaded && props.driveReady && !!data.value && data.value.used < data.value.limit)
+const canEdit = computed(() => props.playbackLoaded && !props.readOnly)
+const canCreate = computed(() => canEdit.value && props.driveReady && !!data.value && data.value.used < data.value.limit)
 const panelTitle = computed(() => panel.value === 'create' ? requestId.value ? '继续创建子账号' : '新增播放子账号' : panel.value === 'password' ? '重置子账号密码' : panel.value === 'revoke' ? '永久撤销子账号' : '管理 ' + (selected.value?.name || '子账号'))
 class ChildRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
@@ -25,6 +26,7 @@ watch(panel, async value => {
 })
 
 async function request(path = '', body?: object): Promise<Children> {
+  if (body && !canEdit.value) throw new Error('仅主账号本人可修改播放子账号。')
   const response = await fetch('/api/me/playback/children' + path, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${props.token}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(95000)]) })
   const value = await response.json().catch(() => null)
   if (!response.ok) throw new ChildRequestError(value?.error || '子账号操作失败', response.status)
@@ -55,19 +57,19 @@ async function closePanel() {
   if (document.activeElement === document.body) heading.value?.focus()
 }
 function openCreate(child?: Child) {
-  if (busy.value || child?.blocked || child?.revoked || (!child && !requestId.value && !canCreate.value)) return
+  if (!canEdit.value || busy.value || child?.blocked || child?.revoked || (!child && !requestId.value && !canCreate.value)) return
   if (child) { requestId.value = child.requestId; retryName.value = child.name; name.value = child.name }
   else if (requestId.value) name.value = retryName.value
   else name.value = ''
   password.value = ''; consent.value = false; error.value = ''; notice.value = ''; panel.value = 'create'
 }
 function openChild(child: Child) {
-  if (busy.value) return
+  if (busy.value || !canEdit.value) return
   selectedID.value = child.requestId; newPassword.value = ''; error.value = ''; notice.value = ''; panel.value = 'manage'
 }
 function newID() { const bytes = crypto.getRandomValues(new Uint8Array(16)); return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('') }
 async function create() {
-  if (busy.value || !consent.value || !props.driveReady || !props.playbackLoaded || (!requestId.value && !canCreate.value)) return
+  if (!canEdit.value || busy.value || !consent.value || !props.driveReady || !props.playbackLoaded || (!requestId.value && !canCreate.value)) return
   busy.value = true; error.value = ''; notice.value = ''
   try {
     // If even the recovery read failed, resolve the old request before any further write.
@@ -105,7 +107,7 @@ async function create() {
 }
 async function action(action: string) {
   const child = selected.value
-  if (busy.value || !child || child.blocked || child.revoked || !child.completed) return
+  if (!canEdit.value || busy.value || !child || child.blocked || child.revoked || !child.completed) return
   busy.value = true; error.value = ''; notice.value = ''
   try {
     const value = await request('/' + encodeURIComponent(child.userId), { action, revision: child.revision, ...(action === 'password' ? { password: newPassword.value } : {}) })
@@ -124,22 +126,22 @@ onBeforeUnmount(() => { lifecycle.abort(); password.value = ''; newPassword.valu
 <template>
   <section v-if="loading || error || requestId || data && (data.limit > 0 || data.items.length)" class="pp-card">
     <div class="mb-5 flex items-center justify-between gap-3"><h2 ref="heading" tabindex="-1" class="pp-title"><P115Icon name="users" class="text-slate-400" />播放子账号</h2><span v-if="data" class="pp-muted shrink-0"><strong class="text-sm font-semibold text-slate-800 dark:text-slate-200">{{ data.used }}</strong> / {{ data.limit }} 名额</span></div>
-    <p class="pp-muted">仅供登录 Emby，共享你已绑定的个人网盘。本人切换播放来源不改变共享网盘。</p>
+    <p class="pp-muted">仅供登录 Emby，共享主账号已绑定的个人网盘。主账号切换播放来源不改变共享网盘。</p>
     <p v-if="loading" role="status" class="pp-muted mt-4">正在读取子账号…</p>
     <p v-if="error && !panel" role="alert" class="pp-error mt-4">{{ error }}</p>
     <p v-if="notice && !panel" role="status" class="mt-4 text-xs text-emerald-700 dark:text-emerald-300">{{ notice }}</p>
-    <div v-if="requestId && !data?.items.some(child => child.requestId === requestId)" class="pp-warning mt-4"><p>有一项创建结果待确认，先读取原任务状态，不会重复创建。</p><button type="button" class="pp-link mt-2" :disabled="busy" @click="openCreate()">继续原创建任务</button></div>
-    <div v-if="data && !data.items.length" class="py-7 text-center"><div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-slate-50 text-slate-400 dark:bg-slate-800"><P115Icon name="users" /></div><h3 class="text-sm font-medium text-slate-800 dark:text-slate-200">还没有播放子账号</h3><p class="pp-muted mx-auto mt-2 max-w-64">{{ !playbackLoaded ? '等待个人网盘状态确认。' : !driveReady ? '先完成个人网盘和保存目录绑定，再创建供家人使用的 Emby 账号。' : '为家人创建独立的 Emby 账号，各自保留观看记录。' }}</p></div>
+    <div v-if="canEdit && requestId && !data?.items.some(child => child.requestId === requestId)" class="pp-warning mt-4"><p>有一项创建结果待确认，先读取原任务状态，不会重复创建。</p><button type="button" class="pp-link mt-2" :disabled="busy" @click="openCreate()">继续原创建任务</button></div>
+    <div v-if="data && !data.items.length" class="py-7 text-center"><div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-slate-50 text-slate-400 dark:bg-slate-800"><P115Icon name="users" /></div><h3 class="text-sm font-medium text-slate-800 dark:text-slate-200">还没有播放子账号</h3><p v-if="canEdit" class="pp-muted mx-auto mt-2 max-w-64">{{ !driveReady ? '先完成个人网盘和保存目录绑定，再创建供家人使用的 Emby 账号。' : '为家人创建独立的 Emby 账号，各自保留观看记录。' }}</p></div>
     <div v-for="child in items" :key="child.requestId" class="flex min-w-0 items-center gap-3 border-b border-slate-100 py-4 dark:border-slate-800">
       <div class="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 sm:flex dark:bg-blue-400/10 dark:text-blue-300"><P115Icon name="user" /></div>
       <div class="min-w-0 flex-1"><h3 class="break-all text-sm font-medium text-slate-800 dark:text-slate-200">{{ child.name }}</h3><div class="mt-1 flex flex-wrap gap-1.5"><span v-if="child.revoked" class="pp-badge">已永久撤销</span><span v-else-if="child.blocked" class="pp-badge">已停止托管</span><span v-else-if="!child.completed" class="pp-badge pp-badge-amber">创建待完成</span><template v-else><span v-if="child.paused" class="pp-badge pp-badge-amber">共享已暂停</span><span v-if="child.disabled" class="pp-badge">登录已停用</span><span v-if="!child.paused && !child.disabled" class="pp-badge" :class="child.stage === 'ready' ? 'pp-badge-green' : 'pp-badge-amber'">{{ child.stage === 'ready' ? '网盘最近检查通过' : '检查待恢复' }}</span></template></div><p class="pp-muted mt-1 break-words">{{ child.blocked ? '此账号已被设置为 Emby 管理员，系统停止托管，操作已锁定。' : child.revoked ? '保留禁用身份和观看记录，不能恢复共享。' : child.message }}</p></div>
-      <button v-if="!child.revoked" type="button" class="pp-button shrink-0 !px-3 !text-xs" :disabled="busy || child.blocked" @click="child.completed ? openChild(child) : openCreate(child)">{{ child.completed ? '管理' : '继续完成' }}</button>
+      <button v-if="canEdit && !child.revoked" type="button" class="pp-button shrink-0 !px-3 !text-xs" :disabled="busy || child.blocked" @click="child.completed ? openChild(child) : openCreate(child)">{{ child.completed ? '管理' : '继续完成' }}</button>
     </div>
-    <p v-if="data?.items.length && playbackLoaded && !driveReady" class="pp-warning mt-4">共享的个人网盘尚未就绪，新的播放请求可能被拒绝。你仍可管理已有子账号。</p>
-    <div class="mt-5 flex flex-wrap items-center justify-between gap-3"><button v-if="data" type="button" class="pp-button" :disabled="busy || !canCreate || !!requestId" @click="openCreate()"><P115Icon name="plus" />新增子账号</button><button type="button" class="pp-link" :disabled="busy" @click="refresh">{{ busy ? '处理中…' : '刷新子账号' }}</button></div>
+    <p v-if="data?.items.length && playbackLoaded && !driveReady" class="pp-warning mt-4">共享的个人网盘尚未就绪，新的播放请求可能被拒绝。<span v-if="canEdit">你仍可管理已有子账号。</span></p>
+    <div class="mt-5 flex flex-wrap items-center justify-between gap-3"><button v-if="canEdit && data" type="button" class="pp-button" :disabled="busy || !canCreate || !!requestId" @click="openCreate()"><P115Icon name="plus" />新增子账号</button><button type="button" class="pp-link" :disabled="busy" @click="refresh">{{ busy ? '处理中…' : '刷新子账号' }}</button></div>
     <p v-if="data" class="pp-muted mt-3">{{ data.used >= data.limit ? '名额已用满。' : '' }}创建中、暂停共享和停用登录仍占名额，永久撤销后释放。</p>
 
-    <P115SidePanel v-if="panel" :title="panelTitle" description="子账号只能登录 Emby，不能登录网站或个人中心。" :busy="busy" @close="closePanel">
+    <P115SidePanel v-if="canEdit && panel" :title="panelTitle" description="子账号只能登录 Emby，不能登录网站或个人中心。" :busy="busy" @close="closePanel">
       <p v-if="error" role="alert" class="pp-error mb-4">{{ error }}</p><p v-if="notice" role="status" class="mb-4 text-xs text-emerald-700 dark:text-emerald-300">{{ notice }}</p>
       <template v-if="panel === 'create'">
         <p v-if="requestId" class="pp-warning mb-4">请重新输入首次提交的密码，继续原创建任务；用户名和任务标识保持不变。</p>

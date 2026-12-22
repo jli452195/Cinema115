@@ -65,6 +65,7 @@ func checkDeviceAdmission(d model.UserPlaybackDocument, current model.UserPlayba
 	if current.Device == "" {
 		return ErrPlaybackDeviceIdentity
 	}
+	// 同一主成员下按可信播放器摘要比较；实际 Emby 账号仅用于独立会话和权限核验。
 	ownIssued := false
 	for _, other := range d.Leases {
 		if other.ServerID == current.ServerID && other.UserID == current.UserID && other.Device == current.Device && other.Issued && other.ExpiresAt > now.UnixMilli() {

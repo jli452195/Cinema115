@@ -16,7 +16,7 @@ func requestPoolSlot(req PoolRequest, user string) string {
 	if req.slotKey != "" {
 		return req.slotKey
 	}
-	// Device already contains the authenticated server/user/player scope.
+	// 非反代内部调用也按用户隔离可信设备摘要。
 	return DirectLinkKey("pool-slot", user, req.Device)
 }
 
