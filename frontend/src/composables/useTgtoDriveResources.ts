@@ -46,12 +46,12 @@ export function useTgtoDriveResources(token: string, work: Work, signal: AbortSi
     const current = result.value!
     const saved = link(item)
     if (saved) return saved
-    if (unknownPrice(item) || (requiresPoints(item) && !confirmPaid)) throw new Error('请先核对解锁积分')
+    if ((unknownPrice(item) || requiresPoints(item)) && !confirmPaid) throw new Error('请先确认解锁')
     // 同一搜索快照中，响应丢失后沿用原请求编号，避免重复扣分。
     const requestId = requestIDs.get(item.slug) ?? newShareRunID()
     requestIDs.set(item.slug, requestId)
     const receipt = await tgtoDriveRequest<TgtoDriveUnlockedLink & { slug: string; cached: boolean }>(token, signal, 'unlock', 'POST', {
-      searchId: current.id, slug: item.slug, requestId, expectedPoints: item.unlock_points, confirmPaid,
+      searchId: current.id, slug: item.slug, requestId, expectedPoints: item.unlock_points ?? undefined, confirmPaid,
     })
     if (receipt.slug !== item.slug || !normalize115Share(receipt.shareUrl)) throw new Error('未返回有效的 115 分享链接，请刷新搜索核对解锁状态')
     current.links ??= {}

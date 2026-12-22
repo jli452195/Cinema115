@@ -211,6 +211,7 @@ func TestTgtoDriveSearchAndUnlock(t *testing.T) {
 	for _, in := range []TgtoDriveUnlockInput{
 		{SearchID: view.ID, Slug: "free"},
 		{SearchID: fresh.ID, Slug: "other"},
+		{SearchID: fresh.ID, Slug: "unknown"},
 		{SearchID: fresh.ID, Slug: "unknown", ConfirmPaid: true, ExpectedPoints: &price},
 		{SearchID: fresh.ID, Slug: "paid", ExpectedPoints: &price},
 		{SearchID: fresh.ID, Slug: "paid", ConfirmPaid: true},
@@ -248,7 +249,13 @@ func TestTgtoDriveSearchAndUnlock(t *testing.T) {
 			t.Error("已解锁或免费资源不应要求确认", err)
 		}
 	}
-	if links := f.search(t, false).Links; len(links) != 3 || links["paid"].ShareURL == "" {
+	if res, err := f.s.Unlock(ctx, TgtoDriveUnlockInput{SearchID: fresh.ID, Slug: "unknown", RequestID: "unknown", ConfirmPaid: true}); err != nil || res.ShareURL != "https://115cdn.com/s/abc?password=test-code" {
+		t.Fatal("确认后应允许解锁积分未知资源", err)
+	}
+	if res, err := f.s.Unlock(ctx, TgtoDriveUnlockInput{SearchID: fresh.ID, Slug: "unknown", RequestID: "unknown-2", ConfirmPaid: true}); err != nil || !res.Cached {
+		t.Fatal("已解锁的未知积分资源应复用缓存", err)
+	}
+	if links := f.search(t, false).Links; len(links) != 4 || links["paid"].ShareURL == "" || links["unknown"].ShareURL == "" {
 		t.Fatal("未附加已解锁链接")
 	}
 	f.user.Add(1)
@@ -259,7 +266,7 @@ func TestTgtoDriveSearchAndUnlock(t *testing.T) {
 		t.Fatal("切换 RE0 账号后沿用了原缓存")
 	}
 	in.SearchID = f.search(t, false).ID
-	if _, err := f.s.Unlock(ctx, in); err != nil || f.copies.Load() != 4 {
+	if _, err := f.s.Unlock(ctx, in); err != nil || f.copies.Load() != 5 {
 		t.Fatal("新账号应独立解锁", err)
 	}
 	in.SearchID = fresh.ID
@@ -331,7 +338,7 @@ func TestTgtoDrivePaidTimeoutBlocksNewRequestID(t *testing.T) {
 		t.Fatal("未模拟付费解锁超时", err)
 	}
 	in.RequestID = "second"
-	if _, err := f.s.Unlock(context.Background(), in); err != TgtoDriveConflict("该资源已发起过付费解锁，请刷新搜索确认解锁状态") || f.copies.Load() != 1 {
+	if _, err := f.s.Unlock(context.Background(), in); err != TgtoDriveConflict("该资源已发起过解锁，请刷新搜索确认解锁状态") || f.copies.Load() != 1 {
 		t.Fatal("同一搜索更换请求编号后重复扣分", err)
 	}
 	f.unlocked.Store(true)

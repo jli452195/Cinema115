@@ -92,10 +92,10 @@ function label(item: RE0Resource) {
   return state === 'accepted' ? '再次生成 STRM' : state === 'submitting' ? '提交中…' : state === 'unknown' ? '核对后重新提交' : state === 'failed' ? '重新提交' : '分享 STRM'
 }
 async function driveAction(item: RE0Resource, action: DriveAction, confirmPaid = false) {
-  if (phase.value || !isDrive.value || drive.unknownPrice(item)) return
+  if (phase.value || !isDrive.value) return
   if (confirmPaid && (confirmation.value?.slug !== item.slug || confirmation.value.action !== action)) return
   error.value = ''; errorSlug.value = item.slug
-  if (drive.requiresPoints(item) && !confirmPaid) {
+  if ((drive.requiresPoints(item) || drive.unknownPrice(item)) && !confirmPaid) {
     confirmation.value = { slug: item.slug, action }
     await revealSelectionPanel()
     return
@@ -344,14 +344,14 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div v-if="isDrive" class="re0-actions drive-actions">
-                  <button type="button" data-re0-action="copy" class="re0-button re0-outlined-button" :disabled="!!phase || drive.unknownPrice(item)" @click="driveAction(item, 'copy')">
+                  <button type="button" data-re0-action="copy" class="re0-button re0-outlined-button" :disabled="!!phase" @click="driveAction(item, 'copy')">
                     <IconCopy v-if="drive.link(item)" aria-hidden="true" /><IconLink v-else aria-hidden="true" />
                     {{ drive.link(item) ? '复制 115 链接' : '获取 115 链接' }}
                   </button>
-                  <button type="button" data-re0-action="transfer" class="re0-button re0-primary-button" :disabled="!!phase || drive.unknownPrice(item) || !drive.canTransfer(item)" @click="driveAction(item, 'transfer')">
+                  <button type="button" data-re0-action="transfer" class="re0-button re0-primary-button" :disabled="!!phase || !drive.canTransfer(item)" @click="driveAction(item, 'transfer')">
                     <IconDownload aria-hidden="true" />{{ drive.transferLabel(item) }}
                   </button>
-                  <button type="button" data-re0-action="share" class="re0-button re0-outlined-button" :disabled="!!phase || drive.unknownPrice(item) || strmPending[item.slug] || strmStatuses[item.slug]?.success" @click="driveAction(item, 'share')">
+                  <button type="button" data-re0-action="share" class="re0-button re0-outlined-button" :disabled="!!phase || strmPending[item.slug] || strmStatuses[item.slug]?.success" @click="driveAction(item, 'share')">
                     <IconPlayerPlay aria-hidden="true" />{{ strmPending[item.slug] ? '生成中…' : strmStatuses[item.slug]?.success ? '已生成 STRM' : '生成 STRM' }}
                   </button>
                 </div>
@@ -369,9 +369,8 @@ onBeforeUnmount(() => {
               <p v-if="error && errorSlug === item.slug" role="alert" class="re0-notice re0-error">{{ error }}</p>
               <template v-if="isDrive">
                 <p v-if="phase === 'drive' && errorSlug === item.slug" role="status" class="re0-notice re0-info">正在处理，请稍候…</p>
-                <p v-if="drive.unknownPrice(item)" class="re0-notice re0-warning">解锁积分未知，请刷新搜索核对后再操作。</p>
                 <section v-if="confirmation?.slug === item.slug" class="re0-selection" aria-label="确认解锁">
-                  <h4>预计消耗 {{ item.unlock_points }} RE0 积分</h4>
+                  <h4>{{ drive.unknownPrice(item) ? '所需 RE0 积分未知，仍要继续解锁？' : `预计消耗 ${item.unlock_points} RE0 积分` }}</h4>
                   <p>本次用途：{{ purposes[confirmation.action] }}{{ confirmation.action === 'transfer' ? '，目标目录：' + driveTransfer.target.value?.targetPath : '' }}</p>
                   <div class="re0-form-actions">
                     <button type="button" class="re0-button re0-primary-button" @click="driveAction(item, confirmation.action, true)">确认解锁</button>

@@ -359,12 +359,14 @@ func (s *TgtoDriveService) Unlock(ctx context.Context, in TgtoDriveUnlockInput) 
 	if ok {
 		return TgtoDriveUnlockView{TgtoDriveLink: link, Slug: in.Slug, Cached: true}, nil
 	}
-	if !item.Unlocked && item.Points == nil {
-		return TgtoDriveUnlockView{}, TgtoDriveConflict("所需 RE0 积分未知，已阻止解锁")
-	}
-	paid := !item.Unlocked && *item.Points > 0
+	unknownPoints := !item.Unlocked && item.Points == nil
+	paid := !item.Unlocked && item.Points != nil && *item.Points > 0
+	needsConfirm := unknownPoints || paid
 	if paid && (!in.ConfirmPaid || in.ExpectedPoints == nil || *in.ExpectedPoints != *item.Points) {
 		return TgtoDriveUnlockView{}, TgtoDriveConflict("解锁所需积分未确认或已变化，请确认后再试")
+	}
+	if unknownPoints && (!in.ConfirmPaid || in.ExpectedPoints != nil) {
+		return TgtoDriveUnlockView{}, TgtoDriveConflict("解锁所需积分未知，请确认后再试")
 	}
 	result, err, _ := s.unlocks.Do(in.Slug, func() (any, error) {
 		s.cacheMu.Lock()
@@ -376,17 +378,17 @@ func (s *TgtoDriveService) Unlock(ctx context.Context, in TgtoDriveUnlockInput) 
 			s.cacheMu.Unlock()
 			return TgtoDriveUnlockView{TgtoDriveLink: link, Slug: in.Slug, Cached: true}, nil
 		}
-		if paid && search.attempts["paid:"+in.Slug] {
+		if needsConfirm && search.attempts["paid:"+in.Slug] {
 			s.cacheMu.Unlock()
-			return nil, TgtoDriveConflict("该资源已发起过付费解锁，请刷新搜索确认解锁状态")
+			return nil, TgtoDriveConflict("该资源已发起过解锁，请刷新搜索确认解锁状态")
 		}
 		if search.attempts["req:"+in.RequestID] {
 			s.cacheMu.Unlock()
 			return nil, TgtoDriveConflict("解锁请求已提交或搜索已失效，请刷新后核对")
 		}
-		// 上游失败时也可能已扣分，同一搜索中的付费资源不能换请求编号重试。
+		// 上游失败时也可能已扣分，同一搜索中需要确认解锁的资源不能换请求编号重试。
 		search.attempts["req:"+in.RequestID] = true
-		if paid {
+		if needsConfirm {
 			search.attempts["paid:"+in.Slug] = true
 		}
 		s.cacheMu.Unlock()

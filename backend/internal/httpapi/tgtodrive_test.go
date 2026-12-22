@@ -103,8 +103,12 @@ func TestTgtoDriveAdminAPI(t *testing.T) {
 	if !strings.Contains(call(adminToken, "POST", "unlock", strings.Replace(in, ":true", ":false", 1), 409), "解锁所需积分未确认或已变化，请确认后再试") {
 		t.Fatal("未拦截未确认扣分")
 	}
-	if !strings.Contains(call(adminToken, "POST", "unlock", strings.Replace(in, `"a"`, `"b"`, 1), 409), "所需 RE0 积分未知，已阻止解锁") {
-		t.Fatal("未拦截未知报价")
+	if !strings.Contains(call(adminToken, "POST", "unlock", strings.Replace(in, `"a"`, `"b"`, 1), 409), "解锁所需积分未知，请确认后再试") {
+		t.Fatal("未拦截报价不匹配的未知积分请求")
+	}
+	unknownIn := fmt.Sprintf(`{"searchId":%q,"slug":"b","requestId":"req-b","confirmPaid":true}`, view.ID)
+	if !strings.Contains(call(adminToken, "POST", "unlock", unknownIn, 200), "private-code") {
+		t.Fatal("确认后应允许解锁积分未知资源")
 	}
 	if !strings.Contains(call(adminToken, "POST", "unlock", in, 200), "private-code") || !strings.Contains(call(adminToken, "POST", "unlock", in, 200), `"cached":true`) {
 		t.Fatal("未返回可复用的分享链接")
