@@ -85,7 +85,7 @@ func (s *MemberPlaybackService) fillDirectoryLibraries(ctx context.Context, c Em
 		}
 		return nil
 	})
-	for _, x := range s.emby.secondaries.Load().instances() {
+	for _, x := range s.secondaryDirectory().instances() {
 		group := bindings[x.ServerID]
 		if len(group) == 0 || x.ServerID == c.ServerID || x.apiKey == "" {
 			continue
@@ -99,7 +99,7 @@ func (s *MemberPlaybackService) fillDirectoryLibraries(ctx context.Context, c Em
 			if err != nil {
 				return nil
 			}
-			if s.emby.secondaries.Load().byServer(x.ServerID) != x {
+			if s.secondaryDirectory().byServer(x.ServerID) != x {
 				return nil
 			}
 			byID := make(map[string]emby.User, len(list))
@@ -112,7 +112,7 @@ func (s *MemberPlaybackService) fillDirectoryLibraries(ctx context.Context, c Em
 				}
 			}
 			libs := readMemberLibraries(ctx, secondary)
-			if s.emby.secondaries.Load().byServer(x.ServerID) != x {
+			if s.secondaryDirectory().byServer(x.ServerID) != x {
 				return nil
 			}
 			for _, b := range group {
@@ -130,7 +130,7 @@ func (s *MemberPlaybackService) rememberSecondaryName(ctx context.Context, x *se
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, ok := s.bindings[id]
-	if !ok || current.MemberID != snapshot.MemberID || current.CreatedAt != snapshot.CreatedAt || s.emby.secondaries.Load().byServer(snapshot.ServerID) != x {
+	if !ok || current.MemberID != snapshot.MemberID || current.CreatedAt != snapshot.CreatedAt || s.secondaryDirectory().byServer(snapshot.ServerID) != x {
 		return snapshot.EmbyName
 	}
 	if current.EmbyName != snapshot.EmbyName {
@@ -200,14 +200,14 @@ func (s *MemberPlaybackService) MemberLibraries(ctx context.Context, server, id 
 	}
 	c := playbackEndpoint{EmbyConfig: s.emby.snapshot()}
 	if server != "" && server != c.ServerID {
-		x := s.emby.secondaries.Load().byServer(server)
+		x := s.secondaryDirectory().byServer(server)
 		if x == nil {
 			return empty, memberError("未配置该 Emby 服务")
 		}
 		c = playbackEndpoint{x.config(), x}
 		c.ServerName = x.Name
 	}
-	if c.ServerID == "" || c.URL == "" || c.APIKey == "" || id == "" {
+	if c.ServerID == "" || c.URL == "" || c.APIKey == "" || id == "" || s.NewEmby == nil {
 		return empty, memberError("请指定有效的 Emby 服务和账号")
 	}
 	client := s.NewEmby(c.URL, c.APIKey)

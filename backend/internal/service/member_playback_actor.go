@@ -14,12 +14,15 @@ func (a playbackActor) matches(server, actor, user string, version int64) bool {
 }
 
 func (s *MemberPlaybackService) currentPlaybackActor(server, id string) (model.MemberPlayback, playbackActor) {
+	if s.emby == nil {
+		return model.MemberPlayback{}, playbackActor{}
+	}
 	key := embyProfileID(server, id)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r := s.playbackRecordLocked(server, id, key)
 	b := s.bindings[key]
-	x := s.emby.secondaries.Load().byServer(server)
+	x := s.secondaryDirectory().byServer(server)
 	if x != nil {
 		if !x.ProxyEnabled || x.apiKey == "" {
 			return model.MemberPlayback{}, playbackActor{}

@@ -111,7 +111,19 @@ func embyScope(c EmbyConfig) string {
 	h := sha256.Sum256([]byte(c.URL + "\x00" + c.ServerID + "\x00" + strings.Join(ids, ",")))
 	return hex.EncodeToString(h[:])
 }
+
+// 本地播放会话可以独立运行，未接入 Emby 时按未配置处理。
+func (s *EmbyService) secondaryDirectory() *SecondaryEmbyService {
+	if s == nil {
+		return nil
+	}
+	return s.secondaries.Load()
+}
+
 func (s *EmbyService) snapshot() EmbyConfig {
+	if s == nil {
+		return EmbyConfig{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c := s.config
@@ -295,7 +307,7 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 			}
 		}
 	}()
-	if s.secondaries.Load().byServer(c.ServerID) != nil {
+	if s.secondaryDirectory().byServer(c.ServerID) != nil {
 		return fmt.Errorf("该服务器已配置为副 Emby，请先删除副服")
 	}
 	// 刷新设置独立保存，连接页面不能覆盖另一页面已保存的开关与路径。

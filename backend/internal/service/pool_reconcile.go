@@ -39,7 +39,7 @@ func (s *MemberPlaybackService) reconcilePoolSessions(ctx context.Context) {
 	var wg sync.WaitGroup
 	for server := range active {
 		var endpoint playbackEndpoint
-		if x := s.emby.secondaries.Load().byServer(server); x != nil {
+		if x := s.secondaryDirectory().byServer(server); x != nil {
 			if !x.ProxyEnabled || x.apiKey == "" {
 				continue
 			}

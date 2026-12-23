@@ -163,7 +163,7 @@ func (s *MemberPlaybackService) BindProxy(proxy *EmbyProxy) {
 	s.ProxyStatus = proxy.Status
 	s.ClearDirectLinks = func() {
 		proxy.ClearDirectLinks("")
-		for _, x := range s.emby.secondaries.Load().instances() {
+		for _, x := range s.secondaryDirectory().instances() {
 			x.proxy.ClearDirectLinks("")
 		}
 	}
@@ -277,6 +277,9 @@ func (s *MemberPlaybackService) SetPlaybackSettings(ctx context.Context, downloa
 }
 
 func (s *MemberPlaybackService) setSettings(ctx context.Context, settings model.MemberPlaybackSettings, registration bool) error {
+	if s.emby == nil {
+		return memberError("请先配置 Emby")
+	}
 	c := s.emby.snapshot()
 	previous := s.Settings()
 	settings, err := s.prepareSettings(ctx, c, previous, settings, registration)
@@ -419,6 +422,9 @@ func (s *MemberPlaybackService) needsEmbyAddressLocked(serverID, address string)
 
 // 仅迁移同一服务的连接。与手动保存共用事务和锁顺序，不校验或重置注册模板。
 func (s *MemberPlaybackService) syncEmbyAddress(ctx context.Context, serverID, address string) error {
+	if s.emby == nil {
+		return memberError("请先配置 Emby")
+	}
 	s.mu.RLock()
 	needed := s.needsEmbyAddressLocked(serverID, address)
 	s.mu.RUnlock()
@@ -661,7 +667,7 @@ func (s *MemberPlaybackService) View(id string) MemberPlaybackView {
 	a := s.personalAccount(r)
 	v := MemberPlaybackView{Enabled: settings.Enabled, Stage: r.Stage, Message: r.Message, UID: a.UID, Connected: a.Cookie != "", EmbyName: r.EmbyName, EmbyURL: settings.PublicURL, Suspended: r.Suspended}
 	v.CanManageBindings = r.Provisioned && !r.Administrator && !r.PlaybackOnly && s.binding(id).MemberID == "" && !s.deletionBlocked(id)
-	for _, x := range s.emby.secondaries.Load().instances() {
+	for _, x := range s.secondaryDirectory().instances() {
 		v.SecondaryServers = append(v.SecondaryServers, SecondaryEmbyOption{x.ServerID, x.Name})
 	}
 	v.CanBindEmby = v.CanManageBindings && !r.Suspended
@@ -683,7 +689,9 @@ func (s *MemberPlaybackService) View(id string) MemberPlaybackView {
 	if v.Connected {
 		v.DriveMembershipView = s.driveHealthSnapshot(a).membership
 	}
-	v.DirectoryAccount = s.directoryAccountView(r)
+	if s.accounts != nil {
+		v.DirectoryAccount = s.directoryAccountView(r)
+	}
 	v.NeedsDirectoryConfirmation = r.PendingAccountID != "" && r.PendingDirectoryStarted || r.DirectoryStarted && r.DirectoryID == ""
 
 	if r.CheckError != "" {

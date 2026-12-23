@@ -26,7 +26,7 @@ func (s *MemberPlaybackService) directoryRecordsWithOrphans(includeOrphans bool)
 	}
 	for id, b := range s.bindings {
 		_, hasOwner := s.records[b.MemberID]
-		if _, ok := s.records[id]; !ok && (includeOrphans && !hasOwner || s.emby.secondaries.Load().byServer(b.ServerID) == nil) {
+		if _, ok := s.records[id]; !ok && (includeOrphans && !hasOwner || s.secondaryDirectory().byServer(b.ServerID) == nil) {
 			records = append(records, model.MemberPlayback{UserID: id, ServerID: b.ServerID, EmbyID: b.EmbyUserID, EmbyName: b.EmbyName, EmbyURL: b.EmbyURL, Provisioned: true})
 		}
 	}
@@ -83,7 +83,7 @@ func (s *MemberPlaybackService) bindingList() []model.MemberEmbyBinding {
 }
 
 func (s *MemberPlaybackService) bindingView(b model.MemberEmbyBinding) model.MemberEmbyBinding {
-	if x := s.emby.secondaries.Load().byServer(b.ServerID); x != nil {
+	if x := s.secondaryDirectory().byServer(b.ServerID); x != nil {
 		b.ServerName, b.IsSecondary, b.LoginAllowed = x.Name, true, false
 	}
 	return b

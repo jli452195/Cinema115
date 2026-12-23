@@ -89,6 +89,9 @@ func summarizeForeignServers(c EmbyConfig, rows []storage.ForeignServerRecord) F
 }
 
 func (s *MemberPlaybackService) ForeignServerSummary(ctx context.Context) (ForeignServerSummary, error) {
+	if s.emby == nil || s.db == nil {
+		return ForeignServerSummary{}, memberError("请先配置 Emby")
+	}
 	s.emby.mu.RLock()
 	defer s.emby.mu.RUnlock()
 	c := s.emby.config
@@ -101,6 +104,9 @@ func (s *MemberPlaybackService) ForeignServerSummary(ctx context.Context) (Forei
 
 func (s *MemberPlaybackService) ArchiveForeignServers(ctx context.Context, confirm string) (ForeignServerResult, error) {
 	var result ForeignServerResult
+	if s.emby == nil || s.db == nil || s.UserPlayback == nil || s.Pool == nil {
+		return result, memberError("请先配置 Emby")
+	}
 	if err := s.lockCreation(ctx); err != nil {
 		return result, err
 	}
@@ -181,7 +187,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 		}
 	}
 	for k, l := range archive.Users.Leases {
-		if l.ServerID != "" && l.ServerID != c.ServerID && s.emby.secondaries.Load().byServer(l.ServerID) == nil {
+		if l.ServerID != "" && l.ServerID != c.ServerID && s.secondaryDirectory().byServer(l.ServerID) == nil {
 			users[l.UserID] = true
 		}
 		if users[l.UserID] || invalidBindings[actorID{actorServer(l), l.ActorEmbyID}] {
@@ -207,7 +213,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 	for _, job := range jobs {
 		var old, current bool
 		for _, t := range job.Targets {
-			if t.ServerID == c.ServerID || t.ServerID == "" || s.emby.secondaries.Load().byServer(t.ServerID) != nil {
+			if t.ServerID == c.ServerID || t.ServerID == "" || s.secondaryDirectory().byServer(t.ServerID) != nil {
 				current = true
 			} else {
 				old = true
@@ -245,7 +251,7 @@ func (s *MemberPlaybackService) archiveForeignServers(ctx context.Context, confi
 	}
 	for _, job := range jobs {
 		for _, t := range job.Targets {
-			if t.ServerID == c.ServerID || t.ServerID == "" || s.emby.secondaries.Load().byServer(t.ServerID) != nil {
+			if t.ServerID == c.ServerID || t.ServerID == "" || s.secondaryDirectory().byServer(t.ServerID) != nil {
 				continue
 			}
 			delete(s.deleting, t.Key)
