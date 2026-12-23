@@ -167,20 +167,20 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     })), true)
     const icons = await nav().locator('.management-nav-row').evaluateAll(rows => rows.map(row => {
      const svg = row.querySelector('svg'), style = getComputedStyle(svg)
-     return { active: row.classList.contains('is-section-active'), color: style.color, stroke: parseFloat(style.strokeWidth) }
+     return { active: row.classList.contains('is-section-active'), color: style.color, stroke: parseFloat(style.strokeWidth), solid: !!row.closest('[data-section="/emby"]') && svg.getAttribute('fill') === 'currentColor' }
     }))
     const activeColors = await page.locator('html').evaluate(el => el.classList.contains('dark'))
      ? ['rgb(96, 165, 250)', 'rgb(147, 197, 253)'] : ['rgb(37, 99, 235)', 'rgb(29, 78, 216)']
     assert.equal(icons.filter(icon => icon.active).length, await nav().locator('[aria-current]').count())
     for (const icon of icons) {
-     assert.equal(icon.stroke, icon.active ? 2.25 : 1.75)
+     if (!icon.solid) assert.equal(icon.stroke, icon.active ? 2.25 : 1.75)
      assert.equal(activeColors.includes(icon.color), icon.active)
     }
    } else {
     // 桌面展开态 footer 显示且 flex-shrink: 0 不随导航滚走
     assert.equal(await footer.isVisible(), true)
     assert.equal(await footer.evaluate(el => getComputedStyle(el).flexShrink === '0'), true)
-    assert.equal(await nav().locator('svg').evaluateAll(icons => icons.every(icon => getComputedStyle(icon).strokeWidth === '1.75px')), true)
+    assert.equal(await nav().locator('svg').evaluateAll(icons => icons.every(icon => icon.closest('[data-section="/emby"]') ? icon.getAttribute('fill') === 'currentColor' : getComputedStyle(icon).strokeWidth === '1.75px')), true)
    }
    await noOverflow()
   }
@@ -289,10 +289,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await sidebar().waitFor()
   await noOverflow(); await screenshot('1440-expanded')
   // Focus, Escape, backdrop, focus trap, scroll lock and viewport change.
-  await page.setViewportSize({ width: 390, height: 844 }); await open().waitFor()
+  await page.setViewportSize({ width: 768, height: 844 }); await open().waitFor()
   assert.equal(await sidebar().count(), 0)
   await open().click(); await drawer().waitFor()
-  assert.equal(await drawer().locator('nav svg').evaluateAll(icons => icons.every(icon => getComputedStyle(icon).strokeWidth === '1.75px')), true)
+  assert.equal(await drawer().locator('nav svg').evaluateAll(icons => icons.every(icon => icon.closest('[data-section="/emby"]') ? icon.getAttribute('fill') === 'currentColor' : getComputedStyle(icon).strokeWidth === '1.75px')), true)
   // 移动 drawer 同样包含版本 footer，满足应用版本契约
   const drawerFooter = drawer().locator('.management-sidebar-footer')
   assert.equal(await drawerFooter.isVisible(), true)
@@ -308,7 +308,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.ok(drawerTitle && drawerTitle.length > 0, '移动 drawer AppVersion 必须提供 title 详情')
   assert.equal(await drawer().getByRole('button', { name: '关闭功能导航' }).evaluate(el => el === document.activeElement), true)
   assert.equal(await page.evaluate(() => document.body.style.overflow), 'hidden')
-  await screenshot('390-navigation')
+  await screenshot('768-navigation')
   for (let i = 0; i < 35; i++) await page.keyboard.press('Tab')
   assert.equal(await drawer().evaluate(el => el.contains(document.activeElement)), true)
   await drawer().evaluate(el => el.focus()); await page.keyboard.press('Shift+Tab')
@@ -371,8 +371,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await page.getByRole('tooltip', { name: 'Emby', exact: true }).isVisible(), true)
   await page.reload({ waitUntil: 'networkidle' }); await desktopState(true)
   // Mobile route success closes the drawer; existing unsaved-leave rejection keeps it.
-  await go('/emby/proxy'); await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole('spinbutton', { name: /反代监听端口/ }).fill('8098')
+  await go('/emby/proxy'); await page.setViewportSize({ width: 768, height: 844 })
+  await page.getByRole('button', { name: '单设备心跳熔断', exact: true }).click()
+  await page.getByLabel('心跳静默时间（秒）').fill('90')
   await open().click(); await drawer().waitFor()
   page.once('dialog', dialog => dialog.dismiss())
   await link('/115').click()
@@ -392,6 +393,32 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    for (const dark of [false, true]) {
     await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark)
     await noOverflow()
+    if (width < 640) {
+     // 手机工具页通过底栏导航，侧栏抽屉仅用于平板宽度。
+     await page.locator('.mobile-nav-back').waitFor()
+     await page.getByRole('navigation', { name: '手机主导航' }).waitFor()
+     assert.equal(await open().and(page.locator('.dock-launcher')).count(), 1)
+     await open().click(); await drawer().waitFor()
+     const tools = drawer().getByRole('navigation', { name: '管理工具' })
+     const current = tools.getByRole('link', { name: '115 网盘', exact: true })
+     await current.waitFor()
+     await drawer().evaluate(el => Promise.allSettled(el.getAnimations({ subtree: true }).map(a => a.finished)))
+     assert(await drawer().evaluate(el => [el, ...el.querySelectorAll('.dock-tools-panel, nav, a')].every(item => {
+      const box = item.getBoundingClientRect()
+      return box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= innerWidth &&
+       box.top >= 0 && box.bottom <= innerHeight && item.scrollWidth <= item.clientWidth
+     })), '手机抽屉和全部菜单项应位于视口内')
+     assert.equal(await tools.locator('.dock-tool-label:visible').count(), await tools.getByRole('link').count())
+     assert.equal(await tools.locator('[aria-current]').count(), 1)
+     assert.equal(await current.getAttribute('href'), '/115')
+     assert.equal(await current.getAttribute('aria-current'), 'page')
+     assert.equal(await page.locator('.management-nav-flyout').count(), 0)
+     await noOverflow()
+     await screenshot(`${width}-${dark ? 'dark' : 'light'}`)
+     await page.keyboard.press('Escape'); await drawer().waitFor({ state: 'detached' })
+     assert(await open().evaluate(el => el === document.activeElement))
+     continue
+    }
     if (width < 1024) {
      await open().click(); await drawer().waitFor()
      await drawer().evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
@@ -411,7 +438,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     }
    }
   }
-  await page.setViewportSize({ width: 390, height: 568 }); await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.setViewportSize({ width: 768, height: 568 }); await page.emulateMedia({ reducedMotion: 'reduce' })
   await open().click(); await drawer().waitFor()
   assert.equal(await drawer().evaluate(el => getComputedStyle(el).animationName), 'none')
   await page.keyboard.press('Escape')
@@ -459,6 +486,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
      assert.equal(await homeToggle().count(), 0)
      assert.equal(await page.getByRole('dialog').count(), 0)
      assert.equal(await page.evaluate(() => document.body.style.overflow), '')
+    } else if (width < 640) {
+     await page.locator('.workspace-brand').waitFor()
+     await page.getByRole('navigation', { name: '手机主导航' }).waitFor()
+     assert.equal(await headerLogo().count(), 0)
+     assert.equal(await homeSidebar().count(), 0)
+     await screenshot(`browse-${width}-${dark ? 'dark' : 'light'}-navigation`)
     } else {
      assert.equal(await homeSidebar().count(), 0)
      assert.ok((await headerLogo().boundingBox()).x <= 24)
@@ -469,7 +502,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
      assert.deepEqual(await page.locator('main').boundingBox(), content)
      assert.equal(await drawer().getByRole('link', { name: '我的追更', exact: true }).count(), 1)
      assert.equal(await drawer().getByRole('link', { name: '115 网盘', exact: true }).count(), 1)
-     if (width === 390) await screenshot(`browse-${width}-${dark ? 'dark' : 'light'}-navigation`)
      await drawer().getByRole('button', { name: '关闭侧栏', exact: true }).click()
      await drawer().waitFor({ state: 'detached' })
      assert.equal(await headerLogo().getAttribute('aria-expanded'), 'false')
@@ -529,7 +561,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   role = 'user'; await go('/follows')
   assert.equal(await sidebar().count(), 1); assert.equal(await open().count(), 0)
   assert.deepEqual(await nav().getByRole('link').allTextContents(), ['我的播放', '我的追更'])
-  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setViewportSize({ width: 768, height: 844 })
   await headerLogo().click(); await drawer().waitFor()
   assert.deepEqual(await drawer().getByRole('link').allTextContents(), ['我的播放', '我的追更'])
   await drawer().getByRole('link', { name: '我的追更', exact: true }).click()

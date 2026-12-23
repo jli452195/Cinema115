@@ -65,7 +65,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await push('/resources'); await state(false) // Same meta value, new path resets.
   await push('/resources?sort=desc#details'); await state(false)
   await page.setViewportSize({ width: 390, height: 844 })
-  assert.equal(await rail().count(), 0)
+  await rail().waitFor({ state: 'detached' })
+  await page.locator('.mobile-nav-back').waitFor()
+  await page.setViewportSize({ width: 768, height: 844 })
   await page.locator('.workbench-header .brand-link').click()
   await page.getByRole('dialog', { name: '功能导航', exact: true }).waitFor()
   await page.keyboard.press('Escape')
@@ -83,7 +85,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await push('/115/pool?source=test'); await state(false) // Final redirect target.
   assert.equal(new URL(page.url()).pathname, '/helper115')
   await push('/emby/proxy'); await state(false)
-  await page.getByRole('spinbutton', { name: /反代监听端口/ }).fill('8098')
+  await page.getByRole('button', { name: '单设备心跳熔断', exact: true }).click()
+  await page.getByLabel('心跳静默时间（秒）').fill('90')
   page.once('dialog', dialog => dialog.dismiss())
   await rail().getByRole('link', { name: '115 网盘', exact: true }).click()
   assert.equal(new URL(page.url()).pathname, '/emby/proxy'); await state(false)

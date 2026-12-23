@@ -472,7 +472,7 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     const personalLinks = () => menu().locator('[aria-label="个人"] a')
     const adminDestinations = ['/follows/manage', '/anime', '/media/organize', '/users', '/logs', '/115', '/resources', '/telegram', '/emby']
     const personalMenu = async ordinary => {
-      assert.deepEqual(await personalLinks().evaluateAll(links => links.map(link => link.getAttribute('href'))), ordinary ? ['/account/playback', '/follows'] : ['/follows'])
+      assert.deepEqual(await personalLinks().evaluateAll(links => links.map(link => link.getAttribute('href'))), [...(ordinary ? ['/account/playback'] : []), ...(page.viewportSize().width >= 640 ? ['/follows'] : [])])
       for (const to of adminDestinations) assert.equal(await menu().locator(`a[href="${to}"]`).count(), 0)
       assert.equal(await menu().locator('.account-category, .account-flyout, .account-expand').count(), 0)
       assert.equal(await menu().getByRole('button', { name: '外观设置', exact: true }).count(), 0, '账户菜单不再提供外观设置入口')
@@ -541,6 +541,12 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     await go('/movie/123')
     for (const width of [1440, 640, 390, 320]) {
       await page.setViewportSize({ width, height: width === 640 ? 360 : 844 })
+      if (width === 390) {
+        // 手机详情页只保留返回与搜索，账户菜单集中到首页。
+        await page.locator('.detail-nav-back').waitFor()
+        assert.equal(await trigger().count(), 0)
+        await go('/movie')
+      }
       for (const dark of [false, true]) {
         await page.evaluate(async dark => {
           const code = await (await fetch('/src/components/ThemeSwitcher.vue')).text()
@@ -557,7 +563,7 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
         if (width < 640) {
           const button = await trigger().boundingBox()
           const inner = await page.locator('.header-inner').boundingBox()
-          assert(Math.abs(bounds.y - Math.max(inner.y + 12, button.y - 8)) <= 1 && Math.abs(bounds.x + bounds.width - button.x - button.width) <= 1, '手机菜单保留安全区内 12px 顶距并对齐胶囊右边')
+          assert(Math.abs(bounds.y - Math.max(inner.y + 12, button.y - 8)) <= 1 && Math.abs(bounds.x + bounds.width - inner.x - inner.width + 12) <= 1, '手机菜单保留安全区内 12px 顶距和右边距')
           assert.equal(await trigger().evaluate(el => document.querySelector('#header-management').contains(document.elementFromPoint(el.getBoundingClientRect().x + el.offsetWidth / 2, el.getBoundingClientRect().y + el.offsetHeight / 2))), true)
           assert.match(await menu().locator('.account-surface').evaluate(el => getComputedStyle(el).backdropFilter), /blur\(/, '菜单复用玻璃材质')
           assert.equal(await menu().locator('.account-content').evaluate(el => getComputedStyle(el).backdropFilter), 'none', '菜单内容不重复采样玻璃')
@@ -645,10 +651,10 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     assert(contraction.duration <= 170 && contraction.opacity === '0', '收起快速淡出')
     await page.locator('#header-management').waitFor({ state: 'detached' })
     await open()
-    const currentURL = page.url(), back = await page.locator('.detail-nav-back').boundingBox()
+    const currentURL = page.url(), back = await followEntry(page).boundingBox()
     await page.mouse.click(back.x + back.width / 2, back.y + back.height / 2)
     await page.locator('#header-management').waitFor({ state: 'detached' })
-    assert.equal(page.url(), currentURL, '打开菜单时外部点击只关闭菜单，不触发下方返回入口')
+    assert.equal(page.url(), currentURL, '打开菜单时外部点击只关闭菜单，不触发下方追更入口')
     await trigger().click()
     await page.waitForFunction(() => document.querySelector('#header-management')?.dataset.menuMotion === 'entering')
     const source = await trigger().boundingBox()
@@ -677,12 +683,9 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.evaluate(() => { for (const side of ['top', 'left', 'right', 'bottom']) document.documentElement.style.removeProperty(`--app-safe-${side}`) })
     await go('/notifications')
-    const ordinaryTrigger = await trigger().boundingBox()
-    assert.equal(ordinaryTrigger.width, 32, '普通手机页保留原按钮尺寸')
-    await open()
-    assert(Math.abs((await menu().boundingBox()).y - Math.max(12, ordinaryTrigger.y - 8)) <= 1, '32px 按钮同样保留 12px 顶距')
-    await close(); await go('/movie/123')
-    passed.push('短屏内部滚动、非零四侧安全区与普通手机页 32px 锚点')
+    assert.equal(await trigger().count(), 0)
+    await go('/movie')
+    passed.push('短屏内部滚动、非零四侧安全区与通知页隐藏账户入口')
     await open()
     // 主题切换前菜单应彻底移除，快照不能包含退场中的菜单。
     await page.evaluate(async () => {
@@ -730,7 +733,7 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     await open()
     await menu().getByRole('link', { name: /站内通知/ }).click()
     await page.waitForURL('**/notifications'); await page.locator('#header-management').waitFor({ state: 'detached' })
-    await page.emulateMedia({ reducedMotion: 'reduce' }); await open()
+    await page.emulateMedia({ reducedMotion: 'reduce' }); await go('/movie'); await open()
     assert.equal(await menu().evaluate(el => el.getAnimations({ subtree: true }).length), 0)
     await close()
     passed.push('desktop-mobile-themes-short-screen-notifications-and-reduced-motion')
@@ -805,11 +808,13 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     passed.push('手机首页徽标和菜单退场不穿透，展开早期一次点按即切换主题，转场结束后恢复海报点击')
 
     role = 'user'
+    await page.setViewportSize({ width: 1440, height: 900 })
     await go('/movie/123'); await open(); await personalMenu(true)
     assert.equal(await menu().getByText('普通用户', { exact: true }).count(), 1)
-    assert.equal(await menu().locator('.account-row:visible').count(), 4)
+    assert.equal(await menu().locator('.account-row:visible').count(), 3)
     await close()
     // 手机首页的账户菜单只提供个人播放，追更由底栏进入。
+    await page.setViewportSize({ width: 390, height: 844 })
     await page.locator('.detail-nav-back').click(); await page.waitForURL('**/movie')
     await open()
     assert.deepEqual(await personalLinks().evaluateAll(links => links.map(link => link.getAttribute('href'))), ['/account/playback'])
@@ -827,7 +832,7 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     await open(); await menu().getByRole('button', { name: '退出登录', exact: true }).click()
     await page.waitForURL('**/login')
     assert.equal(await page.evaluate(() => localStorage.getItem('admin_token')), null)
-    role = 'admin'; await go('/movie/123'); await open()
+    role = 'admin'; await go('/movie'); await open()
     await menu().getByRole('button', { name: '退出登录', exact: true }).click()
     await page.waitForURL('**/admin/login')
     assert.equal(await page.evaluate(() => localStorage.getItem('admin_token')), null)

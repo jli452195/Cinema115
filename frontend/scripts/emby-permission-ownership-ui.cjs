@@ -70,9 +70,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await libraryDialog.getByRole('button', { name: '取消', exact: true }).click()
   const writesBeforeProxySave = writes.length
   await page.goto(base + '/emby/proxy')
-  const proxySettings = page.getByRole('region', { name: '反代设置', exact: true })
+  await page.getByRole('article', { name: '主 Emby' }).getByRole('button', { name: '配置' }).click()
+  const proxySettings = page.getByRole('dialog', { name: '配置主 Emby 302', exact: true })
   const downloadSwitch = proxySettings.getByRole('switch', { name: '允许下载原文件', exact: true })
-  const saveProxy = proxySettings.getByRole('button', { name: '保存反代配置', exact: true })
+  const saveProxy = proxySettings.getByRole('button', { name: '保存主反代配置', exact: true })
   await saveProxy.and(page.locator(':enabled')).waitFor()
   assert.equal(await downloadSwitch.isChecked(), false)
   assert.equal(await page.getByRole('heading', { name: '访问设置', exact: true }).count(), 0)
@@ -81,7 +82,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const savedProxyConfig = { ...proxy.config }
   await downloadSwitch.press('Space')
   await saveProxy.click()
-  await proxySettings.getByText('反代配置已保存。', { exact: true }).waitFor()
+  await page.getByText('主 Emby 反代配置已保存。', { exact: true }).waitFor()
   assert.deepEqual(writes.slice(writesBeforeProxySave), [{ path: '/api/admin/emby/proxy', body: { ...savedProxyConfig, allowDownload: true } }])
   assert.equal(settings.allowDownload, true)
   assert.deepEqual(settings.libraryIds, [])

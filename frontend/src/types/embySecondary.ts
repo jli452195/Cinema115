@@ -58,8 +58,13 @@ export function secondaryEmby(token: string, signal: AbortSignal) {
     list: (): Promise<SecondaryList> => embyRequest(token, 'secondaries', signal),
     test: (id: string | undefined, { url, apiKey }: SecondaryDraft): Promise<SecondaryIdentity> =>
       embyRequest(token, 'secondaries/test', signal, { id, url, apiKey: apiKey || undefined }),
-    save: (id: string | undefined, draft: SecondaryDraft): Promise<SecondaryList & { secondary: SecondaryEmbyView }> =>
-      embyRequest(token, id ? path(id) : 'secondaries', signal, { ...draft, apiKey: draft.apiKey || undefined }, id ? 'PATCH' : 'POST'),
+    save: (id: string | undefined, draft: SecondaryDraft, initialDownload: boolean): Promise<SecondaryList & { secondary: SecondaryEmbyView }> =>
+      embyRequest(token, id ? path(id) : 'secondaries', signal, {
+        ...draft,
+        apiKey: draft.apiKey || undefined,
+        // 编辑时省略未改动的开关，避免覆盖其他窗口更新的下载权限。新增时始终明确提交。
+        allowDownload: id && draft.allowDownload === initialDownload ? undefined : draft.allowDownload,
+      }, id ? 'PATCH' : 'POST'),
     remove: (id: string): Promise<SecondaryList> => embyRequest(token, path(id), signal, undefined, 'DELETE'),
     clearLinks: (id: string): Promise<Partial<SecondaryList>> => embyRequest(token, path(id) + '/direct-links', signal, undefined, 'DELETE'),
     users: (id: string): Promise<SecondaryIdentity & { users: SecondaryEmbyUser[] }> => embyRequest(token, path(id) + '/users', signal),

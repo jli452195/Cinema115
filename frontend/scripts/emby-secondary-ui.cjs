@@ -74,7 +74,9 @@ async function layouts(page) {
         if (method === 'DELETE') secondaries = []
         if (method === 'PATCH' || method === 'POST') {
           const { apiKey, ...draft } = body
-          secondaries = [{ ...server, ...draft, hasApiKey: true, listening: draft.proxyEnabled, bindingCount: 2, error: '' }]
+          const previous = method === 'PATCH' ? secondaries.find(s => s.id === server.id) : server
+          const item = { ...previous, ...draft, hasApiKey: true, listening: draft.proxyEnabled, bindingCount: 2, error: '' }
+          secondaries = [item, ...secondaries.filter(s => s.id !== item.id)]
         }
         json = { secondary: secondaries[0], secondaries }
       } else {
@@ -94,7 +96,13 @@ async function layouts(page) {
 
     await require('./member-library-mock.cjs')(page)
     await page.goto(base + '/emby/proxy')
-    const panel = page.getByRole('region', { name: '副 Emby 302 服务' })
+    const panel = page.getByRole('region', { name: '302 监听入口' })
+    const headerAdd = button(page.locator('.management-heading'), '添加副 Emby')
+    const primary = panel.getByRole('article', { name: '主 Emby' })
+    const secondary = panel.getByRole('article', { name: server.name, exact: true })
+    await headerAdd.click()
+    await page.keyboard.press('Escape')
+    await focusBack(headerAdd)
     const add = button(panel, '添加副 Emby'), dialog = page.getByRole('dialog')
     await add.click()
     await dialog.getByLabel('名称（别名）').fill('草稿')
@@ -141,15 +149,21 @@ async function layouts(page) {
     await dialog.getByLabel('路径替换').fill(mapping)
     await layouts(page)
     await save.click()
-    await panel.getByText('监听端口 9098').waitFor()
+    await panel.getByText(':9098').waitFor()
     await focusBack(add)
     const draft = { name: server.name, url, proxyPort: 9098, proxyEnabled: true, allowDownload: true, debug: true,
       directLinkCacheMinutes: 12, defaultSource: 'assigned', refreshAfterOrganize: true, refreshPathMappings: mapping }
     expectWrite('POST', api, { ...draft, apiKey: 'test-key' })
-    await panel.getByText('未关联走共享池').waitFor()
-    await panel.getByText('已关联 2 个账号').waitFor()
+    await secondary.getByText('管理员动态共享池').waitFor()
+    await secondary.getByText('2 个 · 原文件下载 · 整理后刷新').waitFor()
     await layouts(page)
-    const edit = button(panel, '编辑')
+    await button(primary, '配置').click()
+    await dialog.getByLabel('反代监听端口').fill('9098')
+    await dialog.getByRole('alert').filter({ hasText: '已由副 Emby 使用' }).waitFor()
+    assert(await button(dialog, '保存主反代配置').isDisabled())
+    await page.keyboard.press('Escape')
+    await button(dialog, '放弃并关闭').click()
+    const edit = button(secondary, '配置')
     await edit.click()
     assert.equal(await key.inputValue(), '')
     await button(dialog, '测试连接').click()
@@ -168,25 +182,53 @@ async function layouts(page) {
     await focusBack(dialog.getByLabel('路径替换'))
     assert.equal(await dialog.getByLabel('路径替换').inputValue(), 'invalid')
     assert.equal(await dialog.getByRole('switch', { name: '媒体整理完成后通知刷新此副 Emby' }).isChecked(), false)
-    expectWrite('PATCH', target, { ...draft, defaultSource: 'deny', refreshAfterOrganize: false, refreshPathMappings: 'invalid' })
+    const { allowDownload, ...unchangedDownload } = draft
+    const patch = { ...unchangedDownload, defaultSource: 'deny', refreshAfterOrganize: false }
+    expectWrite('PATCH', target, { ...patch, refreshPathMappings: 'invalid' })
     await layouts(page)
     await dialog.getByLabel('路径替换').fill(mapping)
     await save.click()
     await panel.getByText('仅限已关联用户').waitFor()
     await focusBack(edit)
-    expectWrite('PATCH', target, { ...draft, defaultSource: 'deny', refreshAfterOrganize: false })
+    expectWrite('PATCH', target, patch)
     await edit.click()
     await dialog.getByLabel('路径替换').waitFor()
     assert.equal(await dialog.getByLabel('路径替换').inputValue(), mapping)
-    await page.keyboard.press('Escape')
+    // 另一窗口关闭下载后，本窗口仅改别名，不能把旧开关写回。
+    const download = dialog.getByRole('switch', { name: '允许下载原文件', exact: true })
+    assert.equal(await download.isChecked(), allowDownload)
+    secondaries[0].allowDownload = false
+    const alias = '家庭影院新别名'
+    await name.fill(alias)
+    await save.click()
+    const renamed = panel.getByRole('article', { name: alias })
+    await renamed.waitFor()
+    expectWrite('PATCH', target, { ...patch, name: alias })
+    assert.equal(secondaries[0].allowDownload, false)
+    assert.equal(await renamed.getByText(/原文件下载/).count(), 0)
+    await button(renamed, '配置').click()
+    assert.equal(await download.isChecked(), false)
+    await name.fill(server.name)
+    await toggle('允许下载原文件')
+    await save.click()
+    await secondary.getByText('2 个 · 原文件下载').waitFor()
+    expectWrite('PATCH', target, { ...patch, allowDownload: true })
+    await edit.click()
+    await toggle('允许下载原文件')
+    await save.click()
     await focusBack(edit)
-    await button(panel, '清空直链缓存').click()
-    await panel.getByText(/已清空/).waitFor()
+    expectWrite('PATCH', target, { ...patch, allowDownload: false })
+    await button(panel, '清缓存').click()
+    await page.getByText(/已清空/).waitFor()
     expectWrite('DELETE', target + '/direct-links')
     await button(panel, '删除').click()
     await panel.getByText(/同步解除 2 个本地跨服关联并停止 302 监听，不会删除/).waitFor()
     assert.equal(writes.length, 0)
     await layouts(page)
+    await focusBack(button(panel, '取消'))
+    await page.keyboard.press('Escape')
+    await focusBack(button(panel, '删除'))
+    await button(panel, '删除').click()
     await button(panel, '取消').click()
     await focusBack(button(panel, '删除'))
     // 停止与运行异常两种状态均不能提交清缓存。
@@ -194,13 +236,67 @@ async function layouts(page) {
     secondaries = [{ ...running, proxyEnabled: false, listening: false }]
     await button(page, '刷新状态').click()
     await panel.getByText('已停止', { exact: true }).waitFor()
-    assert(await button(panel, '清空直链缓存').isDisabled())
+    assert(await button(panel, '清缓存').isDisabled())
     secondaries = [{ ...running, listening: false, error: '副服端口已被占用' }]
     await button(page, '刷新状态').click()
     await panel.getByText('运行异常', { exact: true }).waitFor()
     await panel.getByRole('alert').filter({ hasText: '副服端口已被占用' }).waitFor()
-    assert(await button(panel, '清空直链缓存').isDisabled())
+    assert(await button(panel, '清缓存').isDisabled())
+    const makeServer = (defaultSource, i) => ({ ...running, id: 'server-' + i, name: '测试' + i + '家庭影院'.repeat(10),
+      serverName: 'server'.repeat(14), proxyPort: 8100 + i, url: 'http://example.com/' + 'test'.repeat(20), defaultSource })
+    secondaries = ['primary', 'assigned', 'deny'].map(makeServer)
+    await button(page, '刷新状态').click()
+    await panel.getByText('主服 1 · 副服 3').waitFor()
+    for (const [i, label] of ['管理员主网盘', '管理员动态共享池', '仅限已关联用户'].entries()) {
+      await panel.getByRole('article', { name: secondaries[i].name }).getByText(label, { exact: true }).waitFor()
+    }
+    await layouts(page)
+    async function checkGrid(width, columns, count) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.waitForTimeout(360)
+      const grid = page.locator('.proxy-server-grid')
+      const cards = await grid.evaluate(el => [...el.children].map(card => card.getBoundingClientRect().toJSON()))
+      assert.equal(cards.length, count)
+      assert.equal(cards.filter(c => c.y === cards[0].y).length, columns)
+      for (const [index, card] of cards.entries()) {
+        assert(Math.abs(card.height - cards[0].height) <= 1, width + 'px 跨行卡片应等高')
+        assert(Math.abs(card.width - cards[0].width) <= 1)
+        assert.equal(card.x, cards[index % columns].x)
+        if (index >= columns) assert(card.y >= cards[index - columns].bottom)
+      }
+      if (columns > 1 && count % columns === 1) {
+        assert.equal(cards.filter(c => c.y === cards.at(-1).y).length, 1)
+        assert.equal(cards.at(-1).x, cards[0].x)
+      }
+      assert(await grid.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth))
+    }
+    for (const [width, columns] of [[1440,3], [1040,3], [1039,2], [680,2], [375,1]]) {
+      await checkGrid(width, columns, 5)
+      if (width === 1440 || width === 375) await page.screenshot({ path: path.join(__dirname, '../test-results/secondary-grid-' + width + '.png'), fullPage: true })
+    }
+    // 首行错误提示撑高实体卡时，末行单张引导卡也应与之对齐。
+    secondaries = [{ ...secondaries[0], listening: false, error: '端口冲突，请修改监听端口后重试' }, secondaries[1]]
+    await button(page, '刷新状态').click()
+    await panel.getByText('主服 1 · 副服 2').waitFor()
+    await checkGrid(1440, 3, 4)
+    secondaries = Array.from({ length: 9 }, (_, i) => makeServer('deny', i))
+    await button(page, '刷新状态').click()
+    await panel.getByText('主服 1 · 副服 9').waitFor()
+    await headerAdd.click()
+    await name.fill(server.name)
+    await dialog.getByLabel('Emby 原服务器地址').fill(url)
+    await key.fill('test-key')
+    await save.click()
+    await panel.getByText(/已达 10 台/).waitFor()
+    await focusBack(edit)
+    expectWrite('POST', api, {
+      name: server.name, url, apiKey: 'test-key', proxyEnabled: false, proxyPort: 8098, defaultSource: 'primary',
+      allowDownload: false, directLinkCacheMinutes: 9, debug: false, refreshAfterOrganize: false, refreshPathMappings: '',
+    })
+    assert(await headerAdd.isDisabled())
+    assert.equal(await add.count(), 0)
     secondaries = [running]
+    await page.setViewportSize({ width: 1440, height: 960 })
 
     await page.goto(base + '/users/list')
     const manage = button(page, '管理用户 主成员')
@@ -290,9 +386,10 @@ async function layouts(page) {
     await page.goto(base + '/emby/proxy')
     await button(panel, '删除').click()
     await button(panel, '确认删除').click()
-    await panel.getByText('已删除副 Emby 配置。').waitFor()
+    await page.getByText('已删除副 Emby 配置。').waitFor()
     expectWrite('DELETE', target)
-    assert.equal(await panel.getByRole('article').count(), 0)
+    assert.equal(await secondary.count(), 0)
+    await focusBack(add)
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])
     console.log('副 Emby 配置、草稿、独立端口、清缓存、删除确认、管理端与个人中心跨服关联、同 ID 隔离、只读保护、焦点与双主题布局通过')

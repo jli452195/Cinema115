@@ -59,8 +59,11 @@ const removeNavigationHook = router.afterEach((_to, _from, failure) => {
   else if (isNavigationFailure(failure, NavigationFailureType.duplicated)) closeDrawer()
 })
 watch(() => props.desktop, desktop => { if (desktop) closeDrawer() })
-// A rejected route change leaves the drawer open so the current page is usable.
-onBeforeUnmount(() => { removeNavigationHook(); closeDrawer(false) })
+// 平板切回桌面时移动侧栏直接卸载，桌面导航接回焦点。正常离开页面时不抢焦点。
+onBeforeUnmount(() => {
+  removeNavigationHook()
+  closeDrawer(!!props.mobileOnly && window.matchMedia('(min-width: 1024px)').matches)
+})
 defineExpose({ openDrawer, toggleDrawer, opened, drawerID })
 </script>
 
