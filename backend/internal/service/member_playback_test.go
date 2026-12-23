@@ -139,6 +139,40 @@ func (f *memberTestRemote) RenameManagedUser(_ context.Context, id, name string)
 	}
 	return nil
 }
+
+func TestApplyProxyInheritsVerifiedEmbyURL(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := memberFixture(t)
+	proxy := foreignServerProxy(t, s)
+	input := EmbyProxyConfig{Enabled: true, Port: proxyFreePort(t)}
+	if err := s.ApplyProxy(ctx, proxy, input, nil); err != nil {
+		t.Fatal(err)
+	}
+	verified := s.emby.snapshot()
+	if status := proxy.Status(); !status.Listening || status.Config.URL != verified.URL {
+		t.Fatal("未自动使用主服地址", status)
+	}
+	input.URL = "http://other.example"
+	if err := s.ApplyProxy(ctx, proxy, input, nil); err == nil || !strings.Contains(err.Error(), "反代原服务器地址须与已验证的 Emby 服务一致") {
+		t.Fatal("显式传入其他地址应拒绝", err)
+	}
+	input.URL = ""
+	for _, incomplete := range []EmbyConfig{
+		{URL: verified.URL, ServerID: verified.ServerID},
+		{URL: verified.URL, APIKey: verified.APIKey},
+		{ServerID: verified.ServerID, APIKey: verified.APIKey},
+	} {
+		s.emby.config = incomplete
+		if err := s.ApplyProxy(ctx, proxy, input, nil); err == nil || !strings.Contains(err.Error(), "请先配置并验证 Emby 服务") {
+			t.Fatal("缺少已验证的主服连接应拒绝启用", err)
+		}
+	}
+	input.Enabled = false
+	if err := s.ApplyProxy(ctx, proxy, input, nil); err != nil || proxy.Status().Listening {
+		t.Fatal("未填写地址时应允许关闭反代", err)
+	}
+}
+
 func memberFixture(t *testing.T) (*MemberPlaybackService, *memberTestRemote, string) {
 	t.Helper()
 	ctx := context.Background()

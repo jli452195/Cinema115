@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -94,6 +97,109 @@ func TestMemberSameServerMove(t *testing.T) {
 			}
 			if err := s.SetRegistrationLibraries(ctx, []string{"invalid"}); err == nil {
 				t.Fatal("允许保存无效模板")
+			}
+		})
+	}
+}
+
+func TestApplyProxyRecoversAfterAddressPortConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		listening, enable, explicitURL bool
+	}{
+		{"改用新端口", true, true, false},
+		{"原端口停用", true, false, false},
+		{"停用时改用新端口", false, true, true},
+		{"保留停用状态", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s, _, id, alt := bindingFixture(t)
+			_, err := s.BindEmbyAccount(ctx, id, alt, false, true)
+			bindingMust(t, err)
+			s.emby.secrets, err = NewSessionStore(t.TempDir()+"/emby.enc", "test")
+			bindingMust(t, err)
+			s.emby.db = s.db
+			proxy := foreignServerProxy(t, s)
+			// 在同一数字端口模拟主服信息查询，覆盖原监听启用和停用两种状态。
+			info := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/emby/System/Info" {
+					t.Error("仅换址时不应请求其他接口")
+					w.WriteHeader(404)
+					return
+				}
+				fmt.Fprint(w, `{"Id":"server"}`)
+			})
+			old := s.Settings()
+			config := EmbyProxyConfig{Enabled: tc.listening, URL: old.EmbyURL, Port: proxyFreePort(t)}
+			if tc.listening {
+				proxy.factory = func(EmbyProxyConfig) http.Handler { return info }
+			} else {
+				upstream := httptest.NewServer(info)
+				defer upstream.Close()
+				config.Port = upstream.Listener.Addr().(*net.TCPAddr).Port
+			}
+			bindingMust(t, s.ApplyProxy(ctx, proxy, config, nil))
+			target := fmt.Sprintf("http://127.0.0.1:%d", config.Port)
+			err = s.emby.SaveConnection(ctx, EmbyConfig{URL: target, APIKey: "new-test-key"})
+			if !errors.Is(err, ErrEmbyMemberAddressSync) || !strings.Contains(err.Error(), "反代端口") || s.emby.Config().URL != target {
+				t.Fatal("冲突时应保留已保存连接并提示修改端口", err)
+			}
+			check := func(address string, port int, enabled bool) {
+				t.Helper()
+				got := proxy.Status()
+				raw, err := s.db.EmbyProxyConfig(ctx)
+				bindingMust(t, err)
+				var stored EmbyProxyConfig
+				bindingMust(t, json.Unmarshal([]byte(raw), &stored))
+				if got.Listening != enabled || stored != got.Config || stored.Enabled != enabled || stored.Port != port || stored.URL != address {
+					t.Fatal("监听或持久化反代配置不一致")
+				}
+				settings, err := s.db.MemberPlaybackSettings(ctx)
+				bindingMust(t, err)
+				if settings.EmbyURL != address || s.Settings().EmbyURL != address || !reflect.DeepEqual(settings.LibraryIDs, old.LibraryIDs) {
+					t.Fatal("成员设置未同步或原注册模板已改变")
+				}
+				rows, err := s.db.MemberPlaybackRecords(ctx)
+				bindingMust(t, err)
+				if len(rows) != 1 || rows[0].EmbyURL != address || s.record(id).EmbyURL != address {
+					t.Fatal("成员档案地址未同步")
+				}
+				bindings, err := s.db.MemberEmbyBindings(ctx)
+				bindingMust(t, err)
+				if len(bindings) != 1 || bindings[0].EmbyURL != address || s.binding(embyProfileID("server", alt)).EmbyURL != address {
+					t.Fatal("关联账号地址未同步")
+				}
+			}
+			check(old.EmbyURL, config.Port, tc.listening)
+			fix := EmbyProxyConfig{Enabled: tc.enable, Port: config.Port}
+			if tc.enable {
+				fix.Port = proxyFreePort(t)
+			}
+			if tc.explicitURL {
+				fix.URL = target
+			}
+			fail := &proxyTestStore{Store: s.db, saveErr: errors.New("模拟保存失败")}
+			proxy.store = fail
+			if err := s.ApplyProxy(ctx, proxy, fix, nil); !errors.Is(err, fail.saveErr) {
+				t.Fatal("未命中修正配置的事务", err)
+			}
+			check(old.EmbyURL, config.Port, tc.listening)
+			fail.saveErr = nil
+			bindingMust(t, s.ApplyProxy(ctx, proxy, fix, nil))
+			check(target, fix.Port, tc.enable)
+			s.mu.RLock()
+			pending := s.needsEmbyAddressLocked("server", target)
+			s.mu.RUnlock()
+			if pending {
+				t.Fatal("修正后的配置仍有待迁移地址")
+			}
+			if !tc.enable {
+				fix.Enabled = true
+				if err := s.ApplyProxy(ctx, proxy, fix, nil); !errors.Is(err, errEmbyProxyLoop) {
+					t.Fatal("未换端口时不应允许重新启用", err)
+				}
 			}
 		})
 	}
@@ -278,6 +384,15 @@ func TestMemberForeignServerCleanupKeepsCurrentTemplate(t *testing.T) {
 }
 
 func TestEmbySaveMovesMemberAddressAndProxy(t *testing.T) {
+	testEmbyMoveMemberAddressAndProxy(t, false)
+}
+
+func TestEmbySaveConnectionMovesMemberAddressAndProxy(t *testing.T) {
+	testEmbyMoveMemberAddressAndProxy(t, true)
+}
+
+func testEmbyMoveMemberAddressAndProxy(t *testing.T, connectionOnly bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	f := newEmbyFixture(t)
@@ -309,7 +424,15 @@ func TestEmbySaveMovesMemberAddressAndProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := EmbyConfig{URL: next.server.URL, APIKey: "test-api-key", LibraryIDs: []string{"movies"}}
-	if err := f.service.Save(ctx, input); err != nil {
+	if connectionOnly {
+		if err := f.service.SaveConnection(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+		status, err := f.service.Status(ctx)
+		if err != nil || status.Status != "queued" || !reflect.DeepEqual(f.service.Config().LibraryIDs, before.LibraryIDs) {
+			t.Fatal("同服改址未保留同步范围并重新入队", status, err)
+		}
+	} else if err := f.service.Save(ctx, input); err != nil {
 		t.Fatal(err)
 	}
 	r.EmbyURL = input.URL

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId } from 'vue'
-import { IconChevronDown } from '@tabler/icons-vue'
+import { IconChevronDown, IconAdjustmentsHorizontal } from '@tabler/icons-vue'
 import { memberRequest } from '../types/memberPlayback'
 import SegmentedControl from './SegmentedControl.vue'
 
@@ -19,7 +19,7 @@ const dirty = computed(() => loaded.value && (policy.value.mode !== saved.value.
   (heartbeat.value && policy.value.silenceSeconds !== saved.value.silenceSeconds)))
 const busy = computed(() => reading.value || saving.value)
 const locked = computed(() => props.disabled || busy.value || !loaded.value || !!readError.value)
-const silenceId = useId(), silenceHelpId = useId()
+const rulesOpen = ref(false), rulesId = useId(), silenceHelpId = useId()
 
 async function refresh() {
   if (busy.value || dirty.value) return
@@ -45,6 +45,7 @@ async function save() {
   } finally { saving.value = false }
 }
 function restore() {
+  rulesOpen.value = false
   policy.value = { ...saved.value }
   saveError.value = ''; notice.value = ''
 }
@@ -53,48 +54,44 @@ onBeforeUnmount(() => lifecycle.abort())
 </script>
 
 <template>
-  <section class="proxy-card proxy-policy" aria-labelledby="proxy-device-title">
-    <form @submit.prevent="save">
-      <header class="proxy-policy-head">
-        <div>
-          <h2 id="proxy-device-title" class="proxy-card-title">全局播放设备策略</h2>
-          <p class="proxy-help">统一作用于主 Emby 与所有副 Emby，关联账号共用同一主成员设备主体。</p>
-        </div>
-        <SegmentedControl v-model="policy.mode" :options="modes" label="播放设备策略" appearance="soft" :disabled="locked" />
-      </header>
-      <p v-if="readError" role="alert" class="proxy-alert is-error">
-        {{ readError }} <button type="button" :disabled="disabled || busy" class="underline" @click="refresh">重试读取</button>
-      </p>
-      <template v-else-if="loaded">
-        <p v-if="!heartbeat" class="proxy-help">同一用户可在多个设备同时播放，各设备独立占用共享池逻辑名额。同服和跨服关联账号共用同一池分配。</p>
-        <template v-else>
-          <div class="proxy-heartbeat">
-            <div>
-              <label :for="silenceId" class="proxy-field-label">心跳静默时间</label>
-              <p :id="silenceHelpId" class="proxy-help">原设备持续上报时拒绝其他设备，静默超时后新设备成功授权才接替。默认 60 秒，可设为 30 至 180 秒。</p>
-            </div>
-            <div class="flex items-center gap-2">
-              <input :id="silenceId" v-model.number="policy.silenceSeconds" type="number" min="30" max="180" step="1" required
-                :disabled="locked" aria-label="心跳静默时间（秒）" :aria-describedby="silenceHelpId" class="proxy-input tabular-nums" />
-              <span class="proxy-help">秒</span>
-            </div>
+  <section class="proxy-policy" aria-labelledby="proxy-device-title">
+    <div class="proxy-strip">
+      <form @submit.prevent="save">
+        <h2 id="proxy-device-title"><IconAdjustmentsHorizontal :size="15" aria-hidden="true" />全局播放设备策略</h2>
+        <SegmentedControl v-model="policy.mode" :options="modes" label="播放设备策略" appearance="subtle" density="compact" :disabled="locked" @change="rulesOpen = false" />
+        <template v-if="loaded && !readError">
+          <div v-if="heartbeat" class="proxy-silence">
+            静默
+            <input v-model.number="policy.silenceSeconds" type="number" min="30" max="180" step="1" required
+              :disabled="locked" aria-label="心跳静默时间（秒）" :aria-describedby="silenceHelpId" class="proxy-input tabular-nums" />
+            秒后允许接替
+            <span :id="silenceHelpId" class="sr-only">默认 60 秒，可设为 30 至 180 秒。原设备持续上报时拒绝其他设备，静默超时后新设备成功授权才接替。</span>
+            <button type="button" class="proxy-quiet-button" :aria-controls="rulesId" :aria-expanded="rulesOpen" @click="rulesOpen = !rulesOpen">
+              {{ rulesOpen ? '收起规则' : '接替规则' }}<IconChevronDown :size="13" :class="{ 'rotate-180': rulesOpen }" aria-hidden="true" />
+            </button>
           </div>
-          <details class="proxy-details">
-            <summary class="proxy-summary">查看接替规则<IconChevronDown :size="16" class="proxy-chevron" aria-hidden="true" /></summary>
-            <p class="proxy-help">暂停仍上报时继续占位，同设备切集与预加载可复用。优先沿用原设备健康小号并借用原名额，正常停止后的名额也可继承。成功后事务转交，旧会话不再占用容量。跨 UID 时新小号仍需空位，失败保留原设备。缺少可信设备信息必须通过反代重新登录。切换策略不会主动停止已有播放，已签发直链不能撤回。逻辑名额不代表真实视频连接数。</p>
-          </details>
+          <p v-else class="proxy-help">各设备独立占位，关联账号共用同一池分配</p>
+          <div v-if="dirty" class="proxy-footer-actions">
+            <button type="button" :disabled="locked" class="proxy-refresh-button" @click="restore">还原</button>
+            <button type="submit" :disabled="locked" class="proxy-button">{{ saving ? '正在保存…' : '保存策略' }}</button>
+          </div>
+          <span v-else class="proxy-help ml-auto" role="status">{{ reading ? '读取中…' : '已同步' }}</span>
         </template>
-      </template>
-      <p v-if="saveError" role="alert" class="proxy-alert is-error">{{ saveError }}</p>
-      <footer class="proxy-policy-foot">
-        <p role="status" :class="dirty ? 'proxy-pending' : notice ? 'proxy-inline-success' : 'proxy-help'">
-          {{ dirty ? '待保存' : readError ? '读取失败' : reading ? '读取中…' : notice || '已同步' }}
+        <p v-if="readError" role="alert" class="proxy-error">
+          {{ readError }} <button type="button" :disabled="disabled || busy" class="underline" @click="refresh">重试读取</button>
         </p>
-        <div class="proxy-footer-actions">
-          <button v-if="dirty" type="button" :disabled="locked" class="proxy-secondary-button" @click="restore">还原修改</button>
-          <button type="submit" :disabled="locked || !dirty" class="proxy-button">{{ saving ? '正在保存…' : '保存设备策略' }}</button>
+      </form>
+      <div class="proxy-debug"><slot /></div>
+    </div>
+    <Transition name="proxy-rules">
+      <div v-show="heartbeat && rulesOpen" :id="rulesId" class="proxy-rule-drawer">
+        <div>
+          <p>统一作用于主 Emby 与所有副 Emby，关联账号共用同一主成员设备主体。原设备持续上报时拒绝其他设备，静默超时后新设备成功授权才接替。默认 60 秒，可设为 30 至 180 秒。</p>
+          <p>暂停仍上报时继续占位，同设备切集与预加载可复用。优先沿用原设备健康小号并借用原名额，正常停止后的名额也可继承。成功后事务转交，旧会话不再占用容量。跨 UID 时新小号仍需空位，失败保留原设备。缺少可信设备信息必须通过反代重新登录。切换策略不会主动停止已有播放，已签发直链不能撤回。逻辑名额不代表真实视频连接数。</p>
         </div>
-      </footer>
-    </form>
+      </div>
+    </Transition>
+    <p v-if="saveError" role="alert" class="proxy-alert is-error">{{ saveError }}</p>
+    <p v-else-if="notice && !dirty" role="status" class="proxy-alert proxy-inline-success">{{ notice }}</p>
   </section>
 </template>

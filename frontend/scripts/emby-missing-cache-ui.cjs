@@ -165,7 +165,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await page.locator('.library-option').last().waitFor()
     await page.locator('.library-option').filter({ hasText: '电影' }).locator('input').uncheck()
     await page.locator('.library-save-row').getByRole('button', { name: '保存同步范围' }).click()
-    await page.getByText('连接与范围已保存。首次配置或范围变更后会自动在后台同步。', { exact: true }).waitFor()
+    await page.getByText('同步范围已保存，后台将自动同步。', { exact: true }).waitFor()
     const beforeScopeReturn = listReads()
     await page.goBack(); await idle()
     assert.equal(listReads(), beforeScopeReturn + 1)

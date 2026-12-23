@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,15 @@ func newEmbyFixture(t *testing.T) *embyFixture {
 		}
 	}))
 	t.Cleanup(f.server.Close)
+	f.openService(t)
+	if err := f.service.Save(context.Background(), EmbyConfig{URL: f.server.URL, APIKey: "test-api-key", LibraryIDs: []string{"movies", "tv"}}); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *embyFixture) openService(t *testing.T) {
+	t.Helper()
 	f.path = filepath.Join(t.TempDir(), "cinema115.db")
 	var err error
 	f.db, err = storage.Open(context.Background(), f.path)
@@ -149,11 +159,188 @@ func newEmbyFixture(t *testing.T) *embyFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = f.service.Save(context.Background(), EmbyConfig{URL: f.server.URL, APIKey: "test-api-key", LibraryIDs: []string{"movies", "tv"}}); err != nil {
+}
+
+func TestEmbySaveConnectionWithoutLibraries(t *testing.T) {
+	ctx := context.Background()
+	f := &embyFixture{}
+	f.openService(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/emby/System/Info" || r.Header.Get("X-Emby-Token") != "test-api-key" {
+			t.Error("仅保存连接时应只查询服务器信息并使用请求头鉴权")
+			w.WriteHeader(403)
+			return
+		}
+		json.NewEncoder(w).Encode(emby.Server{ID: testEmbyServerID, Name: "测试主服"})
+	}))
+	defer server.Close()
+	s := f.service
+	if err := s.SaveConnection(ctx, EmbyConfig{URL: server.URL, APIKey: "test-api-key", LibraryIDs: []string{"ignored"}}); err != nil {
 		t.Fatal(err)
 	}
-	return f
+	c := s.snapshot()
+	if c.ServerID != testEmbyServerID || c.ServerName != "测试主服" || len(c.WebhookSecret) != 64 || len(c.LibraryIDs) != 0 {
+		t.Fatal("首次连接未正确记录身份、通知密钥或空同步范围")
+	}
+	if err := s.SaveConnection(ctx, EmbyConfig{URL: server.URL}); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := NewEmbyService(s.secrets, f.db)
+	if err != nil || restored.snapshot().WebhookSecret != c.WebhookSecret || restored.snapshot().APIKey != c.APIKey {
+		t.Fatal("同址复用凭据后加密配置未保留", err)
+	}
+	if err := s.StartSync(ctx); err == nil || !strings.Contains(err.Error(), "选择媒体库") {
+		t.Fatal("未选库时应拒绝手动同步", err)
+	}
+	if status, err := s.Status(ctx); err != nil || !status.Connected || status.Status != "idle" || status.Active != "" {
+		t.Fatal("首次收到通知前也应显示主服已连接且未同步", status, err)
+	}
+	for _, event := range []string{"system.webhooktest", "system.notificationtest", "library.new", "library.updated", "library.deleted"} {
+		want := 202
+		if strings.HasPrefix(event, "system.") {
+			want = 200
+		}
+		data := []byte(fmt.Sprintf(`{"Event":%q,"Server":{"Id":%q},"Item":{"Id":"movie-a"}}`, event, c.ServerID))
+		if code, err := s.Webhook(ctx, c.WebhookSecret, data); err != nil || code != want {
+			t.Fatal(event, code, err)
+		}
+		status, err := s.Status(ctx)
+		if err != nil || !status.Connected || !status.Configured || status.WebhookEvent != event || status.WebhookAt == "" || status.WebhookError != "" ||
+			status.Status != "idle" || status.Active != "" || status.NextSyncAt != "" || status.UpdatesStatus != "waiting" {
+			t.Fatal("未选库时通知或状态异常", status, err)
+		}
+	}
+	scope := embyScope(c)
+	state, err := f.db.EmbyState(ctx, scope)
+	if err != nil || state.Status != "idle" || state.Active != "" {
+		t.Fatal("未选库时不应有同步任务", state, err)
+	}
+	if queued, err := s.queueDueSync(ctx, c, state, time.Now()); err != nil || queued {
+		t.Fatal("未选库时不应自动初始化索引", err)
+	}
+	if pending, failed, _, err := f.db.EmbyEventStats(ctx, scope); err != nil || pending != 0 || failed != 0 {
+		t.Fatal("未选库时媒体事件不应积压", pending, failed, err)
+	}
+	if match := f.match(t, "movie", "100"); match.State != "unknown" || len(match.Items) != 0 {
+		t.Fatal("无同步范围时应返回未知", match)
+	}
+	if page, err := s.Versions(ctx, "movie", "100", EmbyVersionQuery{}); err != nil || page.Total != 0 || len(page.Versions) != 0 {
+		t.Fatal("无同步范围时版本应为空", page, err)
+	}
 }
+
+func TestEmbySaveConnectionSwitchServer(t *testing.T) {
+	ctx := context.Background()
+	f := newEmbyFixture(t)
+	f.sync(t)
+	s := f.service
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(emby.Server{ID: "other", Name: "新主服"})
+	}))
+	defer server.Close()
+	if err := s.SaveWebhookBaseURL(ctx, "https://cinema.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMediaRefreshConfig(ctx, true, "/source => /media"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveDeepDeleteConfig(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSyncSettings(ctx, EmbySyncSettings{Enabled: false, IntervalDays: 14, Time: "04:00"}); err != nil {
+		t.Fatal(err)
+	}
+	old := s.Config()
+	if err := s.SaveConnection(ctx, EmbyConfig{URL: server.URL}); err == nil || !strings.Contains(err.Error(), "重新填写") {
+		t.Fatal("换址不得复用已保存的凭据", err)
+	}
+	input := EmbyConfig{URL: server.URL, APIKey: "new-test-key"}
+	s.secondaries.Store(&SecondaryEmbyService{servers: map[string]*secondaryInstance{
+		"secondary": {SecondaryEmby: model.SecondaryEmby{ServerID: "other"}},
+	}})
+	if err := s.SaveConnection(ctx, input); err == nil || !strings.Contains(err.Error(), "已配置为副 Emby") || s.Config().URL != old.URL {
+		t.Fatal("未拦截主副服冲突", err)
+	}
+	s.secondaries.Store(nil)
+	if err := f.db.Subscribe(ctx, "alice", model.Follow{Kind: "tv", TMDBID: 100, Title: "剧集"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.db.DueFollowChecks(ctx, time.Now().Unix())
+	if err != nil || len(before) != 1 {
+		t.Fatal(before, err)
+	}
+	if err := s.SaveConnection(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	after, err := f.db.DueFollowChecks(ctx, time.Now().Unix())
+	if err != nil || len(after) != 1 || after[0].Version <= before[0].Version {
+		t.Fatal("切换主服后未安排追更复核", after, err)
+	}
+	got := s.Config()
+	if got.ServerID != "other" || len(got.LibraryIDs) != 0 || got.WebhookPath != old.WebhookPath || got.WebhookBaseURL != old.WebhookBaseURL ||
+		!got.DeepDeleteEnabled || !got.RefreshAfterOrganize || got.RefreshPathMappings != old.RefreshPathMappings || got.SyncSettings != old.SyncSettings {
+		t.Fatal("切换主服未清空同步范围或覆盖了其他配置")
+	}
+	state, err := f.db.EmbyState(ctx, embyScope(s.snapshot()))
+	if err != nil || state.Status != "idle" || state.Active != "" || f.match(t, "movie", "100").State != "unknown" {
+		t.Fatal("异服不应自动同步或复用旧索引", state, err)
+	}
+}
+
+func TestEmbySaveConnectionRotateKeyKeepsIndex(t *testing.T) {
+	ctx := context.Background()
+	f := newEmbyFixture(t)
+	f.sync(t)
+	s := f.service
+	before := s.snapshot()
+	s.config.APIKey = "expired"
+	if err := s.SaveConnection(ctx, EmbyConfig{URL: before.URL, APIKey: before.APIKey}); err != nil {
+		t.Fatal(err)
+	}
+	got := s.snapshot()
+	if got.APIKey != before.APIKey || got.WebhookSecret != before.WebhookSecret || embyScope(got) != embyScope(before) {
+		t.Fatal("同址轮换密钥不应改变通知密钥或同步范围")
+	}
+	if status, err := s.Status(ctx); err != nil || status.Status == "queued" || status.Active == "" || !status.Connected {
+		t.Fatal("同址轮换密钥应复用已发布的索引", status, err)
+	}
+}
+
+func TestEmbySaveConnectionRetriesMemberAddressSync(t *testing.T) {
+	ctx := context.Background()
+	f := newEmbyFixture(t)
+	s := f.service
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(emby.Server{ID: testEmbyServerID, Name: "迁址主服"})
+	}))
+	defer target.Close()
+	attempts := 0
+	s.SetMemberAddressSync(func(_ context.Context, serverID, address string) error {
+		attempts++
+		if serverID != testEmbyServerID || address != target.URL {
+			t.Fatalf("迁址收到错误目标 %q %q", serverID, address)
+		}
+		if attempts == 1 {
+			return errors.New("模拟迁址暂时失败")
+		}
+		return nil
+	})
+	err := s.SaveConnection(ctx, EmbyConfig{URL: target.URL, APIKey: "test-api-key"})
+	if !errors.Is(err, ErrEmbyMemberAddressSync) || !strings.Contains(err.Error(), "Emby 配置已保存，但成员地址未同步") {
+		t.Fatal("迁址失败未包含可识别哨兵和已保存提示", err)
+	}
+	saved := s.snapshot()
+	if saved.URL != target.URL || saved.APIKey != "test-api-key" || len(saved.LibraryIDs) != 2 {
+		t.Fatal("迁址失败时连接或同服同步范围未保存")
+	}
+	if err := s.SaveConnection(ctx, EmbyConfig{URL: target.URL}); err != nil {
+		t.Fatal("重试应复用已保存密钥并重新迁址", err)
+	}
+	if attempts != 2 || s.snapshot().URL != target.URL {
+		t.Fatal("重试没有再次调用成员迁址", attempts)
+	}
+}
+
 func (f *embyFixture) sync(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()

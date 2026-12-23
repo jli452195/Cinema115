@@ -196,14 +196,16 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
 
     await page.setViewportSize({ width: 390, height: 844 })
     const beforeDrawer = currentPath()
-    await page.locator('.workbench-header .brand-link').click()
+    const launcher = page.getByRole('button', { name: '打开功能导航', exact: true })
+    await launcher.click()
     await page.getByRole('dialog', { name: '功能导航', exact: true }).waitFor()
     assert.equal(currentPath(), beforeDrawer)
     await page.keyboard.press('Escape')
     await page.getByRole('dialog', { name: '功能导航', exact: true }).waitFor({ state: 'detached' })
     assert.equal(await page.evaluate(() => document.body.style.overflow), '')
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
-    passed.push('手机 Logo 保持打开侧栏，关闭后恢复页面滚动且无横向溢出')
+    assert(await launcher.evaluate(el => document.activeElement === el))
+    passed.push('手机底栏打开功能导航，关闭后恢复焦点与页面滚动且无横向溢出')
 
     assert.deepEqual(mutations, [])
     assert.deepEqual(errors, [])

@@ -10,10 +10,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     page.on('pageerror', e => errors.push(e.message))
     // 只为实际发出的模拟错误响应登记一次，按地址和状态码逐条消耗。
     const expectedFailures = new Map()
-    function fail(route, status, error) {
+    function fail(route, status, error, extra = {}) {
       const key = status + ' ' + route.request().url()
       expectedFailures.set(key, (expectedFailures.get(key) ?? 0) + 1)
-      return route.fulfill({ status, json: { error } })
+      return route.fulfill({ status, json: { error, ...extra } })
     }
     page.on('console', message => {
       const status = message.text().match(/^Failed to load resource: .*status of (\d{3})\b/)?.[1]
@@ -27,10 +27,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       if (message.type() === 'error' || message.text().includes('[Vue warn]')) errors.push(message.text())
     })
     page.on('dialog', d => d.type() === 'confirm' ? d.dismiss() : d.accept())
-    let proxy = { enabled: true, debug: false, port: 8097, url: 'http://emby:8096', accountId: 'main', directLinkCacheMinutes: 9 }
+    let debug = false, failDebug = false, holdDebug
+    let proxy = { enabled: true, port: 8097, url: 'http://emby:8096', accountId: 'main', directLinkCacheMinutes: 9 }
+    let connection = { configured: true, url: proxy.url, serverId: 'current-server', serverName: '家庭媒体库', libraryIds: [] }
+    let failConfig = false, failConnection = false, partialConnection = false, occupiedPort
     const savedPublicUrl = 'https://emby.example.com', savedLibraryIds = ['movies']
     const playbackSettings = { allowDownload: false, publicUrl: savedPublicUrl, libraryIds: [...savedLibraryIds] }
-    let configured = true, holdArchive, runtimeError = '', failSecondaryRead = false
+    let configured = true, holdArchive, runtimeError = '', stopped = false, failSecondaryRead = false
     let secondaries = [], holdPrimary, holdSecondary
     let policy = { mode: 'heartbeat_takeover', silenceSeconds: 60 }
     let failProxyRead = false, failAccountRead = false, failProxyWrite = false
@@ -47,7 +50,25 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       const req = route.request(), p = new URL(req.url()).pathname; let data = {}, status = 200
       if (req.method() !== 'GET') writes.push({ p, body: req.postDataJSON() })
       if (p === '/api/auth/me') data = { user: { id: 'admin', username: 'admin', role: 'admin' } }
-      else if (p === foreignPath && req.method() === 'GET') {
+      else if (p === '/api/admin/emby/config' && req.method() === 'GET') {
+        if (failConfig) return fail(route, 500, '模拟连接读取失败')
+        data = connection
+      } else if (p === '/api/admin/emby/test') {
+        data = { server: { Id: 'current-server', ServerName: '家庭媒体库', Version: '4.9' }, libraries: [] }
+      } else if (p === '/api/admin/emby/connection') {
+        if (partialConnection || (occupiedPort && occupiedPort === proxy.port)) {
+          partialConnection = false
+          connection = { ...connection, configured: true, url: req.postDataJSON().url }
+          current.currentUrl = connection.url
+          return fail(route, 400, occupiedPort ? '原监听端口已被占用' : '模拟成员地址同步失败', { connectionSaved: true, config: connection })
+        }
+        if (failConnection) return fail(route, 400, '模拟密钥无效')
+        const { url } = req.postDataJSON()
+        if (connection.configured && url !== connection.url) hasForeign = true
+        connection = { ...connection, configured: true, url, serverName: hasForeign ? '新主服' : '家庭媒体库', libraryIds: [] }
+        current.currentUrl = url
+        data = connection
+      } else if (p === foreignPath && req.method() === 'GET') {
         summaryReads++
         if (summaryReads === 1) return fail(route, 503, '模拟摘要暂不可用')
         data = summary()
@@ -78,11 +99,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         memberRequests.push({ p, method: req.method() })
         status = 404
         data = { error: '下载设置应通过反代接口加载和保存' }
+      } else if (p === '/api/admin/emby/proxy/debug') {
+        if (holdDebug) await holdDebug
+        if (failDebug) return fail(route, 500, '模拟调试切换失败')
+        debug = req.postDataJSON().debug
+        data = { config: { ...proxy, debug }, listening: proxy.enabled, allowDownload: playbackSettings.allowDownload }
       } else if (p.endsWith('/proxy')) {
         if (req.method() === 'POST') {
           const { allowDownload, ...draft } = req.postDataJSON()
           if (draft.enabled && hasForeign) return fail(route, 400, '已有个人账号属于另一 Emby 服务，不能直接更换服务')
           if (failProxyWrite) return fail(route, 500, '模拟反代配置保存失败')
+          if (occupiedPort && occupiedPort === draft.port) return fail(route, 400, '原监听端口已被占用')
+          runtimeError = ''
+          stopped = false
           proxy = draft
           if (typeof allowDownload === 'boolean') playbackSettings.allowDownload = allowDownload
         } else {
@@ -90,54 +119,63 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
           if (holdPrimary) await holdPrimary
           if (failProxyRead) return fail(route, 500, '模拟反代读取失败')
         }
-        if (status === 200) data = { config: proxy, listening: proxy.enabled && !runtimeError, error: runtimeError, allowDownload: playbackSettings.allowDownload }
+        if (status === 200) data = { config: { ...proxy, debug }, listening: proxy.enabled && !runtimeError && !stopped, error: runtimeError, allowDownload: playbackSettings.allowDownload }
       }
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) })
     })
     const base = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
     await page.goto(base + '/emby/proxy')
     const proxyStatus = page.getByRole('article', { name: '主 Emby', exact: true })
-    const configure = proxyStatus.getByRole('button', { name: '配置', exact: true })
-    const proxySettings = page.getByRole('dialog', { name: '配置主 Emby 302' })
     const refresh = page.getByRole('button', { name: '刷新状态', exact: true })
+    const add = page.getByRole('button', { name: '添加副 Emby', exact: true })
     const waitIdle = () => refresh.and(page.locator(':enabled')).waitFor()
-    const discard = async () => {
-      await page.keyboard.press('Escape')
-      await proxySettings.getByText('有未保存的主 Emby 反代设置，是否放弃修改？').waitFor()
-      await proxySettings.getByRole('button', { name: '放弃并关闭' }).click()
-      await proxySettings.waitFor({ state: 'detached' })
-      assert(await configure.evaluate(el => document.activeElement === el))
-    }
-    const saveProxy = proxySettings.getByRole('button', { name: '保存主反代配置', exact: true }), port = page.getByLabel('反代监听端口', { exact: false })
-    const downloadSwitch = proxySettings.getByRole('switch', { name: '允许下载原文件', exact: true })
+    const saveProxy = proxyStatus.getByRole('button', { name: '保存', exact: true }), port = page.locator('#proxy-port')
+    const applyProxy = proxyStatus.getByRole('button', { name: '重新应用', exact: true })
+    const enabledSwitch = proxyStatus.getByRole('switch', { name: '启用 302 并接管播放' })
+    const noPending = () => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))
+    const discard = () => proxyStatus.getByRole('button', { name: '还原', exact: true }).click()
+    const downloadSwitch = proxyStatus.getByRole('switch', { name: '允许下载原文件', exact: true })
     const runtimeStatus = page.locator('#proxy-runtime-status')
-    await configure.click()
-    await saveProxy.waitFor()
-    await page.getByText('监听中', { exact: true }).and(runtimeStatus).waitFor()
+    const key = page.locator('#proxy-api-key'), urlField = page.locator('#proxy-url')
+    const test = proxyStatus.getByRole('button', { name: '测试', exact: true })
+    const logSwitch = page.getByRole('switch', { name: '反代调试日志' })
+    await proxyStatus.getByText('家庭媒体库').waitFor()
+    await waitIdle()
+    assert(await saveProxy.isDisabled())
+    assert.equal(await logSwitch.count(), 1)
+    assert.equal(await key.getAttribute('placeholder'), '已保存，留空保留原密钥')
+    assert.equal(await key.getAttribute('type'), 'password')
+    assert.equal(await key.getAttribute('autocomplete'), 'new-password')
+    assert.equal(await proxyStatus.locator('input[type=url]').count(), 1)
+    await test.click()
+    const connected = proxyStatus.getByText('连接成功，家庭媒体库（服务 ID current-server）')
+    await connected.waitFor()
+    assert.deepEqual(writes.shift(), { p: '/api/admin/emby/test', body: { url: proxy.url, apiKey: '' } })
+    await key.fill('temporary')
+    assert.equal(await connected.count(), 0)
+    await key.fill('')
+    await runtimeStatus.filter({ hasText: '监听 :' }).waitFor()
     assert.equal(await downloadSwitch.isChecked(), false)
     assert.equal(await page.getByText('部署与工具', { exact: false }).count(), 0)
     assert.equal(await page.getByRole('heading', { name: '访问设置', exact: true }).count(), 0)
     assert.equal(await page.getByLabel('提供给用户的 Emby 连接地址', { exact: false }).count(), 0)
-    assert.equal(await proxySettings.getByRole('button', { name: '保存下载设置', exact: true }).count(), 0)
-    const switchLabels = await proxySettings.getByRole('switch').evaluateAll(switches => switches.map(toggle => toggle.getAttribute('aria-label')))
+    assert.equal(await proxyStatus.getByRole('button', { name: '保存下载设置', exact: true }).count(), 0)
+    const switchLabels = await proxyStatus.getByRole('switch').evaluateAll(switches => switches.map(toggle => toggle.getAttribute('aria-label')))
     assert.deepEqual(switchLabels.slice(0, 2), ['启用 302 并接管播放', '允许下载原文件'])
     const savedProxy = { ...proxy }
     await port.fill('8098')
     await downloadSwitch.press('Space')
-    await proxySettings.getByRole('button', { name: '取消', exact: true }).click()
-    assert.equal(await page.locator('dialog[open]').count(), 1)
-    await proxySettings.getByRole('button', { name: '继续编辑' }).click()
+    assert.equal(await page.locator('dialog[open]').count(), 0)
     assert(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))))
     await page.evaluate(async () => { await document.querySelector('#app').__vue_app__.config.globalProperties.$router.push('/emby') })
     assert.equal(new URL(page.url()).pathname, '/emby/proxy')
-    await proxySettings.getByRole('button', { name: '关闭主 Emby 设置' }).click()
-    await page.keyboard.press('Escape')
+    await refresh.click(); await waitIdle()
     assert.equal(await port.inputValue(), '8098')
     assert.equal(await downloadSwitch.isChecked(), true)
     await page.locator('.proxy-server').getByText(':8097', { exact: true }).waitFor()
     failProxyWrite = true
     await saveProxy.click()
-    await proxySettings.getByRole('alert').filter({ hasText: '模拟反代配置保存失败' }).waitFor()
+    await proxyStatus.getByRole('alert').filter({ hasText: '模拟反代配置保存失败' }).waitFor()
     const combinedWrite = { p: '/api/admin/emby/proxy', body: { ...savedProxy, port: 8098, allowDownload: true } }
     assert.deepEqual(writes, [combinedWrite])
     assert.equal(await port.inputValue(), '8098')
@@ -145,8 +183,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert.deepEqual(proxy, savedProxy)
     assert.deepEqual(playbackSettings, { allowDownload: false, publicUrl: savedPublicUrl, libraryIds: savedLibraryIds })
     failProxyWrite = false
-    await saveProxy.click(); await page.getByText('主 Emby 反代配置已保存。', { exact: true }).waitFor()
-    await configure.click()
+    await saveProxy.click(); await page.getByText('主 Emby 配置已保存。', { exact: true }).waitFor()
     assert.deepEqual(writes, [combinedWrite, combinedWrite])
     assert.deepEqual(playbackSettings, { allowDownload: true, publicUrl: savedPublicUrl, libraryIds: savedLibraryIds })
     assert.deepEqual(proxy, { ...savedProxy, port: 8098 })
@@ -157,7 +194,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await port.fill('8098')
     await page.getByRole('switch', { name: '启用 302 并接管播放', exact: true }).press('Space')
     await page.getByText('待保存后停止入口', { exact: true }).waitFor()
-    assert.equal(await runtimeStatus.innerText(), '监听中')
+    assert.equal(await runtimeStatus.textContent(), '监听 :8098')
     await page.getByRole('switch', { name: '启用 302 并接管播放', exact: true }).press('Space')
     const upstream = page.getByLabel('Emby 原服务器地址', { exact: false })
     await upstream.fill(''); await saveProxy.click()
@@ -165,34 +202,46 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await upstream.fill('http://emby:8096')
     await port.fill('8100')
     await downloadSwitch.press('Space')
-    await proxySettings.getByRole('button', { name: '还原修改', exact: true }).click()
+    await proxyStatus.getByRole('button', { name: '还原', exact: true }).click()
     assert.equal(await port.inputValue(), '8098')
     assert.equal(await downloadSwitch.isChecked(), true)
-    assert.equal(await proxySettings.getByRole('button', { name: '还原修改', exact: true }).count(), 0)
+    assert.equal(await proxyStatus.getByRole('button', { name: '还原', exact: true }).count(), 0)
     assert.equal(writes.length, before)
-    const advancedSummary = page.locator('.proxy-advanced > summary')
-    await advancedSummary.hover()
-    assert.equal(await advancedSummary.evaluate(el => {
-      const summary = getComputedStyle(el), details = getComputedStyle(el.parentElement)
-      return Number.parseFloat(summary.borderTopLeftRadius) > 0 && summary.borderRadius === details.borderRadius
-    }), true, 'advanced hover surface must match the disclosure radius')
-    await advancedSummary.click()
-    const cacheMinutes = page.getByLabel('直链缓存时间（分钟）', { exact: false })
+    const cacheMinutes = page.locator('#proxy-cache-minutes')
     assert.equal(await page.getByLabel('Emby 中对应 STRM 根目录的路径', { exact: false }).count(), 0)
     await cacheMinutes.fill('31')
-    await advancedSummary.click()
     await saveProxy.click()
-    assert.equal(await page.locator('.proxy-advanced').evaluate(el => el.open), true, 'invalid advanced fields must be revealed')
+    assert.equal(await cacheMinutes.evaluate(el => el.validity.rangeOverflow), true)
     assert.equal(writes.length, before)
     await cacheMinutes.fill('0')
-    await proxySettings.getByRole('switch', { name: '反代调试日志' }).press('Space')
-    await saveProxy.click()
-    await proxyStatus.getByText('已关闭 · 调试日志').waitFor()
-    assert.deepEqual(writes.at(-1).body, { ...savedProxy, port: 8098, debug: true, directLinkCacheMinutes: 0 })
+    // 调试日志立即生效，后续保存反代时不覆盖全局开关。
+    let finishDebug
+    holdDebug = new Promise(resolve => { finishDebug = resolve })
+    await logSwitch.press('Space')
+    assert(await logSwitch.isDisabled())
+    assert(await saveProxy.isDisabled())
+    finishDebug()
+    const debugHint = '新请求详情仅存内存（非 DEBUG 摘要写入日志文件），隐藏敏感头，主/副 Emby 共用。'
+    await page.getByRole('status').filter({ hasText: '已开启全站反代调试日志。' + debugHint }).waitFor()
+    assert.equal(await page.locator('.proxy-debug [title]').getAttribute('title'), debugHint)
+    assert(await logSwitch.isChecked())
+    assert.equal(await cacheMinutes.inputValue(), '0')
+    assert.deepEqual(writes.slice(before), [{ p: '/api/admin/emby/proxy/debug', body: { debug: true } }])
+    failDebug = true
+    await page.locator('.proxy-debug .setting-switch').click()
+    await page.getByRole('alert').filter({ hasText: '模拟调试切换失败' }).waitFor()
+    assert(await logSwitch.isChecked())
+    assert.deepEqual(writes.at(-1), { p: '/api/admin/emby/proxy/debug', body: { debug: false } })
+    failDebug = false
+    await saveProxy.click(); await waitIdle()
+    assert.deepEqual(writes.at(-1).body, { ...savedProxy, port: 8098, directLinkCacheMinutes: 0 })
+    assert(await logSwitch.isChecked())
     assert.equal(playbackSettings.allowDownload, true)
-    await configure.click()
-    await port.fill('8100')
-    await discard()
+    await page.locator('.proxy-debug .setting-switch').click()
+    await page.getByRole('status').filter({ hasText: '已关闭全站反代调试日志' }).waitFor()
+    assert.equal(await logSwitch.isChecked(), false)
+    await port.fill('8100'); await discard()
+
     await page.mouse.move(0, 0)
     // 检查不同尺寸和主题下的标题和横向溢出。
     fs.mkdirSync(path.join(__dirname, '../test-results'), { recursive: true })
@@ -203,24 +252,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
         await page.evaluate(() => window.scrollTo(0, 0))
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, theme + width)
         const title = page.locator(width < 640 ? '.workbench-header .mobile-centered-title' : '.management-heading h1')
-        assert.equal(await title.innerText(), 'Emby 302 与媒体访问')
+        assert.equal(await title.innerText(), 'Emby 助手')
         assert.ok(await title.evaluate(el => el.getBoundingClientRect().width) > 1)
         const proxyCards = await page.locator('.proxy-server-grid > *').evaluateAll(cards => cards.map(card => card.getBoundingClientRect().toJSON()))
-        assert.equal(proxyCards.length, 2)
-        const [main, add] = proxyCards
-        if (width >= 720) {
-          assert.equal(main.y, add.y)
-          assert.equal(main.height, add.height)
-          assert(Math.abs(main.width - add.width) <= 1)
-        } else assert(add.y >= main.bottom)
-        await configure.click()
-        await advancedSummary.click()
-        const fits = await proxySettings.evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector('.proxy-dialog-body').scrollWidth <= el.clientWidth
-          && el.querySelector('footer').getBoundingClientRect().bottom <= innerHeight && getComputedStyle(el).borderRadius === '22px')
-        assert(fits, '主服配置布局 ' + width)
-        if ([1440, 375].includes(width)) await page.screenshot({ path: path.join(__dirname, '../test-results/proxy-editor-' + theme + '-' + width + '.png') })
-        await page.keyboard.press('Escape')
-        await proxySettings.waitFor({ state: 'detached' })
+        assert.equal(proxyCards.length, 1)
+        assert(proxyCards[0].width <= 560)
+        assert(await page.locator('.proxy-card,.proxy-fields,.proxy-policy,.proxy-strip').evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)), '内联配置布局 ' + width)
         await page.screenshot({ path: path.join(__dirname, '../test-results/proxy-page-' + theme + '-' + width + '.png'), fullPage: true })
       }
     }
@@ -229,40 +266,34 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       proxyPort: 9098, url: 'http://family:8096', proxyEnabled: true, listening: true, hasApiKey: true,
       allowDownload: false, defaultSource: 'primary', bindingCount: 0 }]
     const secondary = page.getByRole('article', { name: '家庭影院', exact: true })
-    const editSecondary = secondary.getByRole('button', { name: '配置', exact: true })
-    const saveSecondary = page.getByRole('button', { name: '保存副 Emby' })
-    async function discardSecondary() {
-      await page.keyboard.press('Escape')
-      await page.getByRole('button', { name: '放弃并关闭' }).click()
-      await saveSecondary.waitFor({ state: 'detached' })
-    }
+    const editSecondary = secondary.getByLabel('监听端口')
+    const saveSecondary = secondary.getByRole('button', { name: '保存', exact: true })
+    const discardSecondary = () => secondary.getByRole('button', { name: '还原', exact: true }).click()
     let release
     holdPrimary = new Promise(resolve => { release = resolve })
     await refresh.click()
     await secondary.getByText(':9098').waitFor()
-    assert(await configure.isDisabled())
+    assert(await test.isDisabled())
     assert(await refresh.isDisabled())
-    await editSecondary.click()
-    await port.fill('8098')
+    await editSecondary.fill('8098')
     assert(await saveSecondary.isEnabled())
     release()
     holdPrimary = undefined
     await page.getByRole('alert').filter({ hasText: '已由主 302' }).waitFor()
     assert(await saveSecondary.isDisabled())
-    assert.equal(await port.inputValue(), '8098')
+    assert.equal(await editSecondary.inputValue(), '8098')
     await discardSecondary()
     await waitIdle()
     holdSecondary = new Promise(resolve => { release = resolve })
     await refresh.click()
-    await configure.and(page.locator(':enabled')).waitFor()
+    await test.and(page.locator(':enabled')).waitFor()
     assert(await editSecondary.isDisabled())
     assert(await refresh.isDisabled())
-    await configure.click()
     await port.fill('9098')
     assert(await saveProxy.isEnabled())
     release()
     holdSecondary = undefined
-    await proxySettings.getByRole('alert').filter({ hasText: '已由副 Emby' }).waitFor()
+    await proxyStatus.getByRole('alert').filter({ hasText: '已由副 Emby' }).waitFor()
     assert(await saveProxy.isDisabled())
     assert.equal(await port.inputValue(), '9098')
     await discard()
@@ -271,11 +302,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     // 主服刷新失败时，不以默认端口或陈旧端口阻止副服提交。
     failProxyRead = true
     await refresh.click(); await waitIdle()
-    await proxyStatus.getByText(':8098').waitFor()
-    assert(await configure.isDisabled())
-    await editSecondary.click()
+    await runtimeStatus.filter({ hasText: '状态未读取' }).waitFor()
+    assert(await test.isDisabled())
     for (const value of ['8097', '8098']) {
-      await port.fill(value)
+      await editSecondary.fill(value)
       assert(await saveSecondary.isEnabled())
     }
     await discardSecondary()
@@ -285,8 +315,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     delete proxy.port
     await refresh.click(); await waitIdle()
     await page.getByRole('alert').filter({ hasText: '未返回有效的主 Emby 监听端口' }).waitFor()
-    await editSecondary.click()
-    await port.fill('8097')
+    await editSecondary.fill('8097')
     assert(await saveSecondary.isEnabled())
     await discardSecondary()
     proxy.port = savedPort
@@ -296,17 +325,30 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await proxyStatus.getByRole('alert').filter({ hasText: runtimeError }).waitFor()
     await runtimeStatus.filter({ hasText: '运行异常' }).waitFor()
     await proxyStatus.getByText('配置已启用，当前未监听。').waitFor()
-    await proxyStatus.getByText('未监听（8098）').waitFor()
     const secondaryError = page.getByRole('alert').filter({ hasText: '模拟副服读取失败' })
-    assert(await page.locator('.proxy-add-card').isDisabled())
+    assert(await add.isDisabled())
     assert(await editSecondary.isDisabled())
-    await configure.click()
     await port.fill('9098')
     assert(await saveProxy.isEnabled())
     await discard()
     failSecondaryRead = false
     await secondaryError.getByRole('button', { name: '重试读取' }).click()
-    await page.locator('.proxy-add-card:enabled').waitFor()
+    await add.and(page.locator(':enabled')).waitFor()
+    // 运行错误本身不会触发离页拦截，允许直接恢复监听。
+    assert(await noPending())
+    const beforeApply = writes.length
+    await applyProxy.click(); await waitIdle()
+    await runtimeStatus.filter({ hasText: '监听 :8098' }).waitFor()
+    assert.deepEqual(writes.slice(beforeApply), [{ p: '/api/admin/emby/proxy', body: { ...savedProxy, port: 8098, directLinkCacheMinutes: 0 } }])
+    assert(await noPending())
+    stopped = true
+    await refresh.click(); await waitIdle()
+    await runtimeStatus.filter({ hasText: '已停止' }).waitFor()
+    assert(await noPending())
+    await applyProxy.click(); await waitIdle()
+    await runtimeStatus.filter({ hasText: '监听 :8098' }).waitFor()
+    assert.equal(writes.length, beforeApply + 2)
+    assert.deepEqual(writes.at(-1), writes.at(-2))
     secondaries = []
     runtimeError = ''
     configured = false
@@ -317,16 +359,15 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     failAccountRead = true
     await page.reload(); await page.getByText('网盘状态读取失败：模拟账号读取失败', { exact: false }).waitFor()
     await waitIdle()
-    assert.equal(await configure.isDisabled(), false, 'account read failure must not block proxy controls')
+    assert.equal(await test.isDisabled(), false, 'account read failure must not block proxy controls')
     failProxyRead = true; failAccountRead = false
     await page.reload(); await page.getByText('模拟反代读取失败', { exact: false }).waitFor()
-    assert.equal(await configure.isDisabled(), true)
+    await runtimeStatus.filter({ hasText: '状态未读取' }).waitFor()
+    assert(await logSwitch.isDisabled())
     failProxyRead = false; await page.getByRole('button', { name: '重试读取', exact: true }).click()
-    await page.getByText('监听中', { exact: true }).and(runtimeStatus).waitFor()
-    await configure.click()
-    assert.equal(await saveProxy.isDisabled(), false)
+    await runtimeStatus.filter({ hasText: '监听 :' }).waitFor()
+    assert.equal(await saveProxy.isDisabled(), true)
     assert.equal(await downloadSwitch.isChecked(), true)
-    await page.keyboard.press('Escape')
     assert.deepEqual(memberRequests, [])
     assert(summaryReads > 0)
     assert.equal(await page.getByText('模拟摘要暂不可用').count(), 0)
@@ -365,7 +406,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       await confirm.click()
       if (!userPage) {
         await warning.getByText('正在清理…').waitFor()
-        for (const control of [configure, refresh, page.locator('.proxy-add-card'), page.getByRole('button', { name: '多设备并行' })]) assert(await control.isDisabled())
+        for (const control of [test, refresh, add, logSwitch, page.getByRole('button', { name: '多设备并行' })]) assert(await control.isDisabled())
         finish()
         holdArchive = undefined
       }
@@ -374,16 +415,205 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       assert.equal(archiveCalls().length, before + 1)
       assert.deepEqual(archiveCalls().at(-1).body, { confirmServerId: current.currentServerId })
     }
+    // 连接配置读取失败只锁定主服编辑，重试不重读反代。
+    failConfig = true
+    await refresh.click(); await waitIdle()
+    const configError = page.getByRole('alert').filter({ hasText: '模拟连接读取失败' })
+    await configError.waitFor()
+    assert(await test.isDisabled())
+    assert(await add.isEnabled())
+    const readsBeforeRetry = proxyReads
+    failConfig = false
+    await configError.getByRole('button', { name: '重试读取' }).click()
+    await waitIdle()
+    assert.equal(proxyReads, readsBeforeRetry)
+    // 其他窗口停用主服并更改下载权限和端口，刷新时只保留本地缓存草稿。
+    await cacheMinutes.fill('5')
+    proxy = { ...proxy, enabled: false, port: 8123 }
+    playbackSettings.allowDownload = false
+    await refresh.click(); await waitIdle()
+    assert.equal(await enabledSwitch.isChecked(), false)
+    assert.equal(await downloadSwitch.isChecked(), false)
+    assert.equal(await port.inputValue(), '8123')
+    assert.equal(await cacheMinutes.inputValue(), '5')
+    await saveProxy.click(); await waitIdle()
+    assert.deepEqual(writes.at(-1), { p: '/api/admin/emby/proxy', body: { ...savedProxy, enabled: false, port: 8123, directLinkCacheMinutes: 5 } })
+    // 保存前读取失败不得退回旧快照提交；重新读取后保留草稿。
+    const beforeReadFailure = writes.length
+    await cacheMinutes.fill('7')
+    failProxyRead = true
+    await saveProxy.click(); await waitIdle()
+    assert.equal(writes.length, beforeReadFailure)
+    failProxyRead = false
+    await page.getByRole('alert').filter({ hasText: '模拟反代读取失败' }).getByRole('button', { name: '重试读取' }).click()
+    await waitIdle()
+    assert.equal(await cacheMinutes.inputValue(), '7')
+    await discard()
+    // 没有手动刷新时也要在提交前同步远端改动，冲突时不写入。
+    await port.fill('8200')
+    proxy.port = 8300
+    const beforeConflict = writes.length
+    await saveProxy.click(); await waitIdle()
+    const stale = proxyStatus.getByRole('alert').filter({ hasText: '主服配置已在其他位置变更' })
+    await stale.waitFor()
+    assert(await saveProxy.isDisabled())
+    assert.equal(await port.inputValue(), '8200')
+    assert.equal(writes.length, beforeConflict)
+    await discard()
+    assert.equal(await port.inputValue(), '8300')
+    await cacheMinutes.fill('6')
+    connection = { ...connection, url: 'http://other:8096', serverId: 'other' }
+    await refresh.click(); await waitIdle()
+    await stale.waitFor()
+    assert(await saveProxy.isDisabled())
+    await discard()
+    assert.equal(await urlField.inputValue(), connection.url)
+    assert(await noPending())
+    // 新服已验证但反代地址尚未对齐，未改草稿时仅重发反代设置。
+    const beforeAddress = { ...proxy, url: connection.url }
+    await applyProxy.click(); await waitIdle()
+    assert.deepEqual(writes.slice(beforeConflict), [{ p: '/api/admin/emby/proxy', body: beforeAddress }])
+    assert(await saveProxy.isDisabled())
+    assert(await noPending())
+    connection.serverId = 'current-server'
+    // 首次连接：地址、密钥必填，验证失败保留输入，保存后再启用 302。
+    connection = { ...connection, configured: false, url: '', serverName: '' }
+    proxy = { ...proxy, enabled: false, url: '' }
+    await refresh.click(); await waitIdle()
+    await runtimeStatus.filter({ hasText: '已停止' }).waitFor()
+    await proxyStatus.getByText('未连接').waitFor()
+    const beforeSetup = writes.length
+    await test.click()
+    assert(await urlField.evaluate(el => el.validity.valueMissing))
+    await urlField.fill('invalid')
+    await test.click()
+    assert(await urlField.evaluate(el => el.validity.typeMismatch))
+    await urlField.fill('http://emby:8096/')
+    await saveProxy.click()
+    assert(await key.evaluate(el => el.validity.valueMissing))
+    assert.equal(writes.length, beforeSetup)
+    await key.fill('first-key')
+    await test.click()
+    await connected.waitFor()
+    const credentials = { url: 'http://emby:8096', apiKey: 'first-key' }
+    assert.deepEqual(writes.at(-1), { p: '/api/admin/emby/test', body: credentials })
+    await urlField.fill('http://emby:8096')
+    assert.equal(await connected.count(), 0)
+    failConnection = true
+    await saveProxy.click()
+    await proxyStatus.getByRole('alert').filter({ hasText: '模拟密钥无效' }).waitFor()
+    assert.equal(await key.inputValue(), credentials.apiKey)
+    assert.equal(writes.length, beforeSetup + 2)
+    failConnection = false
+    await proxyStatus.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
+    await saveProxy.click()
+    await runtimeStatus.filter({ hasText: '监听 :' }).waitFor()
+    assert.deepEqual(writes.slice(beforeSetup + 2), [
+      { p: '/api/admin/emby/connection', body: credentials },
+      { p: '/api/admin/emby/proxy', body: { ...proxy, url: credentials.url, enabled: true } },
+    ])
+    assert.deepEqual(connection.libraryIds, [])
+    assert.equal(await key.inputValue(), '')
+    // 同服迁址时旧端口被占用，直接用新端口恢复，不能再次请求连接接口。
+    const moved = 'http://same-server:8096', beforeMove = writes.length
+    occupiedPort = proxy.port
+    await urlField.fill(moved)
+    await key.fill('move-key')
+    await saveProxy.click(); await waitIdle()
+    const occupied = proxyStatus.getByRole('alert').filter({ hasText: '原监听端口已被占用' })
+    await occupied.waitFor()
+    assert.equal(await key.inputValue(), '')
+    assert.equal(await noPending(), false)
+    const recovered = { ...proxy, url: moved, port: 8500 }
+    await port.fill('8500')
+    await saveProxy.click(); await waitIdle()
+    assert.deepEqual(writes.slice(beforeMove), [
+      { p: '/api/admin/emby/connection', body: { url: moved, apiKey: 'move-key' } },
+      { p: '/api/admin/emby/proxy', body: recovered },
+    ])
+    assert.equal(await occupied.count(), 0)
+    assert(await saveProxy.isDisabled())
+    assert(await noPending())
+    occupiedPort = undefined
+    // 连接已持久化但成员地址迁移失败时，前端刷新基线并允许无密钥重试。
+    const migrationUrl = 'http://migrated:8096'
+    await urlField.fill(migrationUrl)
+    await key.fill('migration-key')
+    partialConnection = true
+    const partialWrites = writes.length, readsBeforeMigration = summaryReads
+    await saveProxy.click()
+    const migrationError = proxyStatus.getByRole('alert').filter({ hasText: '成员地址同步尚未完成：模拟成员地址同步失败' })
+    await migrationError.waitFor()
+    await waitIdle()
+    assert(summaryReads > readsBeforeMigration)
+    assert.equal(writes.length, partialWrites + 1)
+    assert.equal(await urlField.inputValue(), migrationUrl)
+    assert.equal(await key.inputValue(), '')
+    assert.equal(await key.evaluate(el => el.required), false)
+    assert.equal(await proxyStatus.getByRole('button', { name: '还原' }).count(), 0)
+    assert(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))))
+    await saveProxy.click()
+    await waitIdle()
+    assert.deepEqual(writes.slice(partialWrites), [
+      { p: '/api/admin/emby/connection', body: { url: migrationUrl, apiKey: 'migration-key' } },
+      { p: '/api/admin/emby/connection', body: { url: migrationUrl, apiKey: '' } },
+      { p: '/api/admin/emby/proxy', body: { ...proxy, url: migrationUrl } },
+    ])
+    // 还原只撤销草稿，刷新后也能继续重试同步。
+    await key.fill('rotate-key')
+    partialConnection = true
+    await saveProxy.click()
+    await migrationError.waitFor()
+    await urlField.fill('http://draft:8096')
+    await proxyStatus.getByRole('button', { name: '还原' }).click()
+    await migrationError.waitFor()
+    assert.equal(await urlField.inputValue(), migrationUrl)
+    await refresh.click(); await waitIdle()
+    await migrationError.waitFor()
+    await saveProxy.click()
+    await waitIdle()
+    assert.deepEqual(writes.at(-2), { p: '/api/admin/emby/connection', body: { url: migrationUrl, apiKey: '' } })
+    assert.equal(await proxyStatus.getByText(/成员地址同步未完成/).count(), 0)
+    // 同地址换密钥，302 写入失败后重试不再发送凭据。
+    await key.fill('second-key')
+    failProxyWrite = true
+    const beforeKey = writes.length
+    await saveProxy.click()
+    await proxyStatus.getByRole('alert').filter({ hasText: '主 Emby 连接已保存，但 302 设置尚未生效：模拟反代配置保存失败' }).waitFor()
+    assert.equal(await key.inputValue(), '')
+    failProxyWrite = false
+    await saveProxy.click()
+    await waitIdle()
+    assert.deepEqual(writes.slice(beforeKey), [
+      { p: '/api/admin/emby/connection', body: { url: migrationUrl, apiKey: 'second-key' } },
+      { p: '/api/admin/emby/proxy', body: proxy }, { p: '/api/admin/emby/proxy', body: proxy },
+    ])
     proxy.enabled = false
-    hasForeign = true
     await refresh.click()
     await runtimeStatus.filter({ hasText: '已停止' }).waitFor()
-    await configure.click()
-    await proxySettings.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
-    await proxySettings.getByText('待保存后启动入口').waitFor()
+    await proxyStatus.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
+    await proxyStatus.getByText('待保存后启动入口').waitFor()
+    const newUrl = 'http://new-server:8096'
+    const beforeChange = writes.length, previousSummary = summaryReads
+    await urlField.fill(newUrl)
     await saveProxy.click()
-    await proxySettings.getByRole('alert').filter({ hasText: '已有个人账号属于另一 Emby 服务' }).waitFor()
+    assert(await key.evaluate(el => el.validity.valueMissing))
+    assert.equal(writes.length, beforeChange)
+    await key.fill('changed-key')
+    await saveProxy.click()
+    await proxyStatus.getByRole('alert').filter({ hasText: '主 Emby 连接已保存，但 302 设置尚未生效：已有个人账号属于另一 Emby 服务' }).waitFor()
+    assert.equal(await key.inputValue(), '')
+    assert.equal(await key.evaluate(el => el.required), false)
+    assert.deepEqual(writes.slice(beforeChange), [
+      { p: '/api/admin/emby/connection', body: { url: newUrl, apiKey: 'changed-key' } },
+      { p: '/api/admin/emby/proxy', body: { ...proxy, enabled: true, url: newUrl } },
+    ])
     await discard()
+    await proxyStatus.getByText('新主服').waitFor()
+    await warning.waitFor()
+    assert(summaryReads > previousSummary)
+    assert.equal(await urlField.inputValue(), newUrl)
+    assert.equal(await key.inputValue(), '')
     await verifyWarning()
     failArchive = true
     await confirm.click()
@@ -394,14 +624,15 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     await clean.click()
     await warning.getByText(/current-server-2/).waitFor()
     const previousReads = proxyReads
-    await confirmArchive()
-    await configure.click()
+    await confirmArchive(); await waitIdle()
     assert(proxyReads > previousReads)
-    assert.equal(await proxySettings.getByRole('alert').count(), 0)
-    await proxySettings.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
+    assert.equal(await proxyStatus.getByRole('alert').count(), 0)
+    await proxyStatus.getByRole('switch', { name: '启用 302 并接管播放' }).press('Space')
     await saveProxy.click()
-    await runtimeStatus.filter({ hasText: '监听中' }).waitFor()
+    await runtimeStatus.filter({ hasText: '监听 :' }).waitFor()
     assert(proxy.enabled)
+    assert.equal(proxy.url, newUrl)
+    assert.equal(writes.slice(beforeChange).filter(w => w.p.endsWith('/connection')).length, 1)
 
     userPage = true
     hasForeign = true

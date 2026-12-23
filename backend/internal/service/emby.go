@@ -66,6 +66,9 @@ type EmbyStatus struct {
 var errEmbyMetadataPending = errors.New("Emby 刮削信息不完整")
 var errEmbyLibraryChanged = errors.New("Emby 媒体库在同步期间发生变化")
 
+// ErrEmbyMemberAddressSync 表示连接配置已保存，但成员地址迁移尚未完成。
+var ErrEmbyMemberAddressSync = errors.New("成员地址未同步")
+
 type EmbyService struct {
 	secondaries atomic.Pointer[SecondaryEmbyService]
 	// Logs is wired once before the background worker starts.
@@ -104,6 +107,16 @@ func NewEmbyService(secrets *SessionStore, db *storage.Store) (*EmbyService, err
 		}
 	}
 	return s, nil
+}
+
+// SetMemberAddressSync 设置连接保存后执行的成员地址迁移函数。
+func (s *EmbyService) SetMemberAddressSync(sync func(context.Context, string, string) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.syncMemberAddress = sync
+	s.mu.Unlock()
 }
 func embyScope(c EmbyConfig) string {
 	ids := append([]string(nil), c.LibraryIDs...)
@@ -245,6 +258,23 @@ func (s *EmbyService) Test(ctx context.Context, input EmbyConfig) (result emby.S
 	}
 	return server, libs, err
 }
+
+// SaveConnection 只验证主服身份，媒体库同步范围由选库页面单独维护。
+func (s *EmbyService) SaveConnection(ctx context.Context, input EmbyConfig) (resultErr error) {
+	ctx, finish := s.startOperation(ctx, "保存 Emby 连接", input.APIKey)
+	defer func() { finish(resultErr) }()
+	c, err := s.candidate(EmbyConfig{URL: input.URL, APIKey: input.APIKey})
+	if err != nil {
+		return err
+	}
+	server, err := emby.New(c.URL, c.APIKey).Info(ctx)
+	if err != nil {
+		return err
+	}
+	c.ServerID, c.ServerName = server.ID, server.Name
+	return s.saveVerified(ctx, c, true)
+}
+
 func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr error) {
 	ctx, finish := s.startOperation(ctx, "保存 Emby 配置", input.APIKey)
 	defer func() { finish(resultErr) }()
@@ -289,13 +319,10 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 	c.LibraryIDs = ids
 	c.ServerID = server.ID
 	c.ServerName = server.Name
-	if c.WebhookSecret == "" {
-		var b [32]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return fmt.Errorf("创建 Webhook 密钥: %w", err)
-		}
-		c.WebhookSecret = hex.EncodeToString(b[:])
-	}
+	return s.saveVerified(ctx, c, false)
+}
+
+func (s *EmbyService) saveVerified(ctx context.Context, c EmbyConfig, connectionOnly bool) (resultErr error) {
 	s.mu.Lock()
 	var syncAddress func(context.Context, string, string) error
 	defer func() {
@@ -303,37 +330,62 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 		s.mu.Unlock()
 		if syncAddress != nil {
 			if err := syncAddress(ctx, c.ServerID, c.URL); err != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("Emby 配置已保存，但成员地址未同步，请重新保存连接配置: %w", err))
+				syncErr := fmt.Errorf("Emby 配置已保存，但%w，请重新保存连接配置: %w", ErrEmbyMemberAddressSync, err)
+				if errors.Is(err, errEmbyProxyLoop) {
+					syncErr = fmt.Errorf("Emby 配置已保存，但%w：%w，请修改主反代端口或先停用主反代并保存", ErrEmbyMemberAddressSync, err)
+				}
+				resultErr = errors.Join(resultErr, syncErr)
 			}
 		}
 	}()
 	if s.secondaryDirectory().byServer(c.ServerID) != nil {
 		return fmt.Errorf("该服务器已配置为副 Emby，请先删除副服")
 	}
+	sameServer := c.ServerID != "" && c.ServerID == s.config.ServerID
+	hadLibraries := len(s.config.LibraryIDs) > 0
+	if connectionOnly {
+		// 媒体库编号仅在同一台服务器上有效，改址时保留锁内最新的同步范围。
+		c.LibraryIDs = []string{}
+		if sameServer {
+			c.LibraryIDs = append(c.LibraryIDs, s.config.LibraryIDs...)
+		}
+	}
+	c.WebhookSecret = s.config.WebhookSecret
+	if c.WebhookSecret == "" {
+		var b [32]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return fmt.Errorf("创建 Webhook 密钥: %w", err)
+		}
+		c.WebhookSecret = hex.EncodeToString(b[:])
+	}
 	// 刷新设置独立保存，连接页面不能覆盖另一页面已保存的开关与路径。
 	c.RefreshAfterOrganize, c.RefreshPathMappings = s.config.RefreshAfterOrganize, s.config.RefreshPathMappings
 	c.DeepDeleteEnabled = s.config.DeepDeleteEnabled
 	c.SyncSettings = s.config.SyncSettings
 	// 兼容旧页面；未提交地址时保留当前已保存的地址。
-	if input.WebhookBaseURL == "" {
+	if c.WebhookBaseURL == "" {
 		c.WebhookBaseURL = s.config.WebhookBaseURL
 	}
 	data, err := json.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("编码 Emby 配置: %w", err)
 	}
-	if err := s.db.EmbyEnsure(ctx, embyScope(c)); err != nil {
-		return err
-	}
-	state, err := s.db.EmbyState(ctx, embyScope(c))
-	if err != nil {
-		return err
+	scope := embyScope(c)
+	var state model.EmbyState
+	if len(c.LibraryIDs) > 0 {
+		if err := s.db.EmbyEnsure(ctx, scope); err != nil {
+			return err
+		}
+		state, err = s.db.EmbyState(ctx, scope)
+		if err != nil {
+			return err
+		}
 	}
 	if err := s.secrets.Save(string(data)); err != nil {
 		return fmt.Errorf("保存 Emby 加密配置: %w", err)
 	}
-	changed := embyScope(c) != embyScope(s.config)
-	if c.ServerID != "" && c.ServerID == s.config.ServerID {
+	changed := scope != embyScope(s.config)
+	if sameServer {
 		// 由成员侧判断是否仍有旧地址，重试上次未完成的迁址时无需再次改 URL。
 		syncAddress = s.syncMemberAddress
 	}
@@ -341,15 +393,22 @@ func (s *EmbyService) Save(ctx context.Context, input EmbyConfig) (resultErr err
 	s.config = c
 	s.checkedAt = time.Now()
 	s.connectionError = ""
+	if len(c.LibraryIDs) == 0 {
+		logEmby(ctx, "INFO", "Emby 连接已保存，选择媒体库后再开始同步")
+		if !sameServer && hadLibraries {
+			return s.db.RecheckFollows(ctx)
+		}
+		return nil
+	}
 	logEmby(ctx, "INFO", fmt.Sprintf("配置已保存，同步范围 %d 个媒体库", len(c.LibraryIDs)))
 	if changed || state.Active == "" {
 		// 历史范围停用期间可能漏收通知，不能把旧暂存快照当成本次最新全量结果。
 		if changed && state.StagingComplete && state.Status != "running" {
-			if err := s.db.EmbyFailSync(ctx, embyScope(c), state.StagingGeneration, "同步范围已切换，将重新读取当前媒体库", true); err != nil {
+			if err := s.db.EmbyFailSync(ctx, scope, state.StagingGeneration, "同步范围已切换，将重新读取当前媒体库", true); err != nil {
 				return fmt.Errorf("配置已保存，但清理历史同步快照失败: %w", err)
 			}
 		}
-		if err := s.db.EmbyQueueSync(ctx, embyScope(c)); err != nil {
+		if err := s.db.EmbyQueueSync(ctx, scope); err != nil {
 			return fmt.Errorf("配置已保存，但自动同步入队失败，请手动全量同步: %w", err)
 		}
 		logEmby(ctx, "INFO", "首次配置或同步范围已改变，全量同步已自动加入后台队列")
@@ -365,21 +424,28 @@ func (s *EmbyService) Status(ctx context.Context) (EmbyStatus, error) {
 // 调用方持有读锁，使配置和快照切换与状态查询保持一致。
 func (s *EmbyService) statusLocked(ctx context.Context) (EmbyStatus, error) {
 	c := s.config
-	state, err := s.db.EmbyState(ctx, embyScope(c))
-	if err != nil {
-		return EmbyStatus{}, err
-	}
-	pending, failed, _, err := s.db.EmbyEventStats(ctx, embyScope(c))
+	scope := embyScope(c)
+	state, err := s.db.EmbyState(ctx, scope)
 	if err != nil {
 		return EmbyStatus{}, err
 	}
 	connected := !s.checkedAt.IsZero() && time.Since(s.checkedAt) < 10*time.Minute && s.connectionError == ""
-	message := s.connectionError
-	eventError, err := s.db.EmbyEventError(ctx, embyScope(c))
+	if len(c.LibraryIDs) == 0 {
+		// 未选库时只展示连接和通知状态，不将空范围视为已发布的媒体索引。
+		return EmbyStatus{
+			EmbyState:  model.EmbyState{Scope: scope, Status: "idle", WebhookAt: state.WebhookAt, WebhookEvent: state.WebhookEvent, WebhookError: state.WebhookError},
+			Configured: c.APIKey != "", Connected: connected, ConnectionError: s.connectionError, UpdatesStatus: "waiting",
+		}, nil
+	}
+	pending, failed, _, err := s.db.EmbyEventStats(ctx, scope)
 	if err != nil {
 		return EmbyStatus{}, err
 	}
-	metadataPending, metadataFailed, err := s.db.EmbyMetadataStats(ctx, embyScope(c))
+	eventError, err := s.db.EmbyEventError(ctx, scope)
+	if err != nil {
+		return EmbyStatus{}, err
+	}
+	metadataPending, metadataFailed, err := s.db.EmbyMetadataStats(ctx, scope)
 	if err != nil {
 		return EmbyStatus{}, err
 	}
@@ -393,7 +459,7 @@ func (s *EmbyService) statusLocked(ctx context.Context) (EmbyStatus, error) {
 			updatesStatus = "failed"
 		}
 	}
-	return EmbyStatus{EmbyState: state, Configured: c.APIKey != "", Pending: pending, Failed: failed, Connected: connected, ConnectionError: message, EventError: eventError, MetadataPending: metadataPending, MetadataFailed: metadataFailed, UpdatesStatus: updatesStatus, NextSyncAt: embyNextSyncAt(c, state, time.Now())}, nil
+	return EmbyStatus{EmbyState: state, Configured: c.APIKey != "", Pending: pending, Failed: failed, Connected: connected, ConnectionError: s.connectionError, EventError: eventError, MetadataPending: metadataPending, MetadataFailed: metadataFailed, UpdatesStatus: updatesStatus, NextSyncAt: embyNextSyncAt(c, state, time.Now())}, nil
 }
 func (s *EmbyService) StartSync(ctx context.Context) (resultErr error) {
 	s.mu.Lock()
@@ -453,7 +519,7 @@ func (s *EmbyService) Run(ctx context.Context) (resultErr error) {
 		case <-ticker.C:
 		}
 		c := s.snapshot()
-		if c.APIKey == "" || len(c.LibraryIDs) == 0 {
+		if c.APIKey == "" {
 			continue
 		}
 		scope := embyScope(c)
@@ -466,7 +532,7 @@ func (s *EmbyService) Run(ctx context.Context) (resultErr error) {
 				err = fmt.Errorf("Emby 服务器 ID 已改变，请重新保存配置")
 			}
 			s.mu.Lock()
-			if scope == embyScope(s.config) {
+			if scope == embyScope(s.config) && c.APIKey == s.config.APIKey {
 				if ctx.Err() == nil {
 					s.logConnection(ctx, c, err)
 				}
@@ -477,6 +543,10 @@ func (s *EmbyService) Run(ctx context.Context) (resultErr error) {
 				}
 			}
 			s.mu.Unlock()
+		}
+		// 未选库时仍检查主服连接，但不处理索引及增量任务。
+		if len(c.LibraryIDs) == 0 {
+			continue
 		}
 		state, err := s.db.EmbyState(ctx, scope)
 		if err != nil {
@@ -898,7 +968,7 @@ func (s *EmbyService) Matches(ctx context.Context, requests []model.EmbyMatch, d
 	if err != nil {
 		return nil, err
 	}
-	ready := state.Active != ""
+	ready := len(c.LibraryIDs) > 0 && state.Active != ""
 	results := make([]model.EmbyMatch, 0, len(requests))
 	for _, request := range requests {
 		result := model.EmbyMatch{Kind: request.Kind, TMDB: request.TMDB, State: "unknown", Items: []model.EmbyItem{}}
@@ -963,6 +1033,9 @@ func (s *EmbyService) Versions(ctx context.Context, kind, tmdb string, query Emb
 	c := s.snapshot()
 	if query.ExpectedScope != "" && query.ExpectedScope != embyScope(c) {
 		return page, fmt.Errorf("Emby 媒体库已更改，请重新读取媒体版本")
+	}
+	if len(c.LibraryIDs) == 0 {
+		return page, nil
 	}
 	results, err := s.Matches(ctx, []model.EmbyMatch{{Kind: kind, TMDB: tmdb}}, true)
 	if err != nil {
@@ -1097,6 +1170,12 @@ func (s *EmbyService) Webhook(ctx context.Context, token string, data []byte) (s
 		return 400, fmt.Errorf("Webhook 事件名称过长")
 	}
 	scope := embyScope(c)
+	// 仅保存连接时还没有同步状态行，先创建空状态以记录通知时间和事件。
+	if len(c.LibraryIDs) == 0 {
+		if err := s.db.EmbyEnsure(ctx, scope); err != nil {
+			return 503, err
+		}
+	}
 	// Emby 的不同通知入口使用不同测试事件名称，均只验证连接。
 	if event == "system.webhooktest" || event == "system.notificationtest" {
 		if err := s.db.EmbyWebhook(ctx, scope, event, ""); err != nil {
@@ -1111,6 +1190,13 @@ func (s *EmbyService) Webhook(ctx context.Context, token string, data []byte) (s
 		kind = "upsert"
 	case "library.deleted", "library.itemremoved", "item.removed":
 		kind = "delete"
+	}
+	if kind != "" && len(c.LibraryIDs) == 0 {
+		if err := s.db.EmbyWebhook(ctx, scope, event, ""); err != nil {
+			return 503, err
+		}
+		logEmby(ctx, "INFO", "尚未选择同步媒体库，已忽略媒体变更通知，未加入处理队列")
+		return 202, nil
 	}
 	id := string(payload.Item.ID)
 	if id == "" {

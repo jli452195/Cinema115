@@ -76,16 +76,40 @@ func RegisterEmbyProxy(admin *gin.RouterGroup, s *service.EmbyProxy, members *se
 		c.Header("Cache-Control", "no-store")
 		c.JSON(200, members.ProxySettings(s))
 	})
+	admin.POST("/emby/proxy/debug", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+		var input struct {
+			Debug *bool `json:"debug"`
+		}
+		decoder := json.NewDecoder(c.Request.Body)
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&input) != nil || input.Debug == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+			c.JSON(400, gin.H{"error": "调试日志开关格式无效"})
+			return
+		}
+		if err := s.SetDebug(c.Request.Context(), *input.Debug); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, members.ProxySettings(s))
+	})
 	admin.POST("/emby/proxy", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
 		input := struct {
 			service.EmbyProxyConfig
+			Debug         *bool `json:"debug"`
 			AllowDownload *bool `json:"allowDownload"`
 		}{EmbyProxyConfig: service.EmbyProxyConfig{DirectLinkCacheMinutes: 9}}
 		if c.ShouldBindJSON(&input) != nil {
 			c.JSON(400, gin.H{"error": "反代配置格式无效"})
 			return
+		}
+		if input.Debug == nil {
+			input.EmbyProxyConfig.KeepDebug = true
+		} else {
+			input.EmbyProxyConfig.Debug = *input.Debug
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
 		defer cancel()
@@ -291,17 +315,18 @@ func staticStreamItem(r *http.Request) string {
 func (h *embyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	r = r.WithContext(h.logs.Trace(r.Context()))
-	ctx, finish := h.logs.BeginRequest(r.Context(), h.config.Debug)
+	debug := h.logs.DebugFor(h.config.Debug)
+	ctx, finish := h.logs.BeginRequest(r.Context(), debug)
 	defer finish()
 	r = r.WithContext(ctx)
 	r = r.WithContext(context.WithValue(r.Context(), proxyRequestStartedKey{}, started))
-	if h.config.Debug && (playbackItem(r.URL.Path) != "" || proxyTransferKind(r) == "下载" || staticStreamItem(r) != "" || originalStreamItem(r) != "" || r.URL.Path == "/cinema115/play" || r.URL.Path == "/emby/cinema115/play") {
+	if debug && (playbackItem(r.URL.Path) != "" || proxyTransferKind(r) == "下载" || staticStreamItem(r) != "" || originalStreamItem(r) != "" || r.URL.Path == "/cinema115/play" || r.URL.Path == "/emby/cinema115/play") {
 		h.logs.Add(r.Context(), "INFO", "播放请求进入反代，关联编号="+service.ProxyTraceID(r.Context())+"，"+proxyRequestDescription(r))
 		defer func() {
 			h.logs.Add(r.Context(), "INFO", fmt.Sprintf("播放请求处理结束，从进入反代起耗时 %d ms", time.Since(started).Milliseconds()))
 		}()
 	}
-	if h.config.Debug {
+	if debug {
 		h.serveDebug(w, r)
 		return
 	}

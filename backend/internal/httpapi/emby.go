@@ -24,6 +24,25 @@ func RegisterEmby(r *gin.Engine, admin *gin.RouterGroup, s *service.EmbyService)
 		c.Next()
 	})
 	group.GET("/config", func(c *gin.Context) { c.JSON(200, s.Config()) })
+	group.POST("/connection", func(c *gin.Context) {
+		var input struct {
+			URL    string `json:"url"`
+			APIKey string `json:"apiKey"`
+		}
+		if c.ShouldBindJSON(&input) != nil {
+			c.JSON(400, gin.H{"error": "配置格式无效"})
+			return
+		}
+		if err := s.SaveConnection(c.Request.Context(), service.EmbyConfig{URL: input.URL, APIKey: input.APIKey}); err != nil {
+			if errors.Is(err, service.ErrEmbyMemberAddressSync) {
+				c.JSON(400, gin.H{"error": err.Error(), "connectionSaved": true, "config": s.Config()})
+				return
+			}
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, s.Config())
+	})
 	group.POST("/sync-settings", func(c *gin.Context) {
 		var input struct {
 			Enabled      *bool  `json:"enabled"`

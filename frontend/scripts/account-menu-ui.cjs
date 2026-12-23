@@ -529,8 +529,9 @@ async function checkMobileFollowNavigation(page, origin, standalone, setRole) {
     assert.equal(new URL(page.url()).hash, '#users')
     await go('/emby')
     assert.deepEqual(await page.locator('.navigation-card').evaluateAll(cards => cards.map(card => card.getAttribute('href'))), [
-      '/emby/library', '/emby/refresh', '/emby/deep-delete', '/emby/missing', '/emby/proxy', '/emby/cache',
+      '/emby/proxy', '/emby/library', '/emby/refresh', '/emby/deep-delete', '/emby/missing', '/emby/cache',
     ])
+    await page.locator('.navigation-card[href="/emby/proxy"]').getByText('Emby 助手', { exact: true }).waitFor()
     assert.equal(await page.locator('.navigation-card[href="/users/list"]').count(), 0)
     await go('/follows/manage'); await open()
     assert.equal(await menu().getByRole('link', { name: '我的追更', exact: true }).getAttribute('aria-current'), null)

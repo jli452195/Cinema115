@@ -61,16 +61,16 @@ onBeforeUnmount(() => lifecycle.abort())
       <div class="delete-server">
         <IconServer :size="24" class="shrink-0 text-content-secondary" aria-hidden="true" />
         <div class="min-w-0 flex-1"><p class="break-words text-sm font-medium text-content-primary">{{ config.configured ? config.serverName || 'Emby' : '尚未配置服务器' }}</p><p class="delete-help">{{ config.configured ? config.url : '请先配置 Emby 连接' }}</p></div>
-        <RouterLink to="/emby/library" class="delete-link"><IconSettings :size="16" aria-hidden="true" />连接设置</RouterLink>
+        <RouterLink to="/emby/proxy" class="delete-link"><IconSettings :size="16" aria-hidden="true" />Emby 助手</RouterLink>
       </div>
       <SettingSwitch v-model="enabled" label="启用删除联动" description="仅处理神医助手的主动删除通知，保存后生效。" :disabled="saving || !config.configured" />
       <div class="mt-6">
         <label for="deep-delete-webhook" class="text-sm font-medium text-content-primary">Webhook 地址</label>
         <div class="mt-2 flex min-w-0 items-center gap-2">
-          <input id="deep-delete-webhook" :value="webhookDisplay" readonly spellcheck="false" class="delete-input" placeholder="请先在连接设置中保存通知地址" aria-describedby="deep-delete-webhook-help" />
+          <input id="deep-delete-webhook" :value="webhookDisplay" readonly spellcheck="false" class="delete-input" placeholder="请先在媒体库同步中保存通知地址" aria-describedby="deep-delete-webhook-help" />
           <button type="button" class="delete-button shrink-0" :disabled="!webhook" @click="copyWebhook"><IconCopy :size="16" aria-hidden="true" />{{ copied ? '已复制' : '复制地址' }}</button>
         </div>
-        <p id="deep-delete-webhook-help" class="delete-help mt-2">复用媒体库同步的通知地址。复制内容包含通知密钥，可直接填入 Emby 的 Webhook 通知。</p>
+        <p id="deep-delete-webhook-help" class="delete-help mt-2">与媒体库同步共用回调地址。复制内容含校验令牌，请勿公开分享。<RouterLink to="/emby/library?tab=webhook" class="delete-link">管理 Webhook 通知</RouterLink></p>
       </div>
       <ol class="delete-help mt-5 list-decimal space-y-1 pl-4">
         <li>在神医助手中启用深度删除通知，并在 Emby 的 Webhook 通知中选择“媒体深度删除”（deep.delete）。</li>

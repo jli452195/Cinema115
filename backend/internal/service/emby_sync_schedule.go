@@ -117,7 +117,7 @@ func embyNextSyncAt(c EmbyConfig, state model.EmbyState, now time.Time) string {
 func (s *EmbyService) queueDueSync(ctx context.Context, c EmbyConfig, state model.EmbyState, now time.Time) (bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if embyScope(c) != embyScope(s.config) || state.Status == "queued" || state.Status == "running" {
+	if len(c.LibraryIDs) == 0 || embyScope(c) != embyScope(s.config) || state.Status == "queued" || state.Status == "running" {
 		return false, nil
 	}
 	c = s.config

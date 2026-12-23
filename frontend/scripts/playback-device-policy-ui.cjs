@@ -8,6 +8,15 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   let policy = { mode: 'heartbeat_takeover', silenceSeconds: 60 }, failRead = true, failWrite = false
   const writes = [], errors = []
   page.on('pageerror', e => errors.push(e.message))
+  let expectedErrors = 0
+  page.on('console', e => {
+   if (e.type() !== 'error' && !e.text().includes('[Vue warn]')) return
+   if (expectedErrors && e.location().url.endsWith('/device-policy') && e.text().startsWith('Failed to load resource:') && e.text().includes('500')) {
+    expectedErrors--
+    return
+   }
+   errors.push(e.text())
+  })
   await page.route('**/api/**', async route => {
    const req = route.request(), p = new URL(req.url()).pathname
    let data = {}, status = 200
@@ -15,26 +24,35 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    else if (p.endsWith('/device-policy')) {
     if (req.method() === 'POST') { writes.push(req.postDataJSON()); if (failWrite) { status = 500; data = { error: '模拟保存失败' } } else { policy = req.postDataJSON(); data = policy } }
     else if (failRead) { status = 500; data = { error: '模拟读取失败' } } else data = policy
+   } else if (p === '/api/admin/emby/config') {
+    data = { configured: true, url: 'http://emby', libraryIds: [] }
    } else if (p.endsWith('/proxy')) data = { config: { enabled: false, port: 8097, url: 'http://emby', accountId: '', directLinkCacheMinutes: 9 }, listening: false }
    else if (p.endsWith('/instant-upload')) data = { config: {}, records: [], running: false }
    else if (p.endsWith('/playback-cache/users')) data = { users: [], members: [] }
    else if (p.endsWith('/playback-sessions')) data = { sessions: [], devicePolicy: policy }
    else if (p.endsWith('/accounts')) data = { accounts: [] }
    else data = { members: [], settings: { enabled: true, libraryIds: [], allowDownload: false }, proxy: { listening: true } }
+   if (status === 500) expectedErrors++
    await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) })
   })
   const url = (process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/emby/proxy'
   await page.goto(url)
   page.setDefaultTimeout(8000)
-  const save = page.getByRole('button', { name: '保存设备策略', exact: true })
+  const save = page.getByRole('button', { name: '保存策略', exact: true })
   await page.getByText('模拟读取失败', { exact: false }).waitFor()
-  assert.equal(await save.isDisabled(), true)
+  assert.equal(await save.count(), 0)
   failRead = false; await page.getByRole('button', { name: '重试读取', exact: true }).click()
   const seconds = page.getByLabel('心跳静默时间（秒）', { exact: true })
   await seconds.waitFor(); assert.equal(await seconds.inputValue(), '60')
-  await page.getByText('默认 60 秒，可设为 30 至 180 秒。', { exact: false }).waitFor()
-  await page.getByText('查看接替规则').click()
+  assert.equal(await save.count(), 0)
+  assert(await seconds.evaluate(el => document.getElementById(el.getAttribute('aria-describedby')).textContent.includes('30 至 180 秒')))
+  const rules = page.locator('.proxy-rule-drawer')
+  assert(await rules.isHidden())
+  await page.getByRole('button', { name: '接替规则' }).click()
+  await rules.getByText('默认 60 秒，可设为 30 至 180 秒。', { exact: false }).waitFor()
   await page.getByText(/逻辑名额不代表真实视频连接数/).waitFor()
+  await page.getByRole('button', { name: '收起规则' }).click()
+  await rules.waitFor({ state: 'hidden' })
   const refresh = async () => {
    const button = page.getByRole('button', { name: '刷新状态' })
    await button.click()
@@ -44,10 +62,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await refresh()
   assert.equal(await seconds.inputValue(), '70')
   await seconds.fill('75')
+  assert(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))))
   policy.silenceSeconds = 60
   await refresh()
   assert.equal(await seconds.inputValue(), '75')
-  await page.getByRole('button', { name: '还原修改' }).click()
+  await page.getByRole('button', { name: '还原' }).click()
   await refresh()
   assert.equal(await seconds.inputValue(), '60')
   for (const invalid of ['29', '181']) { await seconds.fill(invalid); await save.click(); assert.equal(await seconds.evaluate(el => el.validity.valid), false) }
@@ -63,7 +82,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   }
   const heartbeat = page.getByRole('button', { name: '单设备心跳熔断', exact: true })
   const parallel = page.getByRole('button', { name: '多设备并行', exact: true })
-  const restore = page.getByRole('button', { name: '还原修改', exact: true })
+  const restore = page.getByRole('button', { name: '还原', exact: true })
   const beforeRestore = writes.length
   async function chooseParallel() {
    await heartbeat.focus()
@@ -92,15 +111,23 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await page.keyboard.press('Enter')
   await page.getByText('设备策略已保存，对后续取链请求生效。', { exact: true }).waitFor()
   assert.deepEqual(writes.slice(beforeRestore), [{ mode: 'parallel', silenceSeconds: 60 }])
-  await page.reload(); await save.waitFor(); assert.equal(await seconds.count(), 0)
+  await page.reload(); await page.getByText('已同步', { exact: true }).waitFor(); assert.equal(await seconds.count(), 0)
   assert.equal(policy.mode, 'parallel')
-  await page.getByText(/各设备独立占用共享池逻辑名额/).waitFor()
+  await page.getByText(/各设备独立占位，关联账号共用同一池分配/).waitFor()
   await heartbeat.click()
   await seconds.fill('29')
   await parallel.click()
-  assert(await save.isDisabled())
-  await page.setViewportSize({ width: 390, height: 844 })
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  assert.equal(await save.count(), 0)
+  await heartbeat.click()
+  await seconds.fill('90')
+  await page.getByRole('button', { name: '接替规则' }).click()
+  await rules.waitFor()
+  for (const width of [375, 1440]) for (const dark of [false, true]) {
+   await page.setViewportSize({ width, height: width === 375 ? 812 : 960 })
+   await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark)
+   await page.waitForFunction(() => [document.documentElement, ...document.querySelectorAll('.proxy-strip,.proxy-rule-drawer')].every(el => el.scrollWidth <= el.clientWidth))
+  }
+  assert.equal(expectedErrors, 0)
   assert.deepEqual(errors, [])
   console.log('Device policy mocked UI passed: read/write failures, 30/60/180, invalid bounds, mode switch, reload persistence, mobile')
  } finally { await browser.close() }

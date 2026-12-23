@@ -52,7 +52,7 @@ onBeforeUnmount(() => lifecycle.abort())
       <div class="refresh-server">
         <IconServer :size="24" class="shrink-0 text-content-secondary" aria-hidden="true" />
         <div class="min-w-0 flex-1"><p class="refresh-server-name">{{ config.configured ? config.serverName || 'Emby' : '尚未配置服务器' }}</p><p class="refresh-help">{{ config.configured ? config.url : '请先配置 Emby 连接' }}</p></div>
-        <RouterLink to="/emby/library" class="refresh-link"><IconSettings :size="16" aria-hidden="true" />连接设置</RouterLink>
+        <RouterLink to="/emby/proxy" class="refresh-link"><IconSettings :size="16" aria-hidden="true" />Emby 助手</RouterLink>
       </div>
       <fieldset :disabled="saving || !config.configured" class="refresh-fields">
         <legend class="sr-only">Emby 刷新设置</legend>

@@ -420,6 +420,16 @@ func (s *MemberPlaybackService) needsEmbyAddressLocked(serverID, address string)
 	return false
 }
 
+// 同服迁址只更新连接，首次确定服务身份时不沿用无归属的注册模板。
+func movedEmbySettings(settings model.MemberPlaybackSettings, serverID, address string) model.MemberPlaybackSettings {
+	if settings.ServerID == "" {
+		settings.LibraryIDs = nil
+	}
+	settings.ServerID, settings.EmbyURL = serverID, address
+	settings.Enabled = false
+	return settings
+}
+
 // 仅迁移同一服务的连接。与手动保存共用事务和锁顺序，不校验或重置注册模板。
 func (s *MemberPlaybackService) syncEmbyAddress(ctx context.Context, serverID, address string) error {
 	if s.emby == nil {
@@ -446,22 +456,16 @@ func (s *MemberPlaybackService) syncEmbyAddress(ctx context.Context, serverID, a
 	if !s.needsEmbyAddressLocked(serverID, address) {
 		return nil
 	}
-	settings := s.settings
-	old := settings.EmbyURL
-	if settings.ServerID == "" {
-		settings.ServerID = serverID
-		settings.LibraryIDs = nil
-		old = ""
-	}
-	settings.EmbyURL = address
-	settings.Enabled = false
+	settings := movedEmbySettings(s.settings, serverID, address)
+	old := s.settings.EmbyURL
 	var config EmbyProxyConfig
 	if s.proxy != nil {
 		config = s.proxy.Status().Config
 	}
-	if old != "" && config.URL == old {
+	if s.settings.ServerID != "" && old != "" && config.URL == old {
 		// 已绑定的反代沿用监听端口和启停状态，更新上游与成员地址必须一起提交。
 		config.URL = address
+		config.KeepDebug = true
 		if err := s.proxy.apply(ctx, config, func(ctx context.Context, raw string) error {
 			return s.proxy.store.SaveEmbyProxyConfig(ctx, raw, &settings)
 		}); err != nil {
@@ -481,8 +485,18 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 		return err
 	}
 	defer s.unlock()
+	verified := s.emby.snapshot()
+	connected := verified.APIKey != "" && verified.ServerID != "" && verified.URL != ""
+	if input.Enabled && !connected {
+		return memberError("请先配置并验证 Emby 服务")
+	}
+	if input.URL == "" && connected {
+		input.URL = verified.URL
+	}
 	config, err := normalizeEmbyProxy(input)
-	if err != nil {
+	sameTarget := connected && config.URL == verified.URL
+	// 显式停用时不创建监听，允许暂存与已验证上游相同的端口。重新启用仍须先改端口。
+	if err != nil && !(errors.Is(err, errEmbyProxyLoop) && !config.Enabled && sameTarget) {
 		return err
 	}
 	previous := s.Settings()
@@ -491,13 +505,8 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 	if allowDownload != nil {
 		settings.AllowDownload = *allowDownload
 	}
-	var verified EmbyConfig
 	if config.Enabled {
-		verified = s.emby.snapshot()
-		if verified.APIKey == "" || verified.ServerID == "" {
-			return memberError("请先配置并验证 Emby 服务")
-		}
-		if verified.URL != config.URL {
+		if !sameTarget {
 			return memberError("反代原服务器地址须与已验证的 Emby 服务一致")
 		}
 		settings, err = s.prepareSettings(ctx, verified, previous, settings, false)
@@ -506,21 +515,26 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 		}
 	}
 	downloadChanged := settings.AllowDownload != previous.AllowDownload
+	// 直接使用本次修正后的端口与启停状态完成迁址，不再尝试启动旧监听。
+	s.lockSettings()
+	defer s.unlockSettings()
+	if sameTarget {
+		s.emby.mu.RLock()
+		defer s.emby.mu.RUnlock()
+		current := s.emby.config
+		if current.URL != verified.URL || current.ServerID != verified.ServerID || current.APIKey != verified.APIKey {
+			return memberError("Emby 服务配置已变化，请刷新后重试")
+		}
+	}
+	moving := sameTarget && s.needsEmbyAddressLocked(verified.ServerID, verified.URL)
+	if moving {
+		settings = movedEmbySettings(settings, verified.ServerID, verified.URL)
+	}
 	var updatedSettings *model.MemberPlaybackSettings
-	if downloadChanged || config.Enabled {
+	if downloadChanged || config.Enabled || moving {
 		updatedSettings = &settings
 	}
-	// 与读取设置使用相同锁顺序，避免读到新下载权限和旧监听状态。
-	s.lockSettings()
-	err = proxy.apply(ctx, config, func(ctx context.Context, raw string) error {
-		if config.Enabled {
-			s.emby.mu.RLock()
-			defer s.emby.mu.RUnlock()
-			current := s.emby.config
-			if current.URL != verified.URL || current.ServerID != verified.ServerID || current.APIKey != verified.APIKey {
-				return memberError("Emby 服务配置已变化，请刷新后重试")
-			}
-		}
+	err = proxy.applyNormalized(ctx, config, func(ctx context.Context, raw string) error {
 		if err := proxy.store.SaveEmbyProxyConfig(ctx, raw, updatedSettings); err != nil {
 			return err
 		}
@@ -529,11 +543,10 @@ func (s *MemberPlaybackService) ApplyProxy(ctx context.Context, proxy *EmbyProxy
 		}
 		return nil
 	})
-	s.unlockSettings()
 	if err != nil {
 		return err
 	}
-	if config.Enabled || downloadChanged {
+	if updatedSettings != nil {
 		s.RequestSync()
 	}
 	return nil

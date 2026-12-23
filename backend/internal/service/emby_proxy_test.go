@@ -49,6 +49,52 @@ func proxyFreePort(t *testing.T) int {
 	return port
 }
 
+func TestEmbyProxyDebugPersistenceAndFailure(t *testing.T) {
+	ctx := context.Background()
+	store := &proxyTestStore{Store: openProxyTestStore(t, filepath.Join(t.TempDir(), "debug.db"))}
+	logs := NewEmbyProxyLogs(&GenerationLogs{})
+	if !logs.DebugFor(true) || logs.DebugEnabled() || !(*EmbyProxyLogs)(nil).DebugFor(true) {
+		t.Fatal("未接入全局开关时应使用处理器的默认值")
+	}
+	proxy, err := NewEmbyProxy(ctx, store, nil, nil, nil, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	if logs.DebugFor(true) {
+		t.Fatal("启动时未发布默认关闭状态")
+	}
+	if err := proxy.SetDebug(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	store.saveErr = errors.New("模拟调试配置保存失败")
+	logs.SetDebug(false)
+	if err := proxy.SetDebug(ctx, true); err != nil || !logs.DebugEnabled() {
+		t.Fatal("重复开启应修复共享开关且不重复写库", err)
+	}
+	if err := proxy.SetDebug(ctx, false); !errors.Is(err, store.saveErr) || !logs.DebugEnabled() || !proxy.Status().Config.Debug {
+		t.Fatal("保存失败后开关不应改变", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := proxy.SetDebug(canceled, true); !errors.Is(err, context.Canceled) {
+		t.Fatal("已取消的请求不能设置调试开关", err)
+	}
+	proxy.Close()
+	if err := proxy.SetDebug(ctx, true); err == nil {
+		t.Fatal("已关闭的反代应拒绝设置调试开关")
+	}
+	restoredLogs := NewEmbyProxyLogs(&GenerationLogs{})
+	restored, err := NewEmbyProxy(ctx, store, nil, nil, nil, restoredLogs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if !restoredLogs.DebugEnabled() || !restored.Status().Config.Debug || restored.Status().Listening {
+		t.Fatal("未启用主监听时也应恢复全局调试开关")
+	}
+}
+
 func TestEmbyProxyListenerTransactionsAndRestart(t *testing.T) {
 	accounts, err := newP115Accounts(&failingAccountStore{}, "")
 	if err != nil {
@@ -67,7 +113,8 @@ func TestEmbyProxyListenerTransactionsAndRestart(t *testing.T) {
 	factory := func(c EmbyProxyConfig) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, c.AccountID) })
 	}
-	s, err := NewEmbyProxy(context.Background(), store, nil, accounts, factory)
+	logs := NewEmbyProxyLogs(&GenerationLogs{})
+	s, err := NewEmbyProxy(context.Background(), store, nil, accounts, factory, logs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,12 +141,22 @@ func TestEmbyProxyListenerTransactionsAndRestart(t *testing.T) {
 		}
 	}
 	check(c.Port)
+	server, listener := s.server, s.listener
+	for _, enabled := range []bool{true, false} {
+		if err := s.SetDebug(context.Background(), enabled); err != nil {
+			t.Fatal(err)
+		}
+		if s.server != server || s.listener != listener || logs.DebugEnabled() != enabled || s.Status().Config.Debug != enabled {
+			t.Fatal("调试开关未生效或替换了监听")
+		}
+		check(c.Port)
+	}
 	// 在同一端口切换调试开关时立即生效，并与其他配置一起保存。
 	c.Debug = true
 	if err := s.Apply(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
-	if !s.Status().Config.Debug {
+	if !s.Status().Config.Debug || !logs.DebugEnabled() {
 		t.Fatal("debug setting was not saved")
 	}
 	check(c.Port)

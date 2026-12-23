@@ -158,6 +158,9 @@ func (s *SecondaryEmbyService) verify(ctx context.Context, old *secondaryInstanc
 	}
 	key = strings.TrimSpace(key)
 	if key == "" && old != nil {
+		if address != old.URL {
+			return empty, "", "", errors.New("更换副 Emby 地址时请重新填写 API Key")
+		}
 		key = old.apiKey
 	}
 	if key == "" || len(key) > 4096 || strings.ContainsAny(key, "\r\n") {
@@ -224,9 +227,8 @@ func (s *SecondaryEmbyService) Save(ctx context.Context, id string, in Secondary
 	if in.AllowDownload != nil {
 		x.AllowDownload = *in.AllowDownload
 	}
-	if in.Debug != nil {
-		x.Debug = *in.Debug
-	}
+	// 兼容旧请求和存储字段，副服不再保存单独的调试开关。
+	x.Debug = false
 	if in.DirectLinkCacheMinutes != nil {
 		x.DirectLinkCacheMinutes = *in.DirectLinkCacheMinutes
 	}

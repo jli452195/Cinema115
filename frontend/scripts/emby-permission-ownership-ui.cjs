@@ -25,11 +25,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
      else Object.assign(settings, body)
     }
     data = { settings, members, proxy }
+   } else if (p === '/api/admin/emby/config') {
+    data = { configured: true, url: proxy.config.url, serverName: '主服务器', libraryIds: [] }
    } else if (p === '/api/admin/emby/proxy') {
     if (req.method() === 'POST') {
      const body = req.postDataJSON(); writes.push({ path: p, body })
      const { allowDownload, ...config } = body
-     proxy.config = config
+     proxy.config = { ...proxy.config, ...config }
      if (typeof allowDownload === 'boolean') settings.allowDownload = allowDownload
     }
     data = { ...proxy, allowDownload: settings.allowDownload }
@@ -70,19 +72,18 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await libraryDialog.getByRole('button', { name: '取消', exact: true }).click()
   const writesBeforeProxySave = writes.length
   await page.goto(base + '/emby/proxy')
-  await page.getByRole('article', { name: '主 Emby' }).getByRole('button', { name: '配置' }).click()
-  const proxySettings = page.getByRole('dialog', { name: '配置主 Emby 302', exact: true })
+  const proxySettings = page.getByRole('article', { name: '主 Emby', exact: true })
   const downloadSwitch = proxySettings.getByRole('switch', { name: '允许下载原文件', exact: true })
-  const saveProxy = proxySettings.getByRole('button', { name: '保存主反代配置', exact: true })
-  await saveProxy.and(page.locator(':enabled')).waitFor()
+  const saveProxy = proxySettings.getByRole('button', { name: '保存', exact: true })
+  await downloadSwitch.and(page.locator(':enabled')).waitFor()
   assert.equal(await downloadSwitch.isChecked(), false)
   assert.equal(await page.getByRole('heading', { name: '访问设置', exact: true }).count(), 0)
   assert.equal(await page.getByRole('heading', { name: '媒体库权限同步' }).count(), 0)
   assert.equal(await page.getByRole('button', { name: '刷新媒体库' }).count(), 0)
-  const savedProxyConfig = { ...proxy.config }
+  const { debug, ...savedProxyConfig } = proxy.config
   await downloadSwitch.press('Space')
   await saveProxy.click()
-  await page.getByText('主 Emby 反代配置已保存。', { exact: true }).waitFor()
+  await page.getByText('主 Emby 配置已保存。', { exact: true }).waitFor()
   assert.deepEqual(writes.slice(writesBeforeProxySave), [{ path: '/api/admin/emby/proxy', body: { ...savedProxyConfig, allowDownload: true } }])
   assert.equal(settings.allowDownload, true)
   assert.deepEqual(settings.libraryIds, [])

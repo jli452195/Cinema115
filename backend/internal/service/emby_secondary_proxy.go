@@ -17,7 +17,8 @@ func (c EmbyProxyConfig) PlaybackServer() string {
 }
 
 func (x *secondaryInstance) proxyConfig() EmbyProxyConfig {
-	return EmbyProxyConfig{SecondaryID: x.ID, ServerID: x.ServerID, URL: x.URL, Enabled: x.ProxyEnabled, Port: x.ProxyPort, Debug: x.Debug, DirectLinkCacheMinutes: x.DirectLinkCacheMinutes}
+	// 旧记录的独立调试值不参与请求，副服只读取主服共享的日志开关。
+	return EmbyProxyConfig{SecondaryID: x.ID, ServerID: x.ServerID, URL: x.URL, Enabled: x.ProxyEnabled, Port: x.ProxyPort, Debug: false, DirectLinkCacheMinutes: x.DirectLinkCacheMinutes}
 }
 func (s *SecondaryEmbyService) newProxy() *EmbyProxy {
 	return &EmbyProxy{ctx: s.ctx, accounts: s.main.accounts, factory: s.main.factory, Logs: s.main.Logs}
@@ -50,6 +51,7 @@ func NewSecondaryEmbyService(ctx context.Context, m *MemberPlaybackService, main
 	}
 	for _, v := range rows {
 		x := &secondaryInstance{SecondaryEmby: v.SecondaryEmby, proxy: s.newProxy()}
+		x.Debug = false
 		a := m.emby.secrets.aead
 		n := a.NonceSize()
 		if len(v.Secret) > n {

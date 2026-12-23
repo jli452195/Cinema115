@@ -1,286 +1,496 @@
+/* 沿用站点媒体库与用户管理同一套柔和圆角、浅灰底输入与轻空气阴影，保持深浅双主题一致。 */
 .proxy-ui {
-  --proxy-bg: rgb(var(--surface-card));
-  --proxy-soft: #f5f7fb;
-  --proxy-hover: #ebf0f9;
-  --proxy-ink: #192b47;
-  --proxy-secondary: #445570;
-  --proxy-muted: #61718a;
-  --proxy-outline: #e5eaf2;
-  --proxy-border: color-mix(in srgb, var(--proxy-outline) 62%, transparent);
-  --proxy-divider: color-mix(in srgb, var(--proxy-outline) 72%, transparent);
-  --proxy-blue: #245bc7;
-  --proxy-blue-soft: #eef4ff;
-  --proxy-blue-hover: #e1ecff;
-  --proxy-indigo: #4f46e5;
-  --proxy-indigo-soft: #eef2ff;
-  --proxy-wash: rgb(37 99 235 / 3.2%);
-  --proxy-shadow: 0 2px 10px rgb(15 23 42 / 3.5%), 0 1px 2px rgb(15 23 42 / 2.5%);
-  --proxy-shadow-hover: 0 8px 24px rgb(25 60 116 / 8%);
-  --proxy-dialog-shadow: 0 24px 64px rgb(15 23 42 / 18%), 0 2px 8px rgb(15 23 42 / 6%);
+  --proxy-bg: #fff;
+  --proxy-soft: rgb(var(--color-slate-50));
+  --proxy-hover: rgb(var(--color-slate-100));
+  --proxy-ink: rgb(var(--color-slate-800));
+  --proxy-secondary: rgb(var(--color-slate-700));
+  --proxy-muted: rgb(var(--color-slate-500));
+  --proxy-border: rgb(var(--color-slate-200));
+  --proxy-divider: color-mix(in srgb, var(--proxy-border) 68%, transparent);
+  --proxy-accent: #2563eb;
+  --proxy-action: #2563eb;
+  --proxy-action-hover: #1d4ed8;
+  --proxy-tonal: #edf3ff;
+  --proxy-success: #19754c;
+  --proxy-danger: #a73145;
+  --proxy-warning: #8c5c19;
+  --proxy-shadow: 0 3px 15px rgb(18 40 80 / 3%);
   color: var(--proxy-ink);
 }
 
 .dark .proxy-ui {
-  --proxy-soft: rgb(var(--surface-elevated));
-  --proxy-hover: #34393f;
-  --proxy-ink: #f3f4f5;
-  --proxy-secondary: #d0d3d6;
-  --proxy-muted: rgb(var(--content-secondary));
-  --proxy-outline: rgb(var(--line-default));
-  --proxy-border: color-mix(in srgb, var(--proxy-outline) 75%, transparent);
-  --proxy-blue: rgb(var(--action-link));
-  --proxy-blue-soft: color-mix(in srgb, var(--proxy-soft) 85%, var(--proxy-blue));
-  --proxy-blue-hover: color-mix(in srgb, var(--proxy-soft) 75%, var(--proxy-blue));
-  --proxy-indigo: #a5b4fc;
-  --proxy-indigo-soft: rgb(148 163 248 / 14%);
-  --proxy-wash: rgb(147 197 253 / 4.5%);
-  --proxy-shadow: 0 2px 10px rgb(0 0 0 / 20%);
-  --proxy-shadow-hover: 0 10px 26px rgb(0 0 0 / 32%);
-  --proxy-dialog-shadow: 0 28px 72px rgb(0 0 0 / 55%);
+  --proxy-bg: rgb(var(--color-slate-900));
+  --proxy-soft: rgb(var(--color-slate-800));
+  --proxy-hover: rgb(var(--surface-hover));
+  --proxy-ink: rgb(var(--color-slate-100));
+  --proxy-secondary: rgb(var(--color-slate-200));
+  --proxy-muted: rgb(var(--color-slate-400));
+  --proxy-border: rgb(var(--color-slate-700));
+  --proxy-divider: color-mix(in srgb, var(--proxy-border) 75%, transparent);
+  --proxy-accent: #8daee8;
+  --proxy-action: #3769b5;
+  --proxy-action-hover: #3b70bd;
+  --proxy-tonal: color-mix(in srgb, var(--proxy-bg) 90%, var(--proxy-accent));
+  --proxy-success: #62c499;
+  --proxy-danger: #e8788a;
+  --proxy-warning: #dcb068;
+  --proxy-shadow: 0 3px 15px rgb(0 0 0 / 12%);
 }
 
-.proxy-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
-.proxy-ui .management-heading-actions { gap: 8px; flex-wrap: wrap; }
+.proxy-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  container-type: inline-size;
+}
+
+.proxy-ui .management-heading-actions { gap: 10px; flex-wrap: wrap; }
 .proxy-ui .management-description { font-size: 13px; color: var(--proxy-muted); }
-.proxy-card-title { font-size: 15px; font-weight: 650; }
+
 .proxy-help, .proxy-inline-success, .proxy-error, .proxy-pending, .proxy-alert {
   overflow-wrap: anywhere;
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.75;
 }
 .proxy-help { color: var(--proxy-muted); }
-.proxy-alert { padding: 10px 12px; border-radius: 12px; }
-.proxy-alert.is-error, .proxy-chip[data-tone=danger] { color: rgb(var(--status-danger)); background: rgb(var(--status-danger-surface)); }
-.proxy-error { color: rgb(var(--status-danger)); }
-.proxy-inline-success { color: rgb(var(--status-success)); }
-.proxy-alert.proxy-inline-success, .proxy-chip[data-tone=success] { background: rgb(var(--status-success-surface)); color: rgb(var(--status-success)); }
-.proxy-pending { color: rgb(var(--status-warning)); }
-.proxy-ui :is(button, a, summary):focus-visible { outline: 2px solid rgb(var(--focus)); outline-offset: 2px; }
-.proxy-ui :is(.proxy-page, .management-heading-actions, .proxy-dialog-actions) button:disabled { cursor: not-allowed; opacity: .5; }
+.proxy-alert { padding: 10px 14px; border-radius: 12px; }
+.proxy-alert.is-error {
+  color: var(--proxy-danger);
+  background: color-mix(in srgb, var(--proxy-bg) 93%, var(--proxy-danger));
+}
+.proxy-alert.proxy-inline-success {
+  color: var(--proxy-success);
+  background: color-mix(in srgb, var(--proxy-bg) 94%, var(--proxy-success));
+}
+.proxy-error { color: var(--proxy-danger); }
+.proxy-inline-success { color: var(--proxy-success); }
+.proxy-pending { color: var(--proxy-warning); }
 
-.proxy-button, .proxy-soft-button, .proxy-secondary-button, .proxy-refresh-button, .proxy-quiet-button {
+.proxy-ui :is(button, a, summary):focus-visible {
+  outline: 2px solid var(--proxy-accent);
+  outline-offset: 2px;
+}
+
+/* 按钮体系与媒体库同步页面统一：柔和圆角、无生硬重边框、禁用态采用干净浅灰实底。 */
+.proxy-button, .proxy-refresh-button, .proxy-quiet-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 13px;
-  min-height: 34px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border: 1px solid var(--proxy-border);
   border-radius: 10px;
-  font-size: 12.5px;
-  line-height: 1.4;
-  font-weight: 600;
+  background: var(--proxy-bg);
   color: var(--proxy-secondary);
-  transition: background-color 140ms, color 140ms;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 550;
+  white-space: nowrap;
+  transition: background-color 150ms, border-color 150ms, color 150ms;
 }
-.proxy-refresh-button { border: 1px solid var(--proxy-outline); background: var(--proxy-bg); font-weight: 500; }
-.proxy-ui .management-heading-actions button { min-height: 36px; font-size: 13px; }
-.proxy-secondary-button { background: var(--proxy-soft); }
-.proxy-soft-button { background: var(--proxy-blue-soft); color: var(--proxy-blue); }
-.proxy-button { background: rgb(var(--action-primary)); color: rgb(var(--action-on-primary)); }
-.proxy-quiet-button { padding-inline: 9px; color: var(--proxy-muted); font-size: 12px; }
-.proxy-footer-actions { display: flex; align-items: center; gap: 8px; margin-inline-start: auto; }
 
-/* 监听入口和设备策略沿用同一层次，运行异常只在对应服务卡片中提示。 */
-.proxy-section-head, .proxy-server-foot, .proxy-policy-head, .proxy-policy-foot, .proxy-heartbeat, .proxy-dialog-actions, .proxy-dialog-head {
+.proxy-ui .management-heading-actions button {
+  min-height: 38px;
+  padding-inline: 15px;
+  border-radius: 11px;
+  font-size: 13px;
+}
+
+.proxy-button {
+  background: var(--proxy-action);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+
+.proxy-quiet-button {
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 9px;
+  color: var(--proxy-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.proxy-ui :is(.proxy-button, .proxy-refresh-button, .proxy-quiet-button):disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.proxy-server .proxy-button:disabled {
+  background: var(--proxy-soft);
+  color: var(--proxy-muted);
+  border-color: transparent;
+  opacity: 1;
+}
+
+.proxy-footer-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  margin-inline-start: auto;
 }
-.proxy-section-head { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 12px; gap: 6px 8px; }
-.proxy-server-grid { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: 1fr; gap: 14px; }
-@media (min-width: 680px) {
-  .proxy-server-grid:not(.is-pair) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (min-width: 720px) {
-  .proxy-server-grid.is-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (min-width: 1040px) {
-  .proxy-server-grid:not(.is-pair) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-.proxy-card, .proxy-add-card {
+
+/* 卡片与顶部全局策略条沿用 20px 圆角与 3% 轻浮影，去掉生硬灰底封栏。 */
+.proxy-card, .proxy-policy {
   min-width: 0;
-  padding: 18px 20px 16px;
   border: 1px solid var(--proxy-border);
-  border-radius: 18px;
+  border-radius: 20px;
   background: var(--proxy-bg);
   box-shadow: var(--proxy-shadow);
 }
-.proxy-server, .proxy-add-card { display: flex; flex-direction: column; gap: 14px; }
-.proxy-server {
-  background: radial-gradient(ellipse at 100% 0%, var(--proxy-wash), transparent 60%), var(--proxy-bg);
-  transition: box-shadow 180ms, border-color 180ms;
-}
-.proxy-server-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
-.proxy-server-head h3 { font-size: 15px; font-weight: 650; }
-.proxy-service-icon {
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
-  color: var(--proxy-blue);
-  background: var(--proxy-blue-soft);
-}
-.proxy-service-icon.secondary { color: var(--proxy-indigo); background: var(--proxy-indigo-soft); }
-.proxy-chip {
-  display: inline-flex;
-  align-self: start;
+
+.proxy-strip, .proxy-strip form, .proxy-strip h2, .proxy-silence,
+.proxy-server-head, .proxy-input-row, .proxy-server-foot, .proxy-dialog-head {
+  display: flex;
   align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.proxy-strip {
+  padding: 13px 20px;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+}
+.proxy-strip form {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.proxy-strip h2 {
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--proxy-ink);
+}
+.proxy-strip h2 svg { color: var(--proxy-muted); }
+
+.proxy-silence {
+  flex-wrap: wrap;
   gap: 6px;
-  padding: 3px 8px;
+  font-size: 12.5px;
+  color: var(--proxy-secondary);
+}
+.proxy-silence .proxy-input {
+  min-height: 32px;
+  height: 32px;
+  width: 64px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  text-align: center;
+  font-size: 13px;
+}
+
+.proxy-debug {
+  flex: none;
+  border-left: 1px solid var(--proxy-divider);
+  padding-left: 18px;
+}
+
+.proxy-policy .proxy-alert { margin: 0 20px 14px; }
+
+.proxy-rule-drawer {
+  display: grid;
+  grid-template-rows: 1fr;
+  color: var(--proxy-muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.proxy-rule-drawer > div { overflow: hidden; }
+.proxy-rule-drawer p { padding: 0 20px 12px; }
+.proxy-rule-drawer p:first-child {
+  border-top: 1px solid var(--proxy-divider);
+  padding-top: 12px;
+}
+.proxy-rules-enter-active, .proxy-rules-leave-active { transition: grid-template-rows 160ms ease; }
+.proxy-rules-enter-from, .proxy-rules-leave-to { grid-template-rows: 0fr; }
+
+/* 服务器网格：单卡保持舒展阅读宽度，多卡按容器宽度自适应 2～3 列等高对齐。 */
+.proxy-server-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 460px);
+  gap: 20px;
+  align-items: stretch;
+}
+.proxy-server-grid:has(> :only-child) {
+  grid-template-columns: minmax(0, 540px);
+}
+@container (min-width: 710px) {
+  .proxy-server-grid { grid-template-columns: repeat(2, minmax(0, 460px)); }
+  .proxy-server-grid:has(> :only-child) { grid-template-columns: minmax(0, 540px); }
+}
+@container (min-width: 1060px) {
+  .proxy-server-grid { grid-template-columns: repeat(3, minmax(0, 460px)); }
+  .proxy-server-grid:has(> :only-child) { grid-template-columns: minmax(0, 540px); }
+}
+
+.proxy-server, .proxy-server form {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.proxy-server form { flex: 1; }
+
+.proxy-server-head {
+  gap: 8px;
+  padding: 20px 22px 0;
+}
+.proxy-server-head h3 {
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--proxy-ink);
+}
+.proxy-server-head .role-tag {
+  min-width: 0;
+  max-width: 44%;
+  flex: 0 1 auto;
+  padding: 2px 8px;
   border-radius: 7px;
   background: var(--proxy-soft);
-  color: var(--proxy-muted);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--proxy-muted);
+}
+.proxy-server[data-server-id] .role-tag { flex-shrink: 0; }
+
+/* 状态标与 .library-state 同源：柔和语义底色 + 小圆点。 */
+.proxy-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--proxy-soft);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--proxy-muted);
   white-space: nowrap;
 }
-.proxy-chip::before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
-.proxy-specs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--proxy-soft); }
-.proxy-specs > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-.proxy-specs dt { flex: none; font-size: 12px; color: var(--proxy-muted); }
-.proxy-specs dd {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  text-align: right;
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--proxy-secondary);
-  font-weight: 550;
+.proxy-server-head .proxy-state { margin-left: auto; flex-shrink: 0; }
+.proxy-state::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .75;
 }
-.proxy-specs .proxy-port-active { color: var(--proxy-blue); font-weight: 650; }
-.proxy-server-foot, .proxy-policy-foot { border-top: 1px solid var(--proxy-divider); padding-top: 12px; margin-top: auto; }
-.proxy-add-card {
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 210px;
-  padding: 24px 22px;
-  border: 1.5px dashed var(--proxy-outline);
-  background: color-mix(in srgb, var(--proxy-bg) 60%, transparent);
-  box-shadow: none;
-  transition: border-color 160ms, background-color 160ms;
+.proxy-state[data-tone=success] {
+  color: var(--proxy-success);
+  background: color-mix(in srgb, var(--proxy-bg) 93%, var(--proxy-success));
 }
-.proxy-add-card .proxy-service-icon { width: 42px; height: 42px; border-radius: 50%; }
-.proxy-add-card strong { font-size: 14.5px; font-weight: 650; }
-.proxy-add-card .proxy-help { max-width: 280px; }
-.proxy-policy form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.proxy-policy-head, .proxy-policy-foot, .proxy-heartbeat { flex-wrap: wrap; }
-.proxy-policy-head > div, .proxy-heartbeat > div:first-child { flex: 1 1 320px; }
-.proxy-policy-head p { margin-top: 3px; }
-.proxy-heartbeat { border-radius: 12px; background: var(--proxy-soft); padding: 12px 14px; }
-.proxy-heartbeat .proxy-input { width: 78px; font-weight: 650; text-align: center; background: var(--proxy-bg); }
-.proxy-policy .proxy-summary { justify-content: start; width: fit-content; color: var(--proxy-muted); min-height: 30px; font-size: 12px; padding: 4px 0; }
-.proxy-policy .proxy-details p { max-width: 680px; margin-top: 6px; }
+.proxy-state[data-tone=success]::before { opacity: 1; }
+.proxy-state[data-tone=danger] {
+  color: var(--proxy-danger);
+  background: color-mix(in srgb, var(--proxy-bg) 93%, var(--proxy-danger));
+}
+.proxy-state[data-tone=danger]::before { opacity: 1; }
 
-/* 两个编辑器共享外壳，只有表单区域滚动，确认操作始终留在底栏。 */
+.proxy-server-foot {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--proxy-divider);
+  background: transparent;
+}
+.proxy-server-foot .proxy-state {
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+}
+.proxy-server-foot .confirm-card { width: 100%; overflow-wrap: anywhere; }
+
+.proxy-fields, .proxy-details-body, .proxy-field-grid, .proxy-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  align-content: start;
+  gap: 14px;
+}
+.proxy-server .proxy-fields {
+  flex: 1;
+  padding: 18px 22px 20px;
+}
+.proxy-field-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.proxy-field {
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--proxy-muted);
+}
+
+/* 输入框对齐 .library-input：柔和浅灰底填色，聚焦切回白底柔蓝外圈。 */
+.proxy-input {
+  min-width: 0;
+  width: 100%;
+  padding: 9px 12px;
+  min-height: 40px;
+  border: 1px solid var(--proxy-border);
+  border-radius: 11px;
+  background: var(--proxy-soft);
+  color: var(--proxy-ink);
+  font-size: 13.5px;
+  font-weight: 450;
+  line-height: 20px;
+  box-shadow: none;
+  transition: border-color 150ms, box-shadow 150ms;
+}
+.proxy-input::placeholder { font-family: inherit; color: var(--proxy-muted); opacity: .85; }
+.proxy-input:focus {
+  outline: none;
+  background: var(--proxy-bg);
+  border-color: var(--proxy-accent);
+  box-shadow: 0 0 0 3px rgb(64 118 235 / 12%);
+}
+.dark .proxy-input:focus { box-shadow: 0 0 0 3px rgb(141 174 232 / 14%); }
+.proxy-input[aria-invalid=true] { border-color: var(--proxy-danger); }
+
+.proxy-input-row { gap: 8px; }
+.proxy-input-row .proxy-refresh-button {
+  min-height: 40px;
+  padding-inline: 14px;
+  border-radius: 11px;
+  background: var(--proxy-soft);
+  border-color: var(--proxy-border);
+  color: var(--proxy-secondary);
+}
+
+.proxy-switch-list {
+  display: grid;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--proxy-divider);
+}
+
+/* 柔和化本页开关关闭态轨道，与浅灰输入体系融合，避免浅色主题下发黑发硬。 */
+.proxy-ui .setting-switch-label {
+  font-size: 13px;
+  color: var(--proxy-ink);
+  font-weight: 500;
+}
+.proxy-ui .setting-switch-track {
+  width: 38px;
+  height: 22px;
+  background: rgb(var(--color-slate-200));
+  box-shadow: inset 0 0 0 1px rgb(var(--color-slate-300) / .75);
+}
+.dark .proxy-ui .setting-switch-track {
+  background: rgb(var(--color-slate-700));
+  box-shadow: inset 0 0 0 1px rgb(var(--color-slate-600) / .75);
+}
+.proxy-ui .setting-switch-track::after {
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(15 23 42 / .18);
+}
+.proxy-ui .setting-switch input:checked + .setting-switch-track {
+  background: var(--proxy-action);
+  box-shadow: none;
+}
+.proxy-ui .setting-switch input:checked + .setting-switch-track::after {
+  transform: translateX(16px);
+}
+
+.proxy-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--proxy-muted);
+  list-style: none;
+  cursor: pointer;
+}
+.proxy-summary:hover { color: var(--proxy-accent); }
+.proxy-summary::-webkit-details-marker { display: none; }
+.proxy-chevron { order: -1; transform: rotate(-90deg); transition: transform 150ms; }
+.proxy-details[open] .proxy-chevron { transform: rotate(0); }
+.proxy-details-body { margin-top: 10px; gap: 10px; }
+
 .proxy-dialog {
-  width: min(560px, calc(100vw - 24px));
+  width: min(500px, calc(100vw - 24px));
   max-width: none;
   max-height: calc(100dvh - 32px);
   margin: auto;
   padding: 0;
   border: 1px solid var(--proxy-border);
-  border-radius: 22px;
+  border-radius: 20px;
   overflow: hidden;
   background: var(--proxy-bg);
-  box-shadow: var(--proxy-dialog-shadow);
+  box-shadow: 0 24px 64px rgb(15 23 42 / 18%), 0 2px 8px rgb(15 23 42 / 6%);
 }
-.proxy-dialog::backdrop { background: rgb(15 23 42 / 34%); backdrop-filter: blur(4px); }
-.dark .proxy-dialog::backdrop { background: rgb(0 0 0 / 48%); }
+.proxy-dialog::backdrop { background: rgb(15 23 42 / 40%); }
+.dark .proxy-dialog::backdrop { background: rgb(0 0 0 / 50%); }
 .proxy-dialog form { display: flex; flex-direction: column; min-width: 0; max-height: calc(100dvh - 34px); }
-.proxy-dialog-head { flex: none; align-items: flex-start; padding: 18px 22px 14px; border-bottom: 1px solid var(--proxy-divider); overflow-wrap: anywhere; }
-.proxy-dialog-head h2 { font-size: 16.5px; font-weight: 650; }
-.proxy-dialog-head p { margin-top: 3px; font-size: 12.5px; }
-.proxy-dialog-head button { flex: none; }
-.proxy-dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 22px; }
-.proxy-dialog-foot { padding: 14px 22px; border-top: 1px solid var(--proxy-divider); overflow-y: auto; max-height: 45dvh; flex: none; }
-.proxy-dialog-foot p { max-height: 16dvh; overflow-y: auto; margin-bottom: 10px; }
-.proxy-dialog-actions { flex-wrap: wrap; }
-.proxy-fields, .proxy-details-body, .proxy-field-grid, .proxy-field {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  min-width: 0;
-  gap: 14px;
-}
-.proxy-field-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px 12px; }
-.proxy-field { align-content: start; gap: 5px; }
-.proxy-field-label { font-size: 12.5px; font-weight: 600; color: var(--proxy-secondary); }
-.proxy-input {
-  min-width: 0;
-  width: 100%;
-  padding: 7px 11px;
-  min-height: 36px;
-  border: 1px solid var(--proxy-outline);
-  border-radius: 9px;
-  background: var(--proxy-soft);
-  color: var(--proxy-ink);
-  font-size: 13px;
-  font-weight: 400;
-  transition: border-color 150ms, box-shadow 150ms;
-}
-.proxy-input::placeholder { color: var(--proxy-muted); }
-.proxy-input:focus { border-color: rgb(var(--focus)); outline: none; box-shadow: 0 0 0 3px rgb(var(--focus) / 16%); }
-.proxy-input[aria-invalid=true] { border-color: rgb(var(--status-danger)); }
-.proxy-input-compact { max-width: 120px; }
-.proxy-switch-list { padding: 4px 14px; border-radius: 13px; background: var(--proxy-soft); }
-.proxy-switch-list > div { padding-block: 10px; }
-.proxy-switch-list > div + div { border-top: 1px solid var(--proxy-divider); }
-.proxy-dialog .setting-switch-label { font-size: 13px; font-weight: 600; }
-.proxy-dialog .setting-switch-description { margin-top: 2px; line-height: 1.55; color: var(--proxy-muted); }
-.proxy-details { border-radius: 12px; }
-.proxy-dialog .proxy-details { background: var(--proxy-soft); }
-.proxy-summary {
-  display: flex;
-  align-items: center;
+.proxy-dialog-head {
+  flex: none;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
-  min-height: 42px;
-  border-radius: 12px;
-  font-size: 13px;
-  font-weight: 600;
-  list-style: none;
-  cursor: pointer;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--proxy-divider);
 }
-.proxy-summary::-webkit-details-marker { display: none; }
-.proxy-chevron { flex: none; color: var(--proxy-muted); transition: transform 160ms; }
-.proxy-details[open] .proxy-chevron { transform: rotate(180deg); }
-.proxy-details-body { margin-inline: 14px; padding-block: 12px 14px; border-top: 1px solid var(--proxy-divider); }
-.proxy-details-body .proxy-input { background: var(--proxy-bg); }
+.proxy-dialog-head h2 { font-size: 16px; font-weight: 650; }
+.proxy-dialog-head p { margin-top: 3px; }
+.proxy-dialog-head button { flex: none; }
+.proxy-dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 18px 22px; }
+.proxy-dialog-foot .proxy-footer-actions { justify-content: flex-end; }
+.proxy-dialog-foot {
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--proxy-divider);
+  overflow-y: auto;
+  max-height: 45dvh;
+  flex: none;
+}
+
 @media (hover: hover) {
-  .proxy-server:hover { box-shadow: var(--proxy-shadow-hover); border-color: color-mix(in srgb, var(--proxy-blue) 22%, var(--proxy-outline)); }
-  .proxy-add-card:hover:enabled { border-color: color-mix(in srgb, var(--proxy-blue) 52%, transparent); background: var(--proxy-blue-soft); }
-  .proxy-add-card:hover:enabled .proxy-service-icon { background: var(--proxy-bg); }
-  .proxy-button:hover:enabled { background: rgb(var(--action-primary-hover)); }
-  .proxy-soft-button:hover:enabled { background: var(--proxy-blue-hover); }
-  .proxy-dialog .proxy-summary:hover, .proxy-secondary-button:hover:enabled { background: var(--proxy-hover); }
-  .proxy-refresh-button:hover:enabled, .proxy-quiet-button:hover:enabled { background: var(--proxy-soft); color: var(--proxy-ink); }
-  .proxy-quiet-button.danger:hover:enabled { background: rgb(var(--status-danger-surface)); color: rgb(var(--status-danger)); }
+  .proxy-button:hover:enabled { background: var(--proxy-action-hover); }
+  .proxy-quiet-button.danger:hover:enabled { color: var(--proxy-danger); }
+  .proxy-ui :is(.proxy-refresh-button, .proxy-quiet-button):hover:enabled { background: var(--proxy-hover); }
 }
-@media (min-width: 1040px) and (max-width: 1240px) {
-  .proxy-server-grid:not(.is-pair) .proxy-server { padding-inline: 12px; }
-  .proxy-server-head { gap: 6px; }
-  .proxy-server-head .proxy-service-icon { width: 32px; height: 32px; }
-  .proxy-server-foot .proxy-quiet-button { padding-inline: 5px; }
+
+@container (max-width: 960px) {
+  .proxy-debug { border: 0; padding: 0; }
+  .proxy-strip form { flex-basis: 100%; }
 }
+
 @media (max-width: 639px) {
-  .proxy-ui .management-heading-actions { grid-column: 1 / -1; grid-row: 2; margin-top: 4px; }
-  .proxy-ui .management-description { grid-row: 1; }
-  .proxy-ui .management-heading-actions button { min-height: 44px; }
-  .proxy-card { padding: 16px; }
-  .proxy-field-grid { grid-template-columns: minmax(0, 1fr); }
+  .proxy-ui .management-content { padding-bottom: calc(104px + var(--app-safe-bottom)); }
+  .proxy-card, .proxy-policy { border-radius: 17px; }
+  .proxy-strip { gap: 12px; padding: 16px; }
+  .proxy-strip form { gap: 12px; }
+  .proxy-strip h2 { order: 0; width: auto; margin-right: auto; }
+  .proxy-strip form > [role="status"] { order: 1; margin-left: auto; }
+  .proxy-strip .segmented-control { order: 2; display: flex; width: 100%; }
+  .proxy-strip .segmented-control-option { flex: 1 1 0; }
+  .proxy-strip .proxy-silence, .proxy-strip form > .proxy-help:not([role="status"]) { order: 3; width: 100%; }
+  .proxy-strip .proxy-footer-actions { order: 4; width: 100%; justify-content: flex-end; }
+  .proxy-silence { gap: 6px; }
+  .proxy-silence .proxy-input { min-height: 36px; height: 36px; width: 64px; font-size: 15px; }
+  .proxy-silence .proxy-quiet-button { margin-left: auto; min-height: 32px; padding-inline: 4px; }
+  .proxy-debug { width: 100%; padding-top: 12px; border-top: 1px solid var(--proxy-divider); }
+  .proxy-switch-list { gap: 4px; padding-top: 10px; }
+  .proxy-server-head { padding: 16px 16px 0; }
+  .proxy-server .proxy-fields { padding: 14px 16px 16px; }
+  .proxy-server-foot { padding: 12px 16px 14px; }
   .proxy-dialog-head, .proxy-dialog-body, .proxy-dialog-foot { padding: 14px 16px; }
-  .proxy-input { font-size: 16px; }
-  .proxy-button, .proxy-soft-button, .proxy-secondary-button, .proxy-refresh-button, .proxy-quiet-button, .proxy-input, .proxy-summary { min-height: 44px; }
-  .proxy-dialog-actions, .proxy-footer-actions { gap: 6px; }
-  .proxy-dialog-actions button { padding-inline: 8px; }
+  .proxy-button, .proxy-refresh-button, .proxy-quiet-button, .proxy-ui .management-heading-actions button { min-height: 40px; }
+  .proxy-input { font-size: 16px; min-height: 42px; }
+  .proxy-input::placeholder { font-size: 13px; }
+  .proxy-field-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
 @media (prefers-reduced-motion: reduce) {
-  .proxy-ui :is(.proxy-server, .proxy-add-card, .proxy-button, .proxy-soft-button, .proxy-secondary-button, .proxy-refresh-button, .proxy-quiet-button, .proxy-input, .proxy-chevron) { transition: none; }
-}
-@media (forced-colors: active) {
-  .proxy-input, .proxy-button, .proxy-soft-button { outline: 1px solid ButtonText; }
-  .proxy-input:focus { outline: 2px solid Highlight; }
+  .proxy-ui *, .proxy-ui *::before, .proxy-ui *::after { transition: none !important; }
 }

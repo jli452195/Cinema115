@@ -1,5 +1,6 @@
 import type { EmbyLibraryAccess } from './memberPlayback'
 import { embyRequest } from './emby'
+import { changedEmbySettings } from '../lib/emby-settings'
 
 export type SecondaryDefaultSource = 'primary' | 'assigned' | 'deny'
 export interface SecondaryServer {
@@ -11,7 +12,6 @@ interface SecondarySettings {
   proxyEnabled: boolean
   proxyPort: number
   allowDownload: boolean
-  debug: boolean
   directLinkCacheMinutes: number
   defaultSource: SecondaryDefaultSource
   refreshAfterOrganize: boolean
@@ -58,13 +58,13 @@ export function secondaryEmby(token: string, signal: AbortSignal) {
     list: (): Promise<SecondaryList> => embyRequest(token, 'secondaries', signal),
     test: (id: string | undefined, { url, apiKey }: SecondaryDraft): Promise<SecondaryIdentity> =>
       embyRequest(token, 'secondaries/test', signal, { id, url, apiKey: apiKey || undefined }),
-    save: (id: string | undefined, draft: SecondaryDraft, initialDownload: boolean): Promise<SecondaryList & { secondary: SecondaryEmbyView }> =>
-      embyRequest(token, id ? path(id) : 'secondaries', signal, {
-        ...draft,
-        apiKey: draft.apiKey || undefined,
-        // 编辑时省略未改动的开关，避免覆盖其他窗口更新的下载权限。新增时始终明确提交。
-        allowDownload: id && draft.allowDownload === initialDownload ? undefined : draft.allowDownload,
-      }, id ? 'PATCH' : 'POST'),
+    save(id: string | undefined, draft: SecondaryDraft, initial: SecondaryDraft): Promise<SecondaryList & { secondary: SecondaryEmbyView }> {
+      if (!id) return embyRequest(token, 'secondaries', signal, draft)
+      // 仅显式重新应用时没有差异，此时只重发监听配置。
+      const changes = changedEmbySettings(initial, draft)
+      const body = Object.keys(changes).length ? changes : { proxyEnabled: draft.proxyEnabled, proxyPort: draft.proxyPort }
+      return embyRequest(token, path(id), signal, body, 'PATCH')
+    },
     remove: (id: string): Promise<SecondaryList> => embyRequest(token, path(id), signal, undefined, 'DELETE'),
     clearLinks: (id: string): Promise<Partial<SecondaryList>> => embyRequest(token, path(id) + '/direct-links', signal, undefined, 'DELETE'),
     users: (id: string): Promise<SecondaryIdentity & { users: SecondaryEmbyUser[] }> => embyRequest(token, path(id) + '/users', signal),

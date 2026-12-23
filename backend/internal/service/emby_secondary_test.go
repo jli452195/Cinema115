@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +77,57 @@ func secondaryFixture(t *testing.T) (*SecondaryEmbyService, *memberTestRemote, *
 	return s, main, side, id, s.get(key)
 }
 
+func TestSecondaryEmbyIgnoresLegacyDebug(t *testing.T) {
+	s, _, _, _, side := secondaryFixture(t)
+	legacy := *side
+	legacy.Debug = true
+	if legacy.proxyConfig().Debug {
+		t.Fatal("副服旧调试配置不应成为请求默认值")
+	}
+	on := true
+	_, err := s.Save(context.Background(), side.ID, SecondaryEmbyInput{Debug: &on})
+	bindingMust(t, err)
+	if s.get(side.ID).Debug || side.proxy.Status().Config.Debug {
+		t.Fatal("旧客户端提交的副服调试开关不应生效")
+	}
+}
+
+func TestSecondaryEmbyRequiresFreshKeyWhenMoving(t *testing.T) {
+	ctx := context.Background()
+	s, _, _, _, side := secondaryFixture(t)
+	var requests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("X-Emby-Token") != "replacement-key" {
+			t.Error("换址请求未使用本次提供的新密钥")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"Id":"side"}`)
+	}))
+	defer target.Close()
+	const want = "更换副 Emby 地址时请重新填写 API Key"
+	if _, err := s.Test(ctx, side.ID, target.URL, " "); err == nil || err.Error() != want {
+		t.Fatal("换址测试未拒绝空密钥", err)
+	}
+	if _, err := s.Save(ctx, side.ID, SecondaryEmbyInput{URL: &target.URL}); err == nil || err.Error() != want {
+		t.Fatal("换址保存未拒绝空密钥", err)
+	}
+	if requests.Load() != 0 || s.get(side.ID) != side {
+		t.Fatal("未提供密钥时不应访问新地址或修改副服配置")
+	}
+	same := side.URL + "/emby/"
+	_, err := s.Test(ctx, side.ID, same, "")
+	bindingMust(t, err)
+	_, err = s.Save(ctx, side.ID, SecondaryEmbyInput{URL: &same})
+	bindingMust(t, err)
+	_, err = s.Save(ctx, side.ID, SecondaryEmbyInput{URL: &target.URL, APIKey: "replacement-key"})
+	bindingMust(t, err)
+	if requests.Load() != 1 || s.get(side.ID).URL != target.URL {
+		t.Fatal("显式提供密钥后未正常迁址")
+	}
+}
+
 func TestSecondaryConfiguration(t *testing.T) {
 	ctx := context.Background()
 	s, _, _, id, x := secondaryFixture(t)
@@ -126,7 +178,7 @@ func TestSecondaryConfiguration(t *testing.T) {
 	bindingMust(t, err)
 	moved := secondaryTestServer(t, "side")
 	zero := 0
-	_, err = s.Save(ctx, x.ID, SecondaryEmbyInput{URL: &moved.URL, DirectLinkCacheMinutes: &zero})
+	_, err = s.Save(ctx, x.ID, SecondaryEmbyInput{URL: &moved.URL, APIKey: secondaryTestKey, DirectLinkCacheMinutes: &zero})
 	bindingMust(t, err)
 	if s.get(x.ID).DirectLinkCacheMinutes != 0 || m.bindingList()[0].EmbyURL != moved.URL {
 		t.Fatal("改址失败")

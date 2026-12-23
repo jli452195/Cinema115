@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -39,11 +40,33 @@ func PlaybackAccountLabel(name, uid, accountID string) string {
 // EmbyProxyLogs writes to the shared real-time log buffer under its own module.
 // Callers supply fixed diagnostic messages and validated identifiers, never raw URLs or credentials.
 type EmbyProxyLogs struct {
-	entries *GenerationLogs
+	entries        *GenerationLogs
+	hasGlobalDebug atomic.Bool
+	debug          atomic.Bool
 }
 
 func NewEmbyProxyLogs(entries *GenerationLogs) *EmbyProxyLogs {
 	return &EmbyProxyLogs{entries: entries}
+}
+
+// SetDebug 由主反代在配置生效后发布，主副服的新请求共用同一个开关。
+func (s *EmbyProxyLogs) SetDebug(enabled bool) {
+	if s != nil {
+		s.debug.Store(enabled)
+		s.hasGlobalDebug.Store(true)
+	}
+}
+
+func (s *EmbyProxyLogs) DebugEnabled() bool {
+	return s.DebugFor(false)
+}
+
+// DebugFor 兼容未接入主反代的独立处理器，首次发布全局开关后不再读取旧配置。
+func (s *EmbyProxyLogs) DebugFor(fallback bool) bool {
+	if s != nil && s.hasGlobalDebug.Load() {
+		return s.debug.Load()
+	}
+	return fallback
 }
 
 type proxyTraceKey struct{}

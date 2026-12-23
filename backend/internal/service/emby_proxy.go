@@ -21,6 +21,7 @@ type EmbyProxyConfig struct {
 	ServerID               string `json:"-"`
 	Enabled                bool   `json:"enabled"`
 	Debug                  bool   `json:"debug"`
+	KeepDebug              bool   `json:"-"` // 本次写入未指定调试开关，提交时保留最新值。
 	DirectLinkCacheMinutes int    `json:"directLinkCacheMinutes"`
 	Port                   int    `json:"port"`
 	URL                    string `json:"url"`
@@ -106,6 +107,7 @@ func NewEmbyProxy(ctx context.Context, store embyProxyConfigStore, legacy func()
 			return nil, fmt.Errorf("读取 Emby 302 配置: %w", err)
 		}
 	}
+	s.Logs.SetDebug(s.config.Debug)
 	// 启动只恢复监听，绑定失败时可在管理页修复。
 	if s.config.Enabled {
 		if err := s.apply(ctx, s.config, nil); err != nil {
@@ -138,6 +140,8 @@ func embyUpstreamPort(u *url.URL) (int, error) {
 	return int(port), nil
 }
 
+var errEmbyProxyLoop = errors.New("Emby 上游端口不能与反代监听端口相同")
+
 func normalizeEmbyProxy(c EmbyProxyConfig) (EmbyProxyConfig, error) {
 	if c.DirectLinkCacheMinutes < 0 || c.DirectLinkCacheMinutes > 30 {
 		return c, fmt.Errorf("直链缓存时间须为 0～30 分钟，0 表示关闭")
@@ -159,7 +163,7 @@ func normalizeEmbyProxy(c EmbyProxyConfig) (EmbyProxyConfig, error) {
 			return c, err
 		}
 		if port == c.Port {
-			return c, fmt.Errorf("Emby 上游端口不能与反代监听端口相同")
+			return c, errEmbyProxyLoop
 		}
 	}
 	return c, nil
@@ -171,17 +175,50 @@ func (s *EmbyProxy) Apply(ctx context.Context, input EmbyProxyConfig) error {
 	})
 }
 
-func (s *EmbyProxy) apply(ctx context.Context, input EmbyProxyConfig, persist func(context.Context, string) error) (resultErr error) {
+// SetDebug 只持久化主反代的调试开关，保留监听、处理器和在途请求。
+func (s *EmbyProxy) SetDebug(ctx context.Context, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return fmt.Errorf("反代服务正在退出")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("保存调试日志开关取消: %w", err)
+	}
+	if s.config.SecondaryID != "" || s.store == nil {
+		return fmt.Errorf("请通过主反代设置全局调试日志")
+	}
+	if s.config.Debug != enabled {
+		c := s.config
+		c.Debug = enabled
+		data, err := json.Marshal(c)
+		if err != nil {
+			return fmt.Errorf("编码反代配置: %w", err)
+		}
+		if err := s.store.SaveEmbyProxyConfig(ctx, string(data), nil); err != nil {
+			return fmt.Errorf("保存调试日志开关: %w", err)
+		}
+		s.config.Debug = enabled
+	}
+	s.Logs.SetDebug(enabled)
+	return nil
+}
+
+func (s *EmbyProxy) apply(ctx context.Context, input EmbyProxyConfig, persist func(context.Context, string) error) error {
+	c, err := normalizeEmbyProxy(input)
+	if err != nil {
+		return err
+	}
+	return s.applyNormalized(ctx, c, persist)
+}
+
+func (s *EmbyProxy) applyNormalized(ctx context.Context, c EmbyProxyConfig, persist func(context.Context, string) error) (resultErr error) {
 	ctx = s.Logs.Trace(ctx)
 	defer func() {
 		if resultErr != nil {
 			s.Logs.Add(ctx, "ERROR", "反代配置未生效，请检查页面错误提示；原配置与监听保持不变")
 		}
 	}()
-	c, err := normalizeEmbyProxy(input)
-	if err != nil {
-		return err
-	}
 	if s.secondaries != nil && s.secondaries.portUsed(c.Port, "") {
 		return fmt.Errorf("端口与已配置的副 Emby 反代冲突")
 	}
@@ -206,8 +243,13 @@ func (s *EmbyProxy) apply(ctx context.Context, input EmbyProxyConfig, persist fu
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("保存反代配置取消: %w", err)
 	}
+	if c.KeepDebug {
+		// 在写锁内取当前值，避免普通保存或自动迁址覆盖并发完成的调试切换。
+		c.Debug, c.KeepDebug = s.config.Debug, false
+	}
 	var listener net.Listener
 	if c.Enabled && (s.server == nil || c.Port != s.config.Port) {
+		var err error
 		listener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", ":"+strconv.Itoa(c.Port))
 		if err != nil {
 			return fmt.Errorf("无法监听端口 %d，请检查占用或权限: %w", c.Port, err)
@@ -227,6 +269,9 @@ func (s *EmbyProxy) apply(ctx context.Context, input EmbyProxyConfig, persist fu
 	}
 	old, oldListener, oldCancel := s.server, s.listener, s.serverCancel
 	s.config, s.lastError = c, ""
+	if c.SecondaryID == "" {
+		s.Logs.SetDebug(c.Debug)
+	}
 	previousHandler = s.handler
 	s.handler = s.factory(c)
 	if !c.Enabled {
