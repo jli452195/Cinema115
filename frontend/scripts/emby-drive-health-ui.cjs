@@ -26,6 +26,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    else data = { settings, proxy: { listening: true } }
    await route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) })
   })
+  await require('./member-library-mock.cjs')(page)
   await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/emby/users')
   const card = page.locator('article').filter({ has: page.getByRole('heading', { name: 'reader', exact: true }) })
   await card.getByText('最近检查通过', { exact: true }).waitFor()
@@ -45,6 +46,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await page.locator('article time').count(), 2)
   await card.getByRole('button', { name: '管理用户' }).click()
   const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '115 与设置' }).click()
   assert.equal(await dialog.getByText('过期检查错误', { exact: true }).count(), 0)
   assert.equal(await dialog.getByRole('spinbutton').count(), 1)
   await dialog.getByLabel('子账号名额', { exact: true }).fill('4')

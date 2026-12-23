@@ -18,18 +18,21 @@ type PersonalDriveView struct {
 }
 
 type MemberPlaybackAdminView struct {
-	HasPersonalDrive    bool                      `json:"hasPersonalDrive,omitempty"`
-	BindableAsSecondary bool                      `json:"bindableAsSecondary"`
-	Bindings            []model.MemberEmbyBinding `json:"bindings,omitempty"`
-	BoundToMemberID     string                    `json:"boundToMemberId,omitempty"`
-	BoundToMemberName   string                    `json:"boundToMemberName,omitempty"`
-	BindingLoginAllowed bool                      `json:"bindingLoginAllowed,omitempty"`
-	EmbyState           MemberEmbyState           `json:"embyState,omitempty"`
-	EmbyCheckedAt       string                    `json:"embyCheckedAt,omitempty"`
-	DriveStatus         DriveHealthView           `json:"driveStatus"`
-	ChildUsed           *int                      `json:"childUsed,omitempty"`
-	OwnerName           string                    `json:"ownerName,omitempty"`
-	ImageTag            string                    `json:"imageTag,omitempty"`
+	LibraryAccess          *model.EmbyLibraryAccess  `json:"libraryAccess,omitempty"`
+	RequiresSourceOverride bool                      `json:"requiresSourceOverride,omitempty"`
+	BindBlockReason        string                    `json:"bindBlockReason,omitempty"`
+	HasPersonalDrive       bool                      `json:"hasPersonalDrive,omitempty"`
+	BindableAsSecondary    bool                      `json:"bindableAsSecondary"`
+	Bindings               []model.MemberEmbyBinding `json:"bindings,omitempty"`
+	BoundToMemberID        string                    `json:"boundToMemberId,omitempty"`
+	BoundToMemberName      string                    `json:"boundToMemberName,omitempty"`
+	BindingLoginAllowed    bool                      `json:"bindingLoginAllowed,omitempty"`
+	EmbyState              MemberEmbyState           `json:"embyState,omitempty"`
+	EmbyCheckedAt          string                    `json:"embyCheckedAt,omitempty"`
+	DriveStatus            DriveHealthView           `json:"driveStatus"`
+	ChildUsed              *int                      `json:"childUsed,omitempty"`
+	OwnerName              string                    `json:"ownerName,omitempty"`
+	ImageTag               string                    `json:"imageTag,omitempty"`
 	model.MemberPlayback
 	PersonalDrive   PersonalDriveView `json:"personalDrive"`
 	Username        string            `json:"username"`
@@ -43,11 +46,21 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 	if c.ServerID == "" || c.APIKey == "" {
 		return nil, memberError("请先配置 Emby")
 	}
+	client := s.NewEmby(c.URL, c.APIKey)
+	byID := make(map[string]emby.User)
+	out, err := s.memberDirectorySnapshot(ctx, c, client, byID)
+	if err != nil {
+		return nil, err
+	}
+	s.fillDirectoryLibraries(ctx, c, client, byID, out)
+	return out, nil
+}
+
+func (s *MemberPlaybackService) memberDirectorySnapshot(ctx context.Context, c EmbyConfig, client memberEmbyClient, byID map[string]emby.User) ([]MemberPlaybackAdminView, error) {
 	if err := s.lock(ctx); err != nil {
 		return nil, err
 	}
 	defer s.unlock()
-	client := s.NewEmby(c.URL, c.APIKey)
 	users, err := client.Users(ctx)
 	if err != nil {
 		return nil, err
@@ -56,7 +69,7 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 		if s.deletionBlocked(embyProfileID(c.ServerID, u.ID)) {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(u.Name), "c115_") {
+		if u.ID == "" || reservedEmbyName(u.Name) {
 			continue
 		}
 		key := embyProfileID(c.ServerID, u.ID)
@@ -85,7 +98,6 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 	// never interpreted as deletion. These observations do not mutate identity.
 	verifyCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	byID := make(map[string]emby.User, len(users))
 	for _, u := range users {
 		byID[u.ID] = u
 	}
@@ -93,6 +105,10 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 		count := counts[out[i].UserID]
 		out[i].ChildUsed = &count
 		out[i].EmbyCheckedAt = time.Now().UTC().Format(time.RFC3339)
+		if out[i].EmbyState == MemberEmbyMissing && out[i].BoundToMemberID != "" {
+			// 远端账号仍在也无法证明本地归属有效，保留待核实标记。
+			continue
+		}
 		out[i].EmbyState = MemberEmbyOtherServer
 		if out[i].ServerID == c.ServerID && out[i].EmbyURL == c.URL {
 			out[i].EmbyState = missingMemberEmbyState(verifyCtx, client, out[i].EmbyID, byID)
@@ -105,7 +121,20 @@ func (s *MemberPlaybackService) AdminMemberDirectory(ctx context.Context) ([]Mem
 				out[i].ImageTag = u.PrimaryImageTag
 			}
 		}
-		out[i].BindableAsSecondary = out[i].BindableAsSecondary && out[i].EmbyState == MemberEmbyActive
+		if out[i].EmbyState != MemberEmbyActive || reservedEmbyName(out[i].EmbyName) {
+			out[i].BindableAsSecondary = false
+			out[i].RequiresSourceOverride = false
+			switch out[i].EmbyState {
+			case MemberEmbyActive:
+				out[i].BindBlockReason = "Emby 保留账号"
+			case MemberEmbyDisabled:
+				out[i].BindBlockReason = "Emby 账号已停用"
+			case MemberEmbyDeleted:
+				out[i].BindBlockReason = "Emby 账号已删除"
+			case MemberEmbyMissing:
+				out[i].BindBlockReason = "无法核验 Emby 账号"
+			}
+		}
 	}
 	return out, nil
 }
@@ -159,7 +188,7 @@ func (s *MemberPlaybackService) AdminMembers() []MemberPlaybackAdminView {
 }
 
 func (s *MemberPlaybackService) adminMembers(ctx context.Context) []MemberPlaybackAdminView {
-	records := s.directoryRecords()
+	records := s.directoryRecordsWithOrphans(true)
 	c := s.emby.snapshot()
 	constraints, err := s.db.MemberBindingConstraints(ctx, c.ServerID)
 	byMember := make(map[string][]model.MemberEmbyBinding)
@@ -179,10 +208,24 @@ func (s *MemberPlaybackService) adminMembers(ctx context.Context) []MemberPlayba
 		if b.MemberID != "" {
 			r.EmbyName = b.EmbyName
 		}
-		eligible := err == nil && r.ServerID == c.ServerID && r.EmbyURL == c.URL && r.UserID == embyProfileID(c.ServerID, r.EmbyID) && bindingCandidateError(r, constraints, b.MemberID != "", len(byMember[r.UserID]) > 0) == nil
+		var reason string
+		var state MemberEmbyState
+		owner := s.record(b.MemberID)
+		switch {
+		case b.MemberID != "" && owner.UserID == "":
+			state = MemberEmbyMissing
+			reason = "关联的主成员不存在，请核实归属"
+			r.Note = b.Note
+		case err != nil:
+			reason = "无法核验关联条件"
+		case r.EmbyID == "" || r.ServerID != c.ServerID || r.EmbyURL != c.URL || r.UserID != embyProfileID(c.ServerID, r.EmbyID):
+			reason = "不属于当前 Emby 服务"
+		default:
+			reason = bindingBlockReason(r, constraints, b.MemberID != "", len(byMember[r.UserID]) > 0)
+		}
 		out = append(out, MemberPlaybackAdminView{
-			Bindings: byMember[r.UserID], BoundToMemberID: b.MemberID, BoundToMemberName: s.record(b.MemberID).EmbyName, BindingLoginAllowed: b.LoginAllowed,
-			BindableAsSecondary: eligible, HasPersonalDrive: hasPersonalDrive(r),
+			EmbyState: state, Bindings: byMember[r.UserID], BoundToMemberID: b.MemberID, BoundToMemberName: owner.EmbyName, BindingLoginAllowed: b.LoginAllowed,
+			BindableAsSecondary: reason == "", RequiresSourceOverride: reason == "" && r.Source == "assigned", BindBlockReason: reason, HasPersonalDrive: hasPersonalDrive(r),
 			DriveStatus: s.DriveHealth(r), OwnerName: ownerName, MemberPlayback: adminPlaybackRecord(r),
 			PersonalDrive: PersonalDriveView{Connected: s.personalAccount(r).Cookie != ""}, Username: r.EmbyName,
 		})

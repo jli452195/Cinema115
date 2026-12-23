@@ -48,11 +48,24 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    }
    await route.fulfill({ json: data })
   })
+  await require('./member-library-mock.cjs')(page, [members.find(m => m.administrator).embyId])
   await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/users/list')
   const card = id => page.locator('article.user-card').filter({ has: page.getByRole('heading', { name: id, exact: true }) })
   const pool = card('PoolUser'), modal = page.locator('dialog.member-dialog[open]')
-  const settle = async () => page.evaluate(async () => { await Promise.all(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished.catch(() => {}))) })
-  const open = async id => { await card(id).getByRole('button', { name: /^管理用户|^查看记录/ }).click(); await modal.waitFor(); await settle() }
+  // 等布局与实际播放中的过渡完成，屏外暂停的动画不会自行结束。
+  const settle = async () => page.evaluate(async () => {
+   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+   const running = document.getAnimations().filter(a => a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime))
+   await Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 650))])
+  })
+  const open = async (id, settings = true) => {
+   await card(id).getByRole('button', { name: /^管理用户|^查看记录/ }).click()
+   await modal.waitFor()
+   assert.equal(await modal.getByRole('button', { name: '关闭用户管理' }).evaluate(e => e === document.activeElement), true)
+   const tab = modal.getByRole('button', { name: '115 与设置' })
+   if (settings && await tab.count()) await tab.click()
+   await settle()
+  }
   const choose = async name => modal.locator('.member-source-option').filter({ has: page.getByRole('radio', { name, exact: true }) }).click()
   const close = async () => { await modal.getByRole('button', { name: '关闭用户管理' }).click(); await modal.waitFor({ state: 'hidden' }) }
   const noOverflow = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
@@ -67,20 +80,25 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await pool.getByRole('switch').count(), 1)
   assert.equal(await pool.getByRole('button', { name: '检查网盘', exact: true }).count(), 0)
   assert.doesNotMatch(await pool.innerText(), /Emby ID/)
-  assert.match(await card('MainUser').innerText(), /未开放子账号/)
-  assert.match(await card('OverQuota').innerText(), /子账号\s+2 \/ 0/)
-  assert.match(await card('UnreadQuota').innerText(), /子账号\s+未读取 \/ 0/)
+  for (const [id, used] of [['MainUser', '0'], ['OverQuota', '2'], ['UnreadQuota', '未读取']]) {
+   assert.doesNotMatch(await card(id).innerText(), /子账号/)
+   await open(id)
+   assert.match(await modal.locator('.member-quota-row').innerText(), new RegExp('已使用 ' + used))
+   assert.equal(await modal.getByRole('spinbutton').inputValue(), '0')
+   await close()
+  }
   assert.equal(await card('MainUser').locator('time').getAttribute('datetime'), '2026-10-12T10:00:00Z')
   const initialHeight = await pool.evaluate(e => e.offsetHeight)
-  assert.ok(initialHeight <= 230, `Summary card too tall: ${initialHeight}`)
-  assert.equal(await pool.evaluate(e => getComputedStyle(e.parentElement.parentElement).gridTemplateColumns.split(' ').length), 3)
-  assert.ok(await pool.locator('.member-card-footer button').evaluate(e => e.offsetHeight) >= 44)
+  assert.ok(initialHeight <= 82, `Summary card too tall: ${initialHeight}`)
+  assert.equal(await pool.evaluate(e => getComputedStyle(e).gridTemplateColumns.split(' ').length), 4)
+  assert.equal(await page.locator('.users-list .user-card details').count(), 0)
+  assert.ok(await pool.locator('.member-manage-button').evaluate(e => e.offsetHeight) >= 34)
   console.log('Summary layout passed')
   // The dialog retains health checks, full identity and actionable failure feedback.
   await open('PoolUser')
-  await modal.locator('summary').click()
+  await modal.locator('.member-more summary').click()
   assert.match(await modal.locator('.member-id').innerText(), new RegExp(members[0].embyId))
-  await modal.locator('summary').click()
+  await modal.locator('.member-more summary').click()
   await modal.getByRole('button', { name: '检查网盘' }).click()
   await modal.getByText('已更新网盘检查结果。', { exact: true }).waitFor()
   failCheck = true
@@ -91,7 +109,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await page.evaluate(() => { document.body.style.overflow = 'auto' })
   await open('PoolUser')
   console.log('Opened settings')
-  assert.equal(await modal.getByRole('button', { name: '关闭用户管理' }).evaluate(e => e === document.activeElement), true)
   await choose('个人网盘')
   await modal.getByRole('spinbutton', { name: '子账号名额' }).fill('5')
   const usersBeforeFocus = reads.filter(p => p.endsWith('/users')).length
@@ -139,7 +156,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await modal.getByRole('radio', { name: '主网盘', exact: true }).evaluate(e => e === document.activeElement), true)
   await page.mouse.click(4, 4)
   await modal.getByRole('button', { name: '继续编辑' }).click()
-  await modal.getByRole('button', { name: '取消', exact: true }).click()
+  await modal.getByRole('button', { name: '关闭', exact: true }).click()
   await modal.getByRole('button', { name: '放弃并关闭' }).click()
   await modal.waitFor({ state: 'hidden' })
   await open('PoolUser')
@@ -147,16 +164,21 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await close()
   console.log('Discard controls passed')
   // Different roles expose only their appropriate controls.
-  await open('AdminUser')
-  assert.equal(await modal.getByRole('combobox', { name: '选择 Emby 服务' }).count(), 0)
+  await open('AdminUser', false)
+  await modal.getByText('全部媒体库（Emby 管理员）').waitFor()
+  assert.equal(await modal.getByRole('button', { name: '保存媒体库' }).count(), 0)
+  await modal.getByRole('button', { name: '关联账号', exact: true }).click()
+  assert.equal(await modal.getByRole('navigation', { name: '选择 Emby 服务' }).count(), 0)
   assert.equal(await modal.getByLabel('允许登录网页个人中心').count(), 0)
   await modal.getByText(/管理员主成员的关联账号仅共享/).waitFor()
+  await modal.getByRole('button', { name: '115 与设置' }).click()
   assert.equal(await modal.getByRole('radio').count(), 2)
   assert.equal(await modal.getByRole('spinbutton').count(), 0)
-  await modal.locator('summary').click()
+  await modal.locator('.member-more summary').click()
   assert.equal(await modal.getByRole('button', { name: '预览删除影响' }).count(), 0)
   await close()
   await open('DisabledUser')
+  assert.equal(await modal.getByRole('button', { name: '编辑本地备注' }).count(), 1)
   assert.equal(await modal.getByRole('radio', { name: '主网盘', exact: true }).isDisabled(), true)
   assert.equal(await modal.getByRole('spinbutton').isDisabled(), false)
   await modal.getByRole('button', { name: '检查网盘' }).click()
@@ -165,6 +187,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await close()
   assert.match(await card('DisabledUser').innerText(), /已停用/)
   await open('ChildUser')
+  assert.equal(await modal.getByRole('button', { name: '编辑本地备注' }).count(), 0)
   assert.equal(await modal.getByRole('region', { name: '关联 Emby 账号' }).count(), 0)
   assert.equal(await modal.getByRole('radio').count(), 0)
   assert.equal(await modal.getByRole('spinbutton').count(), 0)
@@ -179,7 +202,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(await card('ChildUser').isVisible(), true)
   await page.getByRole('button', { name: '显示全部用户' }).click()
   // Delete remains an impact preview, with exactly one modal and restored focus.
-  await open('PoolUser'); await modal.locator('summary').click()
+  await open('PoolUser'); await modal.locator('.member-more summary').click()
   await modal.getByRole('button', { name: '预览删除影响' }).click()
   const deletion = page.locator('dialog.deletion-dialog[open]')
   await deletion.getByText('Emby 账号仍存在，将永久删除账号及观看记录', { exact: true }).first().waitFor()
@@ -196,9 +219,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await page.getByLabel('搜索 Emby 用户').fill('')
   previewWithChild = false
   await open('deleted')
+  assert.equal(await modal.getByRole('button', { name: '编辑本地备注' }).count(), 0)
   assert.equal(await modal.getByRole('radio').count(), 0)
   assert.equal(await modal.getByRole('button', { name: '检查网盘' }).count(), 0)
-  await modal.locator('summary').click()
+  await modal.locator('.member-more summary').click()
   await modal.getByRole('button', { name: '预览清理影响' }).click()
   await deletion.getByRole('listitem').getByText('deleted', { exact: true }).waitFor()
   assert.equal(await deletion.getByText('Emby 账号仍存在，将永久删除账号及观看记录', { exact: true }).count(), 0)
@@ -206,7 +230,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await deletion.getByRole('button', { name: '关闭删除确认' }).click()
   previewWithChild = true
   await open('deleted')
-  await modal.locator('summary').click()
+  await modal.locator('.member-more summary').click()
   await modal.getByRole('button', { name: '预览清理影响' }).click()
   await deletion.getByText('Emby 账号仍存在，将永久删除账号及观看记录', { exact: true }).waitFor()
   assert.equal(await deletion.getByRole('checkbox').isChecked(), false)
@@ -220,7 +244,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await pool.getByRole('button', { name: '管理用户 PoolUser' }).waitFor()
   const refreshList = page.getByRole('button', { name: '刷新状态', exact: true })
   const retrySecondary = page.getByRole('button', { name: '重试读取副 Emby 列表' })
-  const serverPicker = modal.getByRole('combobox', { name: '选择 Emby 服务' })
+  const serverPicker = modal.getByRole('navigation', { name: '选择 Emby 服务' })
   const secondaryReads = () => reads.filter(p => p === secondaryPath).length
   const initialReads = secondaryReads()
   failSecondary = true
@@ -236,7 +260,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     assert(await retrySecondary.evaluate(e => e.getBoundingClientRect().right <= innerWidth))
    }
   }
-  await open('PoolUser')
+  await open('PoolUser', false)
+  await modal.getByRole('button', { name: '关联账号', exact: true }).click()
   assert.equal(await serverPicker.count(), 0)
   await close()
   const mainReads = reads.filter(p => p.endsWith('/users')).length
@@ -246,12 +271,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await retrySecondary.waitFor({ state: 'hidden' })
   assert.equal(secondaryReads(), initialReads + 2)
   assert.equal(reads.filter(p => p.endsWith('/users')).length, mainReads)
-  await open('PoolUser')
+  await open('PoolUser', false)
+  await modal.getByRole('button', { name: '关联账号', exact: true }).click()
   await serverPicker.waitFor()
   await close()
   secondaries = []
   await refreshList.click()
-  await open('PoolUser')
+  await open('PoolUser', false)
+  await modal.getByRole('button', { name: '关联账号', exact: true }).click()
   assert.equal(secondaryReads(), initialReads + 3)
   assert.equal(await serverPicker.count(), 0)
   await close()
@@ -259,21 +286,21 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const screenshots = path.join(__dirname, '../test-results/member-cards')
   fs.mkdirSync(screenshots, { recursive: true })
   // 检查实际响应式布局、弹窗滚动和深浅主题。
-  for (const [width, height, columns] of [[1440, 1000, 3], [1024, 768, 3], [768, 900, 2], [390, 844, 1], [320, 568, 1], [667, 375, 1]]) {
-   await page.setViewportSize({ width, height }); await noOverflow()
-   assert.equal(await pool.evaluate(e => getComputedStyle(e.parentElement.parentElement).gridTemplateColumns.split(' ').length), columns)
+  for (const [width, height] of [[1440, 1000], [1024, 768], [768, 900], [375, 812], [320, 568], [667, 375]]) {
+   await page.setViewportSize({ width, height }); await settle(); await noOverflow()
+   assert.equal(await pool.evaluate(e => getComputedStyle(e.parentElement.parentElement).flexDirection), 'column')
    let lightPalette
    for (const dark of [false, true]) {
     await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark); await settle()
-    assert.ok(await pool.getByRole('button', { name: '管理用户 PoolUser' }).evaluate(e => e.getBoundingClientRect().height) >= 44)
-    if ([1440, 390, 320].includes(width)) {
+    assert.ok(await pool.getByRole('button', { name: '管理用户 PoolUser' }).evaluate(e => e.getBoundingClientRect().height) >= 34)
+    if ([1440, 375, 320].includes(width)) {
      await page.mouse.move(0, 0)
      await page.evaluate(() => window.scrollTo(0, 0))
      await page.screenshot({ path: path.join(screenshots, `cards-${width}-${dark ? 'dark' : 'light'}.png`), fullPage: true })
      await card('MainUser').screenshot({ path: path.join(screenshots, `card-main-${width}-${dark ? 'dark' : 'light'}.png`) })
     }
     await open('很长的用户名'.repeat(14))
-    await modal.locator('summary').click()
+    await modal.locator('.member-more summary').click()
     const bounds = await modal.boundingBox()
     assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width + 1 && bounds.y + bounds.height <= height + 1)
     assert.equal(await modal.evaluate(e => e.scrollWidth > e.clientWidth), false)
@@ -284,7 +311,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
     if (dark) assert.notDeepEqual(palette, lightPalette, 'Dialog colors must respond to the active theme')
     else lightPalette = palette
     await modal.locator('.member-dialog-body').evaluate(e => { e.scrollTop = e.scrollHeight })
-    if ([1440, 390, 320].includes(width)) await page.screenshot({ path: path.join(screenshots, `dialog-${width}-${dark ? 'dark' : 'light'}.png`) })
+    if ([1440, 375, 320].includes(width)) await page.screenshot({ path: path.join(screenshots, `dialog-${width}-${dark ? 'dark' : 'light'}.png`) })
     await close(); await noOverflow()
    }
   }
@@ -295,6 +322,6 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   assert.equal(writes.some(w => w.p.endsWith('/deletions')), false, 'Must never perform a deletion in UI review')
   assert.equal(writes.some(w => /policy|permission|authorize/.test(w.p)), false)
   assert.deepEqual(errors, [])
-  console.log('User cards: compact layout, quota edge cases, dialog identity/checks, save baseline/failure, health draft, ESC/backdrop/focus, roles, preview handoff, refresh recovery, 44px targets, 6 viewports, light/dark and reduced motion passed')
+  console.log('User cards: compact layout, quota edge cases, dialog identity/checks, save baseline/failure, health draft, ESC/backdrop/focus, roles, preview handoff, refresh recovery, responsive controls, 6 viewports, light/dark and reduced motion passed')
  } finally { await browser.close() }
 })().catch(e => { console.error(e); process.exit(1) })

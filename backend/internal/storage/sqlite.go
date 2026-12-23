@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 87
+const schemaVersion = 89
 
 // Store 由主进程持有，后台任务和 HTTP 请求退出后统一关闭。
 type Store struct {
@@ -708,6 +708,35 @@ CREATE INDEX IF NOT EXISTS member_emby_bindings_member ON member_emby_bindings(m
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS emby_secondary_servers (
  id TEXT PRIMARY KEY, server_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL, secret BLOB NOT NULL, updated_at INTEGER NOT NULL)`); err != nil {
 			return err
+		}
+	}
+	if version < 88 {
+		// 兼容早期 v85 仅建了 3 列的 member_archive_guards 表，幂等补齐历史限制列。
+		for _, column := range []struct{ name, definition string }{
+			{"source", "TEXT NOT NULL DEFAULT ''"},
+			{"paused", "INTEGER NOT NULL DEFAULT 0"},
+			{"suspended", "INTEGER NOT NULL DEFAULT 0"},
+		} {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('member_archive_guards') WHERE name=?`, column.name).Scan(&exists); err != nil {
+				return fmt.Errorf("检查 Emby 归档保护表列 %s: %w", column.name, err)
+			}
+			if exists == 0 {
+				if _, err := tx.ExecContext(ctx, "ALTER TABLE member_archive_guards ADD COLUMN "+column.name+" "+column.definition); err != nil {
+					return fmt.Errorf("补充 Emby 归档保护表列 %s: %w", column.name, err)
+				}
+			}
+		}
+	}
+	if version < 89 {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('member_emby_bindings') WHERE name='note'`).Scan(&exists); err != nil {
+			return fmt.Errorf("检查关联账号备注列: %w", err)
+		}
+		if exists == 0 {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE member_emby_bindings ADD COLUMN note TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("补充关联账号备注列: %w", err)
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

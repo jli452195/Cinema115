@@ -312,13 +312,14 @@ func (s *SecondaryEmbyService) Save(ctx context.Context, id string, in Secondary
 }
 
 type SecondaryEmbyUser struct {
-	EmbyUserID          string `json:"embyUserId"`
-	EmbyName            string `json:"embyName"`
-	Administrator       bool   `json:"administrator"`
-	Disabled            bool   `json:"disabled"`
-	BoundToMemberID     string `json:"boundToMemberId"`
-	BoundToMemberName   string `json:"boundToMemberName"`
-	BindableAsSecondary bool   `json:"bindableAsSecondary"`
+	LibraryAccess       *model.EmbyLibraryAccess `json:"libraryAccess,omitempty"`
+	EmbyUserID          string                   `json:"embyUserId"`
+	EmbyName            string                   `json:"embyName"`
+	Administrator       bool                     `json:"administrator"`
+	Disabled            bool                     `json:"disabled"`
+	BoundToMemberID     string                   `json:"boundToMemberId"`
+	BoundToMemberName   string                   `json:"boundToMemberName"`
+	BindableAsSecondary bool                     `json:"bindableAsSecondary"`
 }
 
 func (s *SecondaryEmbyService) Users(ctx context.Context, id string) (model.SecondaryEmby, []SecondaryEmbyUser, error) {
@@ -326,10 +327,14 @@ func (s *SecondaryEmbyService) Users(ctx context.Context, id string) (model.Seco
 	if x == nil || x.apiKey == "" {
 		return model.SecondaryEmby{}, nil, errSecondaryMissing
 	}
-	users, err := emby.New(x.URL, x.apiKey).Users(ctx)
+	client := emby.New(x.URL, x.apiKey)
+	users, err := client.Users(ctx)
 	if err != nil || s.get(id) != x {
 		return model.SecondaryEmby{}, nil, fmt.Errorf("无法获取副 Emby 用户列表")
 	}
+	libCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	libs := readMemberLibraries(libCtx, client)
+	cancel()
 	ids := make([]string, len(users))
 	for i, u := range users {
 		ids[i] = embyProfileID(x.ServerID, u.ID)
@@ -356,8 +361,12 @@ func (s *SecondaryEmbyService) Users(ctx context.Context, id string) (model.Seco
 		b := m.bindings[uid]
 		r := constraints.Archived[uid]
 		r.UserID, r.EmbyID, r.EmbyName, r.Provisioned = uid, u.ID, u.Name, true
-		eligible := u.ID != "" && !u.Policy.IsDisabled && !m.deleting[uid] && bindingCandidateError(r, constraints, b.MemberID != "", owners[uid]) == nil
-		out = append(out, SecondaryEmbyUser{u.ID, u.Name, u.Policy.IsAdministrator, u.Policy.IsDisabled, b.MemberID, m.records[b.MemberID].EmbyName, eligible})
+		eligible := u.ID != "" && !u.Policy.IsDisabled && !m.deleting[uid] && r.Source != "assigned" && bindingBlockReason(r, constraints, b.MemberID != "", owners[uid]) == ""
+		out = append(out, SecondaryEmbyUser{
+			EmbyUserID: u.ID, EmbyName: u.Name, Administrator: u.Policy.IsAdministrator, Disabled: u.Policy.IsDisabled,
+			BoundToMemberID: b.MemberID, BoundToMemberName: m.records[b.MemberID].EmbyName,
+			BindableAsSecondary: eligible, LibraryAccess: libs.userAccess(u),
+		})
 	}
 	return x.SecondaryEmby, out, nil
 }

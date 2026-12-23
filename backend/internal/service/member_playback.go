@@ -971,31 +971,32 @@ func memberPolicyMatches(policy map[string]any, enabled bool, settings model.Mem
 	return memberPolicyMatchesExpected(policy, memberPolicy(nil, enabled, settings, login...))
 }
 
+// Emby 数组解码为 []any，内存策略也允许 []string。
+func memberPolicyStrings(value any) ([]string, bool) {
+	switch list := value.(type) {
+	case nil:
+		return nil, true
+	case []string:
+		return list, true
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, v := range list {
+			id, ok := v.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, id)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
 func memberPolicyMatchesExpected(policy, expected map[string]any) bool {
 	for key, value := range expected {
 		if flag, ok := value.(bool); ok && policy[key] != flag {
 			return false
-		}
-	}
-	// Emby decodes arrays as []any; test implementations may use []string.
-	stringsOf := func(value any) ([]string, bool) {
-		switch list := value.(type) {
-		case nil:
-			return nil, true
-		case []string:
-			return list, true
-		case []any:
-			out := make([]string, 0, len(list))
-			for _, v := range list {
-				id, ok := v.(string)
-				if !ok {
-					return nil, false
-				}
-				out = append(out, id)
-			}
-			return out, true
-		default:
-			return nil, false
 		}
 	}
 	for _, key := range []string{"EnabledFolders", "EnableContentDeletionFromFolders"} {
@@ -1003,11 +1004,11 @@ func memberPolicyMatchesExpected(policy, expected map[string]any) bool {
 		if !exists {
 			continue
 		}
-		actual, ok := stringsOf(policy[key])
+		actual, ok := memberPolicyStrings(policy[key])
 		if !ok {
 			return false
 		}
-		want, ok := stringsOf(value)
+		want, ok := memberPolicyStrings(value)
 		if !ok {
 			return false
 		}

@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Store) MemberEmbyBindings(ctx context.Context) ([]model.MemberEmbyBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT server_id,emby_user_id,member_id,emby_url,emby_name,login_allowed,created_at,updated_at FROM member_emby_bindings ORDER BY emby_name,emby_user_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT server_id,emby_user_id,member_id,emby_url,emby_name,login_allowed,created_at,updated_at,note FROM member_emby_bindings ORDER BY emby_name,emby_user_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -16,7 +16,7 @@ func (s *Store) MemberEmbyBindings(ctx context.Context) ([]model.MemberEmbyBindi
 	var out []model.MemberEmbyBinding
 	for rows.Next() {
 		var b model.MemberEmbyBinding
-		if err := rows.Scan(&b.ServerID, &b.EmbyUserID, &b.MemberID, &b.EmbyURL, &b.EmbyName, &b.LoginAllowed, &b.CreatedAt, &b.UpdatedAt); err != nil {
+		if err := rows.Scan(&b.ServerID, &b.EmbyUserID, &b.MemberID, &b.EmbyURL, &b.EmbyName, &b.LoginAllowed, &b.CreatedAt, &b.UpdatedAt, &b.Note); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -26,11 +26,11 @@ func (s *Store) MemberEmbyBindings(ctx context.Context) ([]model.MemberEmbyBindi
 
 // 只允许新建，不能通过重复提交改变归属。旧独立会话在解绑后也不能恢复。
 func (s *Store) SaveMemberEmbyBinding(ctx context.Context, b model.MemberEmbyBinding) error {
-	return s.CommitMemberEmbyBinding(ctx, b, false, nil, nil)
+	return s.CommitMemberEmbyBinding(ctx, b, false, nil, nil, "")
 }
 
 // 绑定归属与原播放主体的容量必须同时变更，失败时保留旧绑定和两份租约。
-func (s *Store) CommitMemberEmbyBinding(ctx context.Context, b model.MemberEmbyBinding, remove bool, users *model.UserPlaybackDocument, pool *model.PlaybackPoolDocument) error {
+func (s *Store) CommitMemberEmbyBinding(ctx context.Context, b model.MemberEmbyBinding, remove bool, users *model.UserPlaybackDocument, pool *model.PlaybackPoolDocument, resetID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -41,7 +41,15 @@ func (s *Store) CommitMemberEmbyBinding(ctx context.Context, b model.MemberEmbyB
 			return err
 		}
 	} else {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO member_emby_bindings(server_id,emby_user_id,member_id,emby_url,emby_name,login_allowed,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, b.ServerID, b.EmbyUserID, b.MemberID, b.EmbyURL, b.EmbyName, b.LoginAllowed, b.CreatedAt, b.UpdatedAt); err != nil {
+		if resetID != "" {
+			// 仅接管已确认的同服动态池来源，其他字段保留原值。
+			if err := bindingChanged(tx.ExecContext(ctx, `UPDATE member_playback SET record=json_set(record,
+				'$.source','primary','$.stage','pending','$.checkedAt','','$.checkError','','$.message','网盘尚未检查')
+				WHERE user_id=? AND record->>'serverId'=? AND record->>'embyId'=? AND record->>'source'='assigned'`, resetID, b.ServerID, b.EmbyUserID)); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO member_emby_bindings(server_id,emby_user_id,member_id,emby_url,emby_name,login_allowed,created_at,updated_at,note) VALUES(?,?,?,?,?,?,?,?,?)`, b.ServerID, b.EmbyUserID, b.MemberID, b.EmbyURL, b.EmbyName, b.LoginAllowed, b.CreatedAt, b.UpdatedAt, b.Note); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE emby_profiles SET token_version=token_version+1 WHERE server_id=? AND emby_id=?`, b.ServerID, b.EmbyUserID); err != nil {
@@ -77,11 +85,14 @@ func bindingChanged(result sql.Result, err error) error {
 func (s *Store) UpdateMemberEmbyBindingLogin(ctx context.Context, serverID, embyUserID, memberID string, allowed bool, updatedAt int64) error {
 	return bindingChanged(s.db.ExecContext(ctx, `UPDATE member_emby_bindings SET login_allowed=?,updated_at=? WHERE server_id=? AND emby_user_id=? AND member_id=?`, allowed, updatedAt, serverID, embyUserID, memberID))
 }
+func (s *Store) UpdateMemberEmbyBinding(ctx context.Context, b model.MemberEmbyBinding) error {
+	return bindingChanged(s.db.ExecContext(ctx, `UPDATE member_emby_bindings SET login_allowed=?,note=?,updated_at=? WHERE server_id=? AND emby_user_id=? AND member_id=?`, b.LoginAllowed, b.Note, b.UpdatedAt, b.ServerID, b.EmbyUserID, b.MemberID))
+}
 func (s *Store) UpdateMemberEmbyBindingName(ctx context.Context, b model.MemberEmbyBinding) error {
 	return bindingChanged(s.db.ExecContext(ctx, `UPDATE member_emby_bindings SET emby_name=? WHERE server_id=? AND emby_user_id=? AND member_id=?`, b.EmbyName, b.ServerID, b.EmbyUserID, b.MemberID))
 }
 func (s *Store) DeleteMemberEmbyBinding(ctx context.Context, serverID, embyUserID, memberID string) error {
-	return s.CommitMemberEmbyBinding(ctx, model.MemberEmbyBinding{ServerID: serverID, EmbyUserID: embyUserID, MemberID: memberID}, true, nil, nil)
+	return s.CommitMemberEmbyBinding(ctx, model.MemberEmbyBinding{ServerID: serverID, EmbyUserID: embyUserID, MemberID: memberID}, true, nil, nil, "")
 }
 func (s *Store) DeleteMemberEmbyBindingsByMember(ctx context.Context, memberID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM member_emby_bindings WHERE member_id=?`, memberID)

@@ -35,6 +35,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    if (p === '/api/auth/me') return route.fulfill({ json: { user: { id: 'admin', role: 'admin', username: 'admin' } } })
    return route.fulfill({ json: { members, settings, proxy: { listening: true }, accounts: [], pending: [], jobs: [], sessions: [] } })
   })
+  await require('./member-library-mock.cjs')(page)
   await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/users/list')
   const card = name => page.locator('article.user-card').filter({ has: page.getByRole('heading', { name, exact: true }) })
   const reader = card('Reader'), toggle = () => reader.getByRole('switch'), confirm = page.locator('dialog.account-confirm[open]')
@@ -100,9 +101,10 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   // The editor draft cannot race an account switch.
   await reader.getByRole('button', { name: '管理用户 Reader' }).click()
   const editor = page.locator('dialog.member-dialog[open]')
+  await editor.getByRole('button', { name: '115 与设置' }).click()
   await editor.getByRole('spinbutton').fill('2')
   assert.equal(await toggle().isDisabled(), true)
-  await editor.getByRole('button', { name: '取消', exact: true }).click()
+  await editor.getByRole('button', { name: '关闭', exact: true }).click()
   await editor.getByRole('button', { name: '放弃并关闭' }).click()
   // Ambiguous write is resolved via a read only operation, including read failure.
   mode = 'uncertain'; await toggle().click(); await confirm.getByRole('button', { name: '暂停播放', exact: true }).click()

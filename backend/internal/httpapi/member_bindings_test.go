@@ -111,7 +111,14 @@ func TestMemberBindingAPI(t *testing.T) {
 	self := personal + "/bindings/server/" + alt.ID
 	call("POST", create, owner, "{}", 403)
 	call("POST", create, admin, `{"embyUserId":"`+alt.ID+`","loginAllowed":true}`, 400)
-	response := call("POST", create, admin, `{"embyUserId":"`+alt.ID+`"}`, 200)
+	notePath := base + u.ID + "/note"
+	call("PATCH", notePath, owner, `{"note":"不可修改"}`, 403)
+	for _, bad := range []string{"a\nb", "\t", strings.Repeat("测", 41)} {
+		call("PATCH", notePath, admin, fmt.Sprintf(`{"note":%q}`, bad), 400)
+		call("POST", create, admin, fmt.Sprintf(`{"embyUserId":%q,"note":%q}`, alt.ID, bad), 400)
+	}
+	call("PATCH", notePath, admin, `{"note":" 主备注 "}`, 200)
+	response := call("POST", create, admin, `{"embyUserId":"`+alt.ID+`","note":" 关联备注 "}`, 200)
 	if !strings.Contains(response, `"boundToMemberName":"main"`) || !strings.Contains(response, `"loginAllowed":false`) {
 		t.Fatal("缺少关联或默认登录标记")
 	}
@@ -124,23 +131,27 @@ func TestMemberBindingAPI(t *testing.T) {
 	}
 	for _, v := range listing.Members {
 		if v.EmbyID == alt.ID {
+			call("PATCH", base+v.UserID+"/note", admin, `{"note":"不可编辑"}`, 400)
 			if v.BoundToMemberID != u.ID {
 				t.Fatal("主成员编号错误")
 			}
 			call("POST", base+v.UserID+"/settings", admin, "{}", 400)
 			call("POST", base+v.UserID+"/proxy-playback", admin, `{"enabled":false,"expectedRevision":0}`, 400)
-		} else if len(v.Bindings) != 1 {
+		} else if len(v.Bindings) != 1 || v.Note != "主备注" || v.Bindings[0].Note != "关联备注" {
 			t.Fatal("主成员缺少关联列表")
 		}
 	}
+	call("PATCH", entry, admin, `{"note":"禁止\n换行"}`, 400)
+	call("PATCH", entry, admin, `{"note":"`+strings.Repeat("字", 41)+`"}`, 400)
 	call("PATCH", entry, admin, "{}", 400)
 	call("PATCH", entry, admin, `{"loginAllowed":true}`, 400)
 	call("PATCH", self, owner, `{"loginAllowed":true}`, 200)
 	token, _, err := auth.Login(ctx, "second", "test-pass")
 	must(err)
+	call("PATCH", entry, admin, `{"note":" 更新备注 "}`, 200)
 	var view service.MemberPlaybackView
 	must(json.Unmarshal([]byte(call("GET", personal, token, "", 200)), &view))
-	if !view.LoggedInViaBinding || view.CanBindEmby || view.CanManageBindings || len(view.Bindings) != 1 || view.Bindings[0].EmbyURL != "" {
+	if !view.LoggedInViaBinding || view.CanBindEmby || view.CanManageBindings || len(view.Bindings) != 1 || view.Bindings[0].EmbyURL != "" || view.Bindings[0].Note != "更新备注" {
 		t.Fatal("副号权限或隐私标记错误")
 	}
 	call("GET", personal+"/children", token, "", 200)
@@ -152,7 +163,7 @@ func TestMemberBindingAPI(t *testing.T) {
 	call("DELETE", self, token, "", 403)
 	call("POST", personal+"/bindings", token, "{}", 403)
 	call("PATCH", self, token, `{"loginAllowed":false}`, 403)
-	call("PATCH", entry, admin, `{"loginAllowed":false}`, 200)
+	call("PATCH", entry, admin, `{"loginAllowed":false,"note":""}`, 200)
 	call("GET", personal, token, "", 401)
 	call("DELETE", entry, admin, "", 200)
 	call("GET", personal, token, "", 401)
@@ -164,6 +175,33 @@ func TestMemberBindingAPI(t *testing.T) {
 	call("PATCH", self, owner, `{"loginAllowed":true}`, 200)
 	call("DELETE", self, owner, "", 200)
 	call("GET", personal, owner, "", 200)
+	t.Run("OverrideAssigned", func(t *testing.T) {
+		var target string
+		var list struct {
+			Members []service.MemberPlaybackAdminView
+		}
+		must(json.Unmarshal([]byte(call("GET", base+"users", admin, "", 200)), &list))
+		for _, v := range list.Members {
+			if v.EmbyID == alt.ID {
+				target = v.UserID
+			}
+		}
+		if target == "" {
+			t.Fatal("未发现候选")
+		}
+		must(members.SetPlaybackSettings(ctx, false, nil))
+		call("POST", base+target+"/settings", admin, `{"source":"assigned","expected":{"source":"primary"}}`, 200)
+		if !strings.Contains(call("GET", base+"users", admin, "", 200), `"requiresSourceOverride":true`) {
+			t.Fatal("缺少确认接管标志")
+		}
+		call("POST", personal+"/bindings", owner, `{"username":"second","password":"test-pass","confirmOverrideSource":true}`, 400)
+		call("POST", create, admin, `{"embyUserId":"`+alt.ID+`"}`, 400)
+		call("POST", create, admin, `{"embyUserId":"`+alt.ID+`","confirmOverrideSource":true}`, 200)
+		call("DELETE", entry, admin, "", 200)
+		if members.View(target).Source != "primary" {
+			t.Fatal("解绑后应使用默认来源")
+		}
+	})
 	t.Run("Secondary", func(t *testing.T) {
 		const root = "/api/admin/emby/secondaries"
 		var attempts atomic.Int32
@@ -217,6 +255,11 @@ func TestMemberBindingAPI(t *testing.T) {
 			t.Fatal("副服绑定缺主成员")
 		}
 		path := "/side/" + alt.ID
+		call("PATCH", create+path, admin, `{"note":" 副服 "}`, 200)
+		if !strings.Contains(call("GET", personal, owner, "", 200), `"note":"副服"`) {
+			t.Fatal("未显示副服备注")
+		}
+		call("PATCH", personal+"/bindings"+path, owner, `{"note":"本人更新"}`, 200)
 		call("PATCH", create+path, admin, `{"loginAllowed":false}`, 200)
 		call("PATCH", personal+"/bindings"+path, owner, `{"loginAllowed":true}`, 400)
 		call("DELETE", create+path, admin, "", 200)

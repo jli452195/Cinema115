@@ -23,7 +23,7 @@ func TestSecondaryMigrationAndArchive(t *testing.T) {
 	must(db.initialize(ctx))
 	var version int
 	must(db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version))
-	if version != 87 {
+	if version != schemaVersion {
 		t.Fatal(version)
 	}
 	row := SecondaryEmbyRecord{SecondaryEmby: model.SecondaryEmby{ID: "one", ServerID: "side", URL: "http://old"}, Secret: []byte("sealed")}

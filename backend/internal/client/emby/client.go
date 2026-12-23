@@ -164,10 +164,12 @@ type User struct {
 	Name            string `json:"Name"`
 	PrimaryImageTag string `json:"PrimaryImageTag,omitempty"`
 	Policy          struct {
-		EnableMediaPlayback      *bool `json:"EnableMediaPlayback"`
-		EnableContentDownloading *bool `json:"EnableContentDownloading"`
-		IsDisabled               bool  `json:"IsDisabled"`
-		IsAdministrator          bool  `json:"IsAdministrator"`
+		EnableMediaPlayback      *bool    `json:"EnableMediaPlayback"`
+		EnableContentDownloading *bool    `json:"EnableContentDownloading"`
+		IsDisabled               bool     `json:"IsDisabled"`
+		IsAdministrator          bool     `json:"IsAdministrator"`
+		EnableAllFolders         bool     `json:"EnableAllFolders"`
+		EnabledFolders           []string `json:"EnabledFolders"`
 	} `json:"Policy"`
 }
 

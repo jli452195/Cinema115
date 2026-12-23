@@ -87,7 +87,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   await setHidden(true)
   assert.ok((await styles('Playing')).every(s => s.state === 'paused'))
   await setHidden(false)
-  await page.waitForFunction(() => document.querySelector('[aria-label="Playing"].user-card')?.hasAttribute('data-ambient-running'))
+  // 恢复可见会重读目录并重建卡片，等待新卡片进入视口后再检查动画。
+  await page.waitForFunction(() => document.querySelector('.users-refresh:enabled') &&
+   document.querySelector('[aria-label="Playing"].user-card')?.hasAttribute('data-ambient-running'))
   assert.ok((await styles('Playing')).every(s => s.state === 'running'))
   // Refresh through the shared dialog; no per-card request or state mutation.
   const dialog = page.locator('dialog.playback-dialog[open]')

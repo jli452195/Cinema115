@@ -43,7 +43,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const url = (process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/emby/users'
   await page.goto(url)
   const summary = page.getByRole('region', { name: '播放会话摘要' }), dialog = page.locator('dialog.playback-dialog[open]')
-  const settle = async () => page.evaluate(async () => { await Promise.all(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished.catch(() => {}))) })
+  // 等布局与实际播放中的过渡完成，屏外暂停的动画不会自行结束。
+  const settle = async () => page.evaluate(async () => {
+   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+   const running = document.getAnimations().filter(a => a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime))
+   await Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 650))])
+  })
   const open = async () => { await summary.getByRole('button', { name: '查看会话' }).click(); await dialog.waitFor(); await settle() }
   const close = async () => { await dialog.getByRole('button', { name: '关闭播放会话' }).click(); await dialog.waitFor({ state: 'hidden' }) }
   const firstRow = () => dialog.locator('.playback-session-row').first()

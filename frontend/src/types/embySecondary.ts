@@ -1,3 +1,4 @@
+import type { EmbyLibraryAccess } from './memberPlayback'
 import { embyRequest } from './emby'
 
 export type SecondaryDefaultSource = 'primary' | 'assigned' | 'deny'
@@ -31,6 +32,7 @@ export interface SecondaryDraft extends SecondarySettings {
   apiKey: string
 }
 export interface SecondaryEmbyUser {
+  libraryAccess?: EmbyLibraryAccess
   embyUserId: string
   embyName: string
   administrator: boolean

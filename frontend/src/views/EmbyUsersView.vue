@@ -8,7 +8,8 @@ import MemberPlaybackEditor from '../components/MemberPlaybackEditor.vue'
 import UserPlaybackSessions from '../components/UserPlaybackSessions.vue'
 import MemberDeletionPanel from '../components/MemberDeletionPanel.vue'
 import EmbyForeignServerNotice from '../components/EmbyForeignServerNotice.vue'
-import { memberRequest, memberNeedsReview, type MemberBindingResult, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
+import { attentionOwners, groupDirectory, matchesMember, withDirectoryState } from '../lib/member-directory'
+import { type EmbyAccountLibraries, memberRequest, memberNeedsReview, type MemberBindingResult, type MemberProxyPlaybackState, type MemberPlayback, type MemberSettings } from '../types/memberPlayback'
 import { playbackActivity, playbackTargetName, type PlaybackSessionsSnapshot, type PlaybackCardSummary, type UserPlaybackSession } from '../types/userPlayback'
 const props = defineProps<{ token: string }>()
 defineEmits<{ logout: [] }>()
@@ -54,9 +55,12 @@ const playbackSummaries = computed(() => {
 function showPlaybackSessions(userId: string, event: MouseEvent) {
  void playbackSessions.value?.openForUser(userId, event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined)
 }
-const currentMembers = computed(() => members.value.filter(m => !memberNeedsReview(m)))
-const reviewMembers = computed(() => members.value.filter(memberNeedsReview))
-const currentCount = computed(() => members.value.filter(m => m.embyState === 'active' || m.embyState === 'disabled').length)
+const rows = computed(() => groupDirectory(members.value))
+const review = (m: MemberPlayback) => !!m.boundToMemberId || memberNeedsReview(m)
+const currentMembers = computed(() => rows.value.filter(m => !review(m)))
+const reviewMembers = computed(() => rows.value.filter(review))
+const currentCount = computed(() => currentMembers.value.filter(m => m.embyState === 'active' || m.embyState === 'disabled').length)
+const bindingCount = computed(() => currentMembers.value.reduce((n, m) => n + (m.bindings?.length || 0), 0))
 const reviewOpen = ref(false)
 const statusRefreshing = computed(() => members.value.some(m => m.driveStatus?.state === 'pending'))
 let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -80,12 +84,12 @@ function showChildren(owner: string) {
 const busy = computed(() => loading.value || busyUsers.value.size > 0)
 const lifecycle = new AbortController()
 const memberById = computed(() => new Map(members.value.map(m => [m.userId, m])))
-const visible = computed(() => new Set(members.value.filter(m => {
- const term = query.value.trim().toLowerCase()
- const matches = [m.embyName, m.embyId, m.ownerName, m.boundToMemberName].some(value => value?.toLowerCase().includes(term))
-  || m.bindings?.some(b => b.embyName.toLowerCase().includes(term) || b.embyUserId.toLowerCase().includes(term))
+const needsAttention = computed(() => attentionOwners(members.value))
+const visible = computed(() => new Set(rows.value.filter(m => {
+ const matches = matchesMember(m, query.value.trim().toLowerCase())
  const drive = m.boundToMemberId ? memberById.value.get(m.boundToMemberId) : m
- const state = filter.value === 'all' || drive?.source === filter.value || filter.value === 'pending' && ((drive?.driveStatus ? drive.driveStatus.state !== 'ready' : drive?.stage !== 'ready') || m.embyState !== 'active' || m.childPaused || m.childDisabled || m.childRevoked)
+ const state = filter.value === 'all' || drive?.source === filter.value ||
+  (filter.value === 'pending' && (!drive || needsAttention.value.has(m.userId)))
  return matches && state && (!childOwner.value || m.ownerUserId === childOwner.value)
 }).map(m => m.userId)))
 function mark(set: Set<string>, id: string, value: boolean) { if (value) set.add(id); else set.delete(id) }
@@ -112,6 +116,9 @@ async function loadSecondaries() {
   if (!signal.aborted) secondaryReading.value = false
  }
 }
+function sortedDirectory(items: MemberPlayback[]) {
+ return [...items].sort((a, b) => a.embyName.localeCompare(b.embyName, 'zh-CN', { numeric: true }) || a.userId.localeCompare(b.userId))
+}
 async function load(discard = false, checkDrives = true) {
  if (busy.value) return
  if (dirtyUsers.value.size && !discard) { confirmDiscard.value = true; return }
@@ -121,7 +128,7 @@ async function load(discard = false, checkDrives = true) {
  let directoryLoaded = false
  try {
   const [data, serviceStatus] = await Promise.all([memberRequest(props.token, lifecycle.signal, '/users'), memberRequest(props.token, lifecycle.signal, '/settings')])
-  members.value = [...data.members].sort((a: MemberPlayback, b: MemberPlayback) => a.embyName.localeCompare(b.embyName, 'zh-CN', { numeric: true }) || a.userId.localeCompare(b.userId))
+  members.value = sortedDirectory(data.members)
   directoryLoaded = true
   directoryKnown.value = true
   settings.value = data.settings; proxyListening.value = serviceStatus.proxy.listening; statusLoaded.value = true
@@ -138,42 +145,45 @@ async function load(discard = false, checkDrives = true) {
  } }
  finally { loading.value = false; scheduleStatusPoll() }
 }
-function updated(member: MemberPlayback, next: MemberSettings) {
-	statusGeneration++
- members.value = members.value.map(m => m.userId === member.userId ? member : m)
- settings.value = next
+function librariesUpdated(account: EmbyAccountLibraries) {
+ const { serverId, embyUserId, libraryAccess } = account
+ members.value = members.value.map(m => {
+  if (m.embyId === embyUserId && (m.serverId ? m.serverId === serverId : !account.isSecondary)) return { ...m, libraryAccess }
+  if (!m.bindings?.length) return m
+  return { ...m, bindings: m.bindings.map(b => b.serverId === serverId && b.embyUserId === embyUserId ? { ...b, libraryAccess, embyName: account.embyName || b.embyName } : b) }
+ })
+}
+function driveChecked(result: MemberPlayback) {
+ statusGeneration++
+ const { driveStatus, stage, message, checkError, checkedAt } = result
+ members.value = members.value.map(m => m.userId === result.userId ? { ...m, driveStatus, stage, message, checkError, checkedAt } : m)
  scheduleStatusPoll()
 }
-function bindingsUpdated(result: MemberBindingResult) {
+async function snapshotUpdated(result: MemberBindingResult) {
  statusGeneration++
  const directory = memberById.value
- const directoryChanged = directory.size !== result.members.length || result.members.some(m => {
+ const refresh = directory.size !== result.members.length || result.members.some(m => {
   const prev = directory.get(m.userId)
-  return !prev || (prev.boundToMemberId && !m.boundToMemberId)
+  return !prev || (prev.boundToMemberId && !m.boundToMemberId) || !m.libraryAccess || m.bindings?.some(b => !b.libraryAccess)
  })
- // 关联接口返回完整本地快照，未重查 Emby 时仅沿用目录核验结果和子账号计数。
- const refreshed = result.members.map(next => {
-  const prev = directory.get(next.userId)
-  if (!prev || next.embyState) return next
-  return { ...next, embyState: prev.embyState, embyCheckedAt: prev.embyCheckedAt,
-   disabled: prev.disabled, imageTag: prev.imageTag, administrator: prev.administrator,
-   playbackAllowed: prev.playbackAllowed, downloadAllowed: prev.downloadAllowed,
-   childUsed: next.childUsed ?? prev.childUsed }
- })
- if (directoryChanged) {
-  // 暂时保留待核实账号的弹窗与焦点，目录核实完成前不显示独立设置。
-  const returned = new Set(result.members.map(m => m.userId))
-  for (const prev of directory.values()) {
-   if (prev.boundToMemberId && !returned.has(prev.userId)) {
-    refreshed.push({ ...prev, boundToMemberId: undefined, boundToMemberName: undefined, bindingLoginAllowed: undefined, embyState: 'unknown' })
-   }
-  }
- }
- members.value = refreshed.sort((a, b) => a.embyName.localeCompare(b.embyName, 'zh-CN', { numeric: true }) || a.userId.localeCompare(b.userId))
+ members.value = sortedDirectory(result.members.map(m => withDirectoryState(m, directory.get(m.userId))))
  settings.value = result.settings
  scheduleStatusPoll()
- // 纯关联账号解绑后可能从本地快照消失，等编辑器解除忙碌状态后再核验完整目录。
- if (directoryChanged) void nextTick(() => load(false, false))
+ if (!refresh) return
+ // 单独重读目录，补齐实时摘要和解绑后只存在于 Emby 的账号，不重置弹窗及未保存的草稿。
+ loading.value = true
+ try {
+  const data = await memberRequest(props.token, lifecycle.signal, '/users')
+  if (lifecycle.signal.aborted) return
+  members.value = sortedDirectory(data.members)
+  directoryKnown.value = true
+  error.value = ''
+ } catch (e) {
+  if (!lifecycle.signal.aborted) error.value = e instanceof Error ? e.message : '最新成员目录读取失败，请刷新状态。'
+ } finally {
+  loading.value = false
+  scheduleStatusPoll()
+ }
 }
 function proxyPlayback(state: MemberProxyPlaybackState) {
  members.value = members.value.map(member => member.userId === state.userId ? { ...member, proxyPlaybackDisabled: !state.enabled, proxyPlaybackRevision: state.revision } : member)
@@ -202,7 +212,13 @@ function onReturn() {
  if (!busy.value && !dirtyUsers.value.size && !document.querySelector('dialog[open]')) void load(false, false)
  else void readDriveStatuses()
 }
-onBeforeRouteLeave(() => !dirtyUsers.value.size || window.confirm('有未保存的播放账号修改，离开后将丢弃。是否离开？'))
+let requestLeave: (() => Promise<boolean>) | undefined
+function trackDraft(id: string, dirty: boolean, leave: () => Promise<boolean>) {
+ mark(dirtyUsers.value, id, dirty)
+ if (dirty) requestLeave = leave
+ else if (requestLeave === leave) requestLeave = undefined
+}
+onBeforeRouteLeave(() => requestLeave?.() ?? true)
 onMounted(() => {
  void load(false, false)
  window.addEventListener('focus', onReturn)
@@ -211,7 +227,7 @@ onMounted(() => {
 onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.removeEventListener('focus', onReturn); document.removeEventListener('visibilitychange', onReturn) })
 </script>
 <template>
- <ManagementLayout title="用户管理" description="管理播放网盘和子账号；用户播放及媒体库权限由 Emby 管理。" :parent="{ label: '用户与邀请', to: '/users' }" @logout="$emit('logout')">
+ <ManagementLayout title="用户管理" description="管理 115 播放来源、关联 Emby 账号与各账号的可见媒体库。" :parent="{ label: '用户与邀请', to: '/users' }" @logout="$emit('logout')">
   <template #actions><div class="users-page-actions flex flex-wrap justify-end gap-2"><RouterLink to="/helper115#pool" class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">共享小号池</RouterLink><RouterLink to="/users/invites" class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">注册邀请</RouterLink><MemberDeletionPanel ref="deletionPanel" :token="token" :disabled="loading || dirtyUsers.size > 0 || [...busyUsers].some(id => id !== 'deletion')" @busy="mark(busyUsers, 'deletion', $event)" @changed="load(false, false)" /></div></template>
   <EmbyForeignServerNotice ref="foreignNotice" :token="token" class="mb-5" :disabled="busy || dirtyUsers.size > 0"
     @busy="mark(busyUsers, 'archive', $event)" @archived="afterArchive" />
@@ -222,8 +238,8 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
     <button type="button" class="min-h-11 underline disabled:opacity-50" :disabled="secondaryReading" @click="loadSecondaries">{{ secondaryReading ? '正在读取副 Emby 列表…' : '重试读取副 Emby 列表' }}</button>
    </div>
    <div class="users-toolbar-heading">
-    <div class="users-title-group"><h2>Emby 用户 <span>{{ directoryKnown ? currentCount : loading ? '读取中' : '待核实' }}</span></h2><details class="users-help"><summary aria-label="用户管理说明"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9" /><path d="M12 10v6M12 7.5v.5" stroke-linecap="round" /></svg></summary><div class="users-help-panel"><p>用户数包含正常及已停用账号；待核实与待清理记录单独列出。</p><p>“需关注”筛选网盘待就绪或账号异常的记录。刷新同时核实 Emby 用户与网盘状态。</p><p>媒体库、分级、设备及下载权限由 Emby 管理，Cinema115 不会覆盖。所有用户仅允许原文件播放。</p></div></details></div>
-    <div class="users-search"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><input v-model="query" type="search" aria-label="搜索 Emby 用户" placeholder="搜索用户名或 ID" /></div>
+    <div class="users-title-group"><h2>Emby 用户 <span>{{ directoryKnown ? currentCount : loading ? '读取中' : '待核实' }}</span></h2><details class="users-help"><summary aria-label="用户管理说明"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9" /><path d="M12 10v6M12 7.5v.5" stroke-linecap="round" /></svg></summary><div class="users-help-panel"><p>用户数包含正常及已停用的成员，关联账号归入主成员。待核实与待清理记录单独列出。</p><p>“需关注”筛选网盘待就绪或账号异常的记录。刷新同时核实 Emby 用户与网盘状态。</p><p>可单独保存各账号的可见媒体库。分级、设备及下载权限由 Emby 管理。所有用户仅允许原文件播放。</p></div></details><span v-if="bindingCount" class="users-binding-count">含 {{ bindingCount }} 个关联账号</span></div>
+    <div class="users-search"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><input v-model="query" type="search" aria-label="搜索 Emby 用户" placeholder="搜索用户名、ID、备注、服务器或媒体库" /></div>
     <button :disabled="busy" class="users-refresh" @click="load()"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" :class="{ 'is-loading': loading }"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M5.4 7a8 8 0 0 1 13.9 1M4.7 16A8 8 0 0 0 18.6 17" /></svg><span>{{ loading ? '正在刷新…' : '刷新状态' }}</span></button>
    </div>
    <div class="users-filter-row">
@@ -235,17 +251,17 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
   <p v-if="childOwner" class="mb-4 flex items-center gap-3 text-sm text-slate-600 dark:text-slate-300">正在查看 {{ members.find(m => m.userId === childOwner)?.embyName }} 的子账号<button class="text-blue-600 dark:text-[#8daee8]" @click="childOwner = ''; filter = 'all'">显示全部用户</button></p>
   <p v-if="error" role="alert" class="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-[#301a20] dark:text-[#e8788a]">{{ error }}</p>
   <div v-if="confirmDiscard" class="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">刷新会丢弃未保存的修改。<button class="underline" :disabled="busy" @click="load(true)">放弃修改并刷新</button><button @click="confirmDiscard = false">继续编辑</button></div>
-  <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
+  <div class="users-list">
    <div v-for="m in currentMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-    <MemberPlaybackEditor :secondaries="secondaries" :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+    <MemberPlaybackEditor @libraries-updated="librariesUpdated" :secondaries="secondaries" :members="members" @snapshot="snapshotUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @drive-checked="driveChecked" @children="showChildren" @dirty="(dirty, leave) => trackDraft(m.userId, dirty, leave)" @busy="mark(busyUsers, m.userId, $event)" />
    </div>
   </div>
   <details v-if="reviewMembers.length" :open="reviewOpen || !!query || !!childOwner" class="mt-6 rounded-2xl border border-amber-200 bg-white p-5 dark:border-amber-900 dark:bg-slate-900" @toggle="reviewOpen = ($event.target as HTMLDetailsElement).open">
    <summary class="cursor-pointer text-sm font-medium text-amber-800 dark:text-amber-300">待核实 / 待清理记录（{{ reviewMembers.length }}）</summary>
    <p class="my-4 text-xs leading-6 text-slate-500 dark:text-slate-400">保留原业务关联，核实后可预览清理影响。不会因刷新自动清理，也不会关联同名新账号。</p>
-   <div class="grid items-stretch gap-4 md:grid-cols-2 lg:grid-cols-3">
+   <div class="users-list">
     <div v-for="m in reviewMembers" v-show="visible.has(m.userId)" :key="generation + ':' + m.userId" class="min-w-0">
-     <MemberPlaybackEditor :secondaries="secondaries" :members="members" @bindings-updated="bindingsUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @updated="updated" @children="showChildren" @dirty="mark(dirtyUsers, m.userId, $event)" @busy="mark(busyUsers, m.userId, $event)" />
+     <MemberPlaybackEditor @libraries-updated="librariesUpdated" :secondaries="secondaries" :members="members" @snapshot="snapshotUpdated" :token="token" :member="m" :playback="playbackSummaries.get(m.userId)" :playback-activity="playbackActivities.get(m.userId)" :playback-stale="playbackSnapshot.stale" :disabled="loading || [...busyUsers].some(id => id !== m.userId)" :delete-disabled="dirtyUsers.size > 0" @proxy-playback="proxyPlayback" @sessions="showPlaybackSessions" @refresh="load(false, false)" @delete="deletionPanel?.inspect($event)" @drive-checked="driveChecked" @children="showChildren" @dirty="(dirty, leave) => trackDraft(m.userId, dirty, leave)" @busy="mark(busyUsers, m.userId, $event)" />
     </div>
    </div>
    <p v-if="!reviewMembers.some(m => visible.has(m.userId))" class="text-sm text-slate-500 dark:text-slate-400">没有符合筛选条件的待核实或待清理记录</p>
@@ -254,6 +270,9 @@ onBeforeUnmount(() => { lifecycle.abort(); clearTimeout(pollTimer); window.remov
  </ManagementLayout>
 </template>
 <style scoped>
+.users-list { display: flex; flex-direction: column; gap: 10px; container-type: inline-size; }
+.users-binding-count { font-size: 12px; color: var(--ut-muted); }
+.users-toolbar .users-title-group { flex-wrap: wrap; row-gap: 0; }
 .users-toolbar { --ut-bg: #fff; --ut-soft: #f5f7fb; --ut-text: #192b47; --ut-muted: #61718a; --ut-outline: #e5eaf2; --ut-blue: #2563eb; --ut-blue-soft: #eaf1ff; position: relative; margin-bottom: 20px; padding: 16px 18px; border: 1px solid var(--ut-outline); border-radius: 18px; background: var(--ut-bg); color: var(--ut-text); box-shadow: 0 3px 12px #193c7410; }
 .dark .users-toolbar { --ut-bg: rgb(var(--color-slate-900)); --ut-soft: rgb(var(--color-slate-800)); --ut-text: rgb(var(--color-slate-100)); --ut-muted: rgb(var(--color-slate-400)); --ut-outline: rgb(var(--color-slate-700)); --ut-blue: #3769b5; --ut-blue-soft: color-mix(in srgb, var(--ut-bg) 90%, #8daee8); box-shadow: 0 3px 12px rgb(0 0 0 / 12%); }
 .users-toolbar-heading { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 360px) auto; align-items: center; gap: 12px; }

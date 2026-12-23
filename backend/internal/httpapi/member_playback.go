@@ -44,7 +44,12 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 	}
 	guard := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+		limit := int64(4096)
+		// 媒体库较多时，显式选择的 GUID 列表可能超过普通成员表单上限。
+		if c.Request.Method == http.MethodPatch && c.FullPath() == admin.BasePath()+"/members/emby-libraries" {
+			limit = 64 << 10
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
@@ -242,6 +247,7 @@ func RegisterMemberPlayback(member, admin *gin.RouterGroup, s *service.MemberPla
 	manage := admin.Group("/member-playback", guard)
 	members := admin.Group("/members", guard, PortalAdminOnly())
 	registerMemberBindings(group, members, s, fail)
+	registerMemberDetails(members, s, fail)
 	registerMemberProxyPlayback(members, s, fail)
 	registerMemberDeletion(manage, s, fail)
 	registerMemberProxyPlayback(manage, s, fail)

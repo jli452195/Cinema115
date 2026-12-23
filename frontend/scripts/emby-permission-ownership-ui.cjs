@@ -40,9 +40,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    await route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) })
   })
   const base = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
+  await require('./member-library-mock.cjs')(page)
   await page.goto(base + '/users/list')
   await page.getByRole('button', { name: '管理用户 reader', exact: true }).click()
   const userDialog = page.getByRole('dialog', { name: '管理用户', exact: true })
+  await userDialog.getByRole('button', { name: '115 与设置' }).click()
   await userDialog.getByText(members[0].driveStatus.message, { exact: true }).waitFor()
   assert.equal(await page.getByLabel('媒体库同步分组').count(), 0)
   assert.equal(await userDialog.getByLabel('媒体库权限', { exact: true }).count(), 0)

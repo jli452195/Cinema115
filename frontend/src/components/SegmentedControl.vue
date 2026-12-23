@@ -2,8 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { useSlidingIndicator } from '../composables/useSlidingIndicator'
 
-interface Option { value: T; label: string; count?: number | string; disabled?: boolean; title?: string }
-const props = defineProps<{ modelValue: T; options: readonly Option[]; label: string; disabled?: boolean; density?: 'default' | 'compact'; appearance?: 'default' | 'neutral' | 'underline' | 'subtle' | 'mobile-line' | 'pwa-pill' | 'filter-row'; fadeEnd?: boolean }>()
+interface Option { value: T; label: string; count?: number | string; disabled?: boolean; title?: string; dashed?: boolean; description?: string }
+const props = defineProps<{ modelValue: T; options: readonly Option[]; label: string; disabled?: boolean; density?: 'default' | 'compact'; appearance?: 'default' | 'neutral' | 'underline' | 'subtle' | 'mobile-line' | 'pwa-pill' | 'filter-row' | 'soft' | 'choices'; fadeEnd?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [value: T]; change: [value: T] }>()
 const strip = ref<HTMLElement>(), countID = useId()
 const isFilterRow = computed(() => props.appearance === 'filter-row')
@@ -203,8 +203,9 @@ function moveFocus(event: KeyboardEvent) {
 <template>
   <nav ref="strip" :aria-label="label" :aria-disabled="disabled || undefined" class="segmented-control" :class="[density === 'compact' && 'segmented-control-compact', appearance && appearance !== 'default' && `segmented-control-${appearance}`, { 'segmented-control-fade-end': fadeEnd, 'has-scroll-left': canScrollLeft, 'has-scroll-right': canScrollRight, 'is-dragging': isDragging }]" @keydown="moveFocus" @focusin="revealFocused" @scroll.passive="updateScrollEdges" @pointerdown="startDrag" @click.capture="preventDragClick" @dragstart="preventNativeDrag">
     <span v-if="!isFilterRow" class="segmented-control-indicator" :style="indicatorStyle" aria-hidden="true"></span>
-    <button v-for="(option, index) in options" :key="option.value" type="button" :class="isFilterRow ? 'filter-chip' : 'segmented-control-option'" :aria-label="option.label" :aria-describedby="option.count !== undefined ? `${countID}-${index}` : undefined" :aria-pressed="modelValue === option.value" :disabled="disabled || option.disabled" :title="option.title" @click="choose(option)">
+    <button v-for="(option, index) in options" :key="option.value" type="button" :class="[isFilterRow ? 'filter-chip' : 'segmented-control-option', { 'is-dashed': option.dashed }]" :aria-label="option.label" :aria-describedby="option.count !== undefined ? `${countID}-${index}` : undefined" :aria-pressed="modelValue === option.value" :disabled="disabled || option.disabled" :title="option.title" @click="choose(option)">
       <slot name="option" :option="option" :selected="modelValue === option.value">{{ option.label }}</slot>
+      <span v-if="option.description" class="segmented-description">{{ option.description }}</span>
       <span v-if="option.count !== undefined" :id="`${countID}-${index}`" class="segmented-control-count">{{ option.count }}</span>
     </button>
     <slot name="after" :disabled="disabled" />
@@ -319,4 +320,24 @@ function moveFocus(event: KeyboardEvent) {
   .segmented-control-mobile-line .segmented-control-option { padding-inline: 3px; }
 }
 @media (prefers-reduced-motion: reduce) { .segmented-control-option { transition: none; } }
+
+/* 轻底分段与可折行的独立选项共用键盘导航。 */
+.segmented-control.segmented-control-soft { border-radius: 11px; background: rgb(var(--color-slate-100)); }
+.dark .segmented-control-soft { background: rgb(var(--color-slate-800)); }
+.segmented-control-soft .segmented-control-option { padding: 6px 14px; min-height: 32px; font-size: 12.5px; font-weight: 600; }
+.segmented-control-soft .segmented-control-option[aria-pressed=true] { color: rgb(var(--content-primary)); }
+.segmented-control-soft .segmented-control-indicator { background: rgb(var(--surface-card)); box-shadow: 0 1px 3px rgb(15 23 42 / .08); }
+.segmented-control.segmented-control-choices { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; background: transparent; overflow: visible; }
+.segmented-control-choices .segmented-control-indicator { display: none; }
+.segmented-control-choices .segmented-control-option { min-width: 0; max-width: 100%; min-height: 34px; padding: 5px 12px; gap: 6px; font-size: 12.5px; font-weight: 600; border: 1.5px solid transparent; border-radius: 10px; background: rgb(var(--color-slate-100)); transition: color 140ms, background-color 140ms, border-color 140ms; }
+.dark .segmented-control-choices .segmented-control-option { background: rgb(var(--color-slate-800)); }
+.segmented-control-choices .segmented-control-option.is-dashed { border: 1.5px dashed rgb(var(--line-control)); background: transparent; color: rgb(var(--selection-content)); }
+.segmented-control-choices .segmented-control-option[aria-pressed=true], .segmented-control-choices .segmented-control-option:hover:not(:disabled) { background: rgb(var(--selection-surface)); color: rgb(var(--selection-content)); }
+.segmented-control-choices .segmented-control-option[aria-pressed=true] { border: 1.5px solid color-mix(in srgb, rgb(var(--action-primary)) 38%, transparent); }
+.segmented-description { overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 550; opacity: .72; }
+@media (max-width: 639px) {
+  .segmented-control-soft .segmented-control-option { min-height: 38px; padding-inline: 8px; font-size: 12px; }
+  .segmented-control-choices .segmented-control-option { min-height: 38px; padding-inline: 9px; }
+}
+@media (prefers-reduced-motion: reduce) { .segmented-control-choices .segmented-control-option { transition: none; } }
 </style>

@@ -84,7 +84,7 @@ func TestMemberBindingRetireRollbackAndReset(t *testing.T) {
 	must(s.SavePlaybackState(ctx, user, pool))
 	_, err := s.db.ExecContext(ctx, `CREATE TRIGGER fail_pool BEFORE UPDATE ON playback_pool BEGIN SELECT RAISE(ABORT,'pool'); END;`)
 	must(err)
-	if s.CommitMemberEmbyBinding(ctx, b, true, &model.UserPlaybackDocument{}, &model.PlaybackPoolDocument{}) == nil {
+	if s.CommitMemberEmbyBinding(ctx, b, true, &model.UserPlaybackDocument{}, &model.PlaybackPoolDocument{}, "") == nil {
 		t.Fatal("未回滚绑定")
 	}
 	bindings, err := s.MemberEmbyBindings(ctx)
@@ -109,5 +109,96 @@ func TestMemberBindingRetireRollbackAndReset(t *testing.T) {
 	must(err)
 	if len(bindings)+len(users.Leases)+len(users.Stopped)+len(pd.Leases)+len(pd.Assignments) != 0 || users.Generation != 7 || pd.Generation != 8 || pd.Settings.MaxSessions != 5 || users.DevicePolicy.Mode != "parallel" || !blocks["retired"] || !blocks["child"] {
 		t.Fatal("重置后租约或全局设置不正确")
+	}
+}
+
+func TestMigrateEarlyMemberArchiveGuardsToV88(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	// 模拟早期 v85/v87 数据库中 member_archive_guards 仅有 3 列的场景。
+	_, err := s.db.ExecContext(ctx, `
+DROP TABLE member_archive_guards;
+CREATE TABLE member_archive_guards(user_id TEXT PRIMARY KEY, token_version INTEGER NOT NULL, blocked INTEGER NOT NULL);
+INSERT INTO member_archive_guards(user_id, token_version, blocked) VALUES('old-user', 2, 0);
+PRAGMA user_version=87;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("期望版本 %d，实际 %d (err=%v)", schemaVersion, version, err)
+	}
+	if _, err := s.MemberBindingConstraints(ctx, "server-a"); err != nil {
+		t.Fatalf("迁移后查询绑定限制失败: %v", err)
+	}
+	r := model.MemberPlayback{UserID: "old-user"}
+	if err := s.RestoreMemberRestrictions(ctx, &r); err != nil {
+		t.Fatalf("迁移后恢复历史限制失败: %v", err)
+	}
+}
+
+func TestMemberBindingNoteV89(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := model.MemberEmbyBinding{ServerID: "main", MemberID: "owner", EmbyUserID: "old", LoginAllowed: true, UpdatedAt: 123}
+	must(s.SaveMemberEmbyBinding(ctx, old))
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE member_emby_bindings DROP COLUMN note; PRAGMA user_version=88`)
+	must(err)
+	must(s.initialize(ctx))
+	var version int
+	must(s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version))
+	if version != 89 {
+		t.Fatal(version)
+	}
+	rows, err := s.MemberEmbyBindings(ctx)
+	must(err)
+	if len(rows) != 1 || rows[0] != old {
+		t.Fatal("升级未保留旧关联和空备注")
+	}
+	old.Note = "原账号"
+	must(s.UpdateMemberEmbyBinding(ctx, old))
+	b := model.MemberEmbyBinding{ServerID: "side", MemberID: "owner", EmbyUserID: "side-user", Note: "副服备注"}
+	must(s.SaveMemberEmbyBinding(ctx, b))
+	_, err = s.db.ExecContext(ctx, "PRAGMA user_version=88")
+	must(err)
+	must(s.initialize(ctx))
+	rows, err = s.MemberEmbyBindings(ctx)
+	must(err)
+	if len(rows) != 2 || rows[0] != old || rows[1] != b {
+		t.Fatal("幂等迁移或备注读写错误")
+	}
+}
+
+func TestMemberBindingSourceRollback(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := model.MemberPlayback{ServerID: "main", UserID: "candidate", EmbyID: "second", Source: "assigned", Note: "原备注", Stage: "ready", CheckedAt: "旧检查", CheckError: "旧错误", Message: "旧消息"}
+	must(s.SaveEmbyProfile(ctx, model.PortalUser{ID: r.UserID, ServerID: r.ServerID, EmbyID: r.EmbyID}))
+	must(s.SaveMemberPlayback(ctx, r))
+	b := model.MemberEmbyBinding{ServerID: r.ServerID, EmbyUserID: r.EmbyID, MemberID: "owner"}
+	_, err := s.db.ExecContext(ctx, `CREATE TRIGGER fail_bind BEFORE INSERT ON member_emby_bindings BEGIN SELECT RAISE(ABORT,'bind'); END;`)
+	must(err)
+	if s.CommitMemberEmbyBinding(ctx, b, false, &model.UserPlaybackDocument{}, &model.PlaybackPoolDocument{}, r.UserID) == nil {
+		t.Fatal("应回滚来源变更")
+	}
+	records, err := s.MemberPlaybackRecords(ctx)
+	must(err)
+	if len(records) != 1 || records[0].Source != "assigned" || records[0].Note != r.Note || records[0].Stage != r.Stage || records[0].CheckedAt != r.CheckedAt || records[0].CheckError != r.CheckError || records[0].Message != r.Message {
+		t.Fatal("绑定失败却改变了独立来源或备注")
 	}
 }

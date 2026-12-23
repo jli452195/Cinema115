@@ -35,12 +35,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
       else if (p === '/api/me/playback/directory') { writes.push(request.postDataJSON()); data = { source: 'primary', enabled: true, stage: 'ready', canPreparePersonal: true, embyName: 'reader', connected: true, directoryId: '123', directoryAccount: { accountId: 'personal', revision: 1, uid: '700', directoryId: '123', creationUncertain: false } } }
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) })
     })
-    const base = 'http://127.0.0.1:5173'
+    const base = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
+    await require('./member-library-mock.cjs')(page)
     await page.goto(base + '/emby/users')
     for (const name of ['reader', 'owner']) {
       const card = page.locator('article').filter({ has: page.getByRole('heading', { name, exact: true }) })
       await card.getByRole('button', {name:'管理用户 ' + name, exact:true}).click()
       const dialog = page.getByRole('dialog')
+      await dialog.getByRole('button', { name: '115 与设置' }).click()
       await dialog.locator('.member-source-option').filter({ has: page.getByRole('radio', { name: '动态共享池', exact: true }) }).click()
       if (name === 'owner') assert.equal(await dialog.getByRole('radio', { name: '个人网盘', exact: true }).count(), 0)
       await dialog.getByRole('button', { name: '保存更改', exact: true }).click()

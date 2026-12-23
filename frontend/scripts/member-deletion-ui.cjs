@@ -48,6 +48,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
    const data = p === '/api/auth/me' ? { user: { id: 'admin', role: 'admin', username: 'admin' } } : p.endsWith('/accounts') ? { accounts: [] } : { members, settings: { enabled: true, libraryIds: [], allowDownload: false }, proxy: { listening: true }, sessions: [], devicePolicy: { mode: 'parallel', silenceSeconds: 60 } }
    await route.fulfill({ json: data })
   })
+  await require('./member-library-mock.cjs')(page)
   await page.goto((process.env.CINEMA_URL || 'http://127.0.0.1:5173') + '/emby/users')
   const entry = page.locator('.cleanup-trigger'), dialog = page.locator('dialog.deletion-dialog[open]')
   const settle = async () => page.evaluate(async () => { await Promise.all(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished.catch(() => {}))) })
@@ -58,7 +59,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || path.join(os.homed
   const back = async () => { await dialog.getByRole('button', { name: '返回任务列表' }).click(); await dialog.getByRole('heading', { name: '账号清理', exact: true }).waitFor(); await idle() }
   const previewReader = async () => {
    await page.locator('article.user-card').filter({ has: page.getByRole('heading', { name: 'Reader', exact: true }) }).getByRole('button', { name: '管理用户 Reader' }).click()
-   const management = page.locator('dialog.member-dialog[open]'); await management.locator('summary').click(); await management.getByRole('button', { name: '预览删除影响' }).click()
+   const management = page.locator('dialog.member-dialog[open]')
+   await management.getByRole('button', { name: '115 与设置' }).click(); await management.locator('summary').click(); await management.getByRole('button', { name: '预览删除影响' }).click()
    await dialog.getByText('Emby 账号仍存在，将永久删除账号及观看记录', { exact: true }).first().waitFor()
    await dialog.getByText('将同时解除 3 个关联账号。仅解除本地关联，不删除被关联账号的 Emby 账号。').waitFor()
   }

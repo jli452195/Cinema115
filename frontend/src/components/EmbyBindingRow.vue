@@ -25,6 +25,7 @@ function remove() {
   <div class="min-w-0 space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700" role="group" :aria-label="binding.embyName">
     <div class="flex flex-wrap items-center gap-2">
       <strong class="break-all text-sm font-medium text-slate-900 dark:text-slate-100">{{ binding.embyName }}</strong>
+      <span v-if="binding.note" class="break-all text-xs text-slate-600 dark:text-slate-300">{{ binding.note }}</span>
       <span class="text-xs text-slate-500 dark:text-slate-400" :title="binding.embyUserId">ID {{ binding.embyUserId.slice(0, 8) }}</span>
       <span v-if="secondary" class="break-all rounded-md bg-blue-50 px-2 py-1 text-xs text-blue-700 dark:bg-blue-400/10 dark:text-blue-300">副服 {{ server }}</span>
       <span class="rounded-md bg-slate-100 px-2 py-1 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ secondary ? '跨服仅播放' : binding.loginAllowed ? '可登录个人中心' : '仅播放' }}</span>
