@@ -26,6 +26,8 @@ type Identity struct {
 	// 括号或多个年份词元构成明确年份，跨语言名称尚未核实时也不能直接丢弃。
 	YearExplicit   bool `json:"yearExplicit,omitempty"`
 	SeasonExplicit bool `json:"seasonExplicit,omitempty"`
+	// 目录层级来源不入快照，单独保留弱分类证据，避免重启后与明确类型混淆。
+	KindFromCategory bool `json:"kindFromCategory,omitempty"`
 	// 裸年份保留完整片名和“片名＋年份”两种解释，不能直接当作明确声明冲突。
 	AlternativeName         string `json:"alternativeName,omitempty"`
 	AlternativeYear         string `json:"alternativeYear,omitempty"`
@@ -114,7 +116,12 @@ func ParseIdentity(name string, parents ...string) Identity {
 			out.Kind = "movie"
 			out.KindSource = source
 		}
-		value = identityStripGroup(value)
+		// 先从完整原文读取标识、类型和季集声明，再只对片名部分跳过附加标签。
+		if title, year := identityBracketedRelease(strings.TrimSpace(original), &out); year != "" {
+			value = title + " (" + year + ")"
+		} else {
+			value = identityStripGroup(value)
+		}
 		year, strongYear := identityYearDeclaration(value)
 		ambiguousYear := year != nil && i == 0 && !tvContext && !strongYear
 		end := len(value)
@@ -247,6 +254,13 @@ func identityBracketedYear(value string, year []int) bool {
 }
 
 func identityStripGroup(value string) string {
+	// 发布组附带年份时仍整体去除前缀，不能把发布年当作作品发行年。
+	if block := identitySquareBlock.FindStringSubmatch(value); block != nil {
+		parts := identityTitleYear.FindStringSubmatch(strings.TrimSpace(block[1] + block[2]))
+		if parts != nil && identityGroup.MatchString(strings.TrimSpace(parts[1])) {
+			return strings.TrimSpace(value[len(block[0]):])
+		}
+	}
 	if !strings.HasPrefix(value, "[") {
 		return value
 	}

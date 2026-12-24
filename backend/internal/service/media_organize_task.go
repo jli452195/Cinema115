@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"strm115/backend/internal/mediafacts"
@@ -11,11 +12,16 @@ import (
 )
 
 type MediaOrganizeCorrection struct {
-	FileID  string `json:"fileId"`
-	Kind    string `json:"kind,omitempty"`
-	TMDBID  int    `json:"tmdbId,omitempty"`
-	Season  *int   `json:"season,omitempty"`
-	Episode *int   `json:"episode,omitempty"`
+	FileID       string `json:"fileId"`
+	Kind         string `json:"kind,omitempty"`
+	TMDBID       int    `json:"tmdbId,omitempty"`
+	IgnoreTMDBID bool   `json:"ignoreTmdbId,omitempty"`
+	Season       *int   `json:"season,omitempty"`
+	Episode      *int   `json:"episode,omitempty"`
+}
+
+func (input MediaOrganizeCorrection) conflictingIgnore() bool {
+	return input.IgnoreTMDBID && (input.TMDBID > 0 || input.Season != nil || input.Episode != nil)
 }
 
 // 单任务重试仅选择当前视频及其附件，选择范围随检查点保存。
@@ -28,7 +34,7 @@ func (s *MediaOrganizer) Retry(id string, input MediaOrganizeCorrection) (MediaO
 func (s *MediaOrganizer) RetryContext(ctx context.Context, id string, input MediaOrganizeCorrection) (MediaOrganizeTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if input.FileID == "" || input.TMDBID < 0 || input.TMDBID > 0 && input.Kind != "movie" && input.Kind != "tv" ||
+	if input.FileID == "" || input.TMDBID < 0 || input.conflictingIgnore() || input.TMDBID > 0 && input.Kind != "movie" && input.Kind != "tv" ||
 		input.Season != nil && (*input.Season < 0 || *input.Season > 1000) ||
 		input.Episode != nil && (*input.Episode < 0 || *input.Episode > 10000) {
 		return MediaOrganizeTask{}, ErrMediaOrganizeInput
@@ -45,7 +51,7 @@ func (s *MediaOrganizer) RetryContext(ctx context.Context, id string, input Medi
 		if run.ID != id {
 			continue
 		}
-		if s.busyRunLocked(id) || mediaRunActive(run.Status) {
+		if s.busyRunLocked(id) || mediaRunActive(run.Status) || s.eventRecoveryPendingLocked(id) {
 			return MediaOrganizeTask{}, ErrMediaOrganizeBusy
 		}
 		if err := mediaPrepareRetry(run, input); err != nil {
@@ -75,7 +81,7 @@ func (s *MediaOrganizer) RetryContext(ctx context.Context, id string, input Medi
 // 重试准备仅修改传入快照，由调用方统一持久化并登记队列。
 func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) error {
 	pos := slices.IndexFunc(run.Entries, func(e MediaOrganizeEntry) bool { return e.File.MediaType == "video" && e.File.ID == input.FileID })
-	if pos < 0 {
+	if pos < 0 || input.conflictingIgnore() {
 		return ErrMediaOrganizeInput
 	}
 	video := &run.Entries[pos]
@@ -88,10 +94,11 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 	if !unfinished {
 		return fmt.Errorf("%w：当前任务已完成", ErrMediaOrganizeInput)
 	}
-	if video.Status == "done" && (input.TMDBID > 0 || input.Season != nil || input.Episode != nil) {
+	correcting := input.IgnoreTMDBID || input.TMDBID > 0 || input.Season != nil || input.Episode != nil
+	if video.Status == "done" && correcting {
 		return fmt.Errorf("%w：已完成的主文件不能修改，仅可重试失败附件", ErrMediaOrganizeInput)
 	}
-	if input.TMDBID > 0 || input.Season != nil || input.Episode != nil {
+	if correcting {
 		for _, entry := range run.Entries {
 			if !mediaInTask(entry, input.FileID) {
 				continue
@@ -107,16 +114,51 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 	if err := run.prepareRecognition(); err != nil {
 		return err
 	}
-	// 附件按当前文件事实重新判断，不重放上次尝试的回收选择。
-	for j := range run.Entries {
-		if mediaInTask(run.Entries[j], input.FileID) {
-			run.Entries[j].AttachmentKeep = nil
-		}
-	}
 	if video.Status != "done" {
 		old := slices.IndexFunc(run.Groups, func(g MediaOrganizeGroup) bool { return g.ID == video.Group })
 		if old < 0 {
 			return ErrMediaOrganizeInput
+		}
+		group := run.Groups[old]
+		if input.IgnoreTMDBID && group.IgnoreTMDBID {
+			return fmt.Errorf("%w：已忽略旧编号，请直接重试", ErrMediaOrganizeInput)
+		}
+		if input.IgnoreTMDBID && group.TMDBID > 0 {
+			return fmt.Errorf("%w：已匹配作品，请直接更换作品", ErrMediaOrganizeInput)
+		}
+		// 先在副本中核实来源声明，拒绝无效修正时不改动原文件和附件。
+		candidate := *video
+		if candidate.P115Move == nil && candidate.File.Episode == 0 && !candidate.File.EpisodeExplicit && input.Episode == nil {
+			inferred := candidate.File
+			mediaOrganizeFileNumbering(&inferred)
+			if mediaOrganizeHasNumbering(inferred) {
+				candidate.File.Episode, candidate.File.EndEpisode = inferred.Episode, inferred.EndEpisode
+				candidate.File.EpisodeExplicit = inferred.EpisodeExplicit
+			}
+		}
+		if group.TMDBID == 0 && input.TMDBID == 0 {
+			group.Identity = mediaRetryIdentity(run, &candidate, group.Identity)
+		}
+		if input.IgnoreTMDBID && strings.TrimSpace(group.Identity.Name) == "" {
+			return fmt.Errorf("%w：来源中没有可供重搜的片名，请手动选择作品", ErrMediaOrganizeInput)
+		}
+		if input.IgnoreTMDBID && group.Identity.TMDBID == 0 && !mediaHasTMDBIDConflict(group.Identity) {
+			return fmt.Errorf("%w：来源中没有可忽略的 TMDB 编号", ErrMediaOrganizeInput)
+		}
+		// 普通重试也会重新读取原始路径，必须在重建后持续排除已忽略的编号。
+		if input.IgnoreTMDBID || group.IgnoreTMDBID {
+			group.IgnoreTMDBID = true
+			// 按片名重搜时解除目录弱分类，明确类型和季集编号仍约束搜索范围。
+			if group.Identity.KindFromCategory && !group.Identity.SeasonExplicit && !mediaOrganizeHasNumbering(candidate.File) &&
+				input.Season == nil && input.Episode == nil {
+				group.Identity.Kind, group.Identity.KindSource = "", ""
+			}
+			group.Identity.TMDBID, group.Identity.TMDBIDSource, group.Identity.KindFromCategory = 0, "", false
+			conflicts := strings.Split(group.Identity.Conflict, ",")
+			group.Identity.Conflict = strings.Join(slices.DeleteFunc(conflicts, func(code string) bool { return code == "TMDB_ID_CONFLICT" }), ",")
+			if input.IgnoreTMDBID {
+				group.Message, group.ResultCode, candidate.Message = "", "", ""
+			}
 		}
 		// 重试时补齐旧记录缺失的分辨率，保留已有命名标签及目录继承信息。
 		if video.P115Move == nil && video.File.NamingValues[naming.Resolution] == "" {
@@ -125,32 +167,25 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 				return fmt.Errorf("补齐重试文件信息: %w", err)
 			}
 			if resolution := values[naming.Resolution]; resolution != "" {
-				if video.File.NamingValues == nil {
-					video.File.NamingValues = values
+				if candidate.File.NamingValues == nil {
+					candidate.File.NamingValues = values
 				} else {
-					video.File.NamingValues[naming.Resolution] = resolution
+					candidate.File.NamingValues[naming.Resolution] = resolution
 				}
 			}
 		}
-		// 重试仅补解析缺失集数；未核实写入仍使用原计划，已有季数和人工修正保持不变。
-		if video.P115Move == nil && video.File.Episode == 0 && !video.File.EpisodeExplicit && input.Episode == nil {
-			inferred := video.File
-			mediaOrganizeFileNumbering(&inferred)
-			if mediaOrganizeHasNumbering(inferred) {
-				video.File.Episode, video.File.EndEpisode = inferred.Episode, inferred.EndEpisode
-				video.File.EpisodeExplicit = inferred.EpisodeExplicit
-			}
-		}
-		group := run.Groups[old]
-		if group.TMDBID == 0 && input.TMDBID == 0 {
-			group.Identity = mediaRetryIdentity(run, video, group.Identity)
-		}
+		*video = candidate
 		group.ID = "task:" + input.FileID
+		// 人工填写的零集也是明确编号，再次重试时同样保留季集约束。
+		if input.Season != nil || input.Episode != nil || group.Identity.SeasonExplicit || mediaOrganizeHasNumbering(video.File) {
+			group.constrainNumberedKind()
+		}
 		if input.Season != nil {
 			group.Identity.Season, group.Identity.SeasonExplicit = *input.Season, true
 			group.MatchedSeason = mediaOptionalNumber(input.Season)
 		}
 		if input.TMDBID > 0 {
+			group.IgnoreTMDBID = false
 			group.Kind, group.TMDBID = input.Kind, input.TMDBID
 			group.Title, group.Year, group.Message = "", "", ""
 			group.ResultCode = "MATCHED"
@@ -165,6 +200,12 @@ func mediaPrepareRetry(run *MediaOrganizeRun, input MediaOrganizeCorrection) err
 			if mediaInTask(run.Entries[j], input.FileID) {
 				run.Entries[j].Group = group.ID
 			}
+		}
+	}
+	// 附件按当前文件事实重新判断，不重放上次尝试的回收选择。
+	for j := range run.Entries {
+		if mediaInTask(run.Entries[j], input.FileID) {
+			run.Entries[j].AttachmentKeep = nil
 		}
 	}
 	if input.Season != nil {

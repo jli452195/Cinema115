@@ -140,6 +140,45 @@ func TestMediaRecognitionSeasonYearBudget(t *testing.T) {
 	}
 }
 
+func TestMediaRecognitionMissingIDSeasonIntegrity(t *testing.T) {
+	identity := mediafacts.Identity{Name: "Show", Kind: "tv", Season: 2, SeasonExplicit: true, Year: "2025", TMDBID: 42}
+	for _, tc := range []struct {
+		name                                 string
+		others                               int
+		missingSeason, incomplete, wantMatch bool
+	}{
+		{"同年无季列表保持兼容", 0, false, false, true},
+		{"同年明确不存在第二季", 0, true, false, false},
+		{"跨年候选均可排除", mediaRecognitionSeasonLimit, false, false, true},
+		{"跨年候选超出额度", mediaRecognitionSeasonLimit + 1, false, false, false},
+		{"跨年候选缺少日期证据", 1, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []tmdb.Item{{ID: 1, Kind: "tv", Title: identity.Name, Date: "2025-01-01"}}
+			for i := 0; i < tc.others; i++ {
+				items = append(items, tmdb.Item{ID: i + 2, Kind: "tv", Title: identity.Name, Date: "2023-01-01"})
+			}
+			f := newMediaYearMetadata(items...)
+			if tc.missingSeason {
+				f.details["tv:1"].Seasons = []tmdb.SeasonSummary{{Number: 1}}
+			}
+			for _, item := range items[1:] {
+				f.details[fmt.Sprintf("tv:%d", item.ID)].Seasons = []tmdb.SeasonSummary{{Number: 2}}
+				if !tc.incomplete {
+					key := mediaRecognitionSeasonKey{id: item.ID, season: 2}
+					f.seasons[key] = &tmdb.SeasonDetail{Number: 2, Episodes: []tmdb.Episode{{Date: "2024-01-01"}}}
+				}
+			}
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+			if err != nil || (match != nil) != tc.wantMatch || len(f.seasonCalls) != min(tc.others, mediaRecognitionSeasonLimit) ||
+				tc.wantMatch && (match.Detail.ID != 1 || match.Season != 2) ||
+				!tc.wantMatch && (decision.ResultCode != "NO_CANDIDATE" || !strings.Contains(decision.Message, "编号 42")) {
+				t.Fatalf("失效编号的季日期核验错误: %+v %+v %v 请求=%v", match, decision, err, f.seasonCalls)
+			}
+		})
+	}
+}
+
 func TestMediaRecognitionUntypedMovieYear(t *testing.T) {
 	for _, tc := range []struct {
 		source     string

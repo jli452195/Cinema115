@@ -12,60 +12,110 @@ import (
 	"strm115/backend/internal/mediafacts"
 )
 
-// 搜索索引未命中时，电影和剧集的 ID 可能重号。仅在一侧详情精确印证片名和声明时回退。
-func (s *mediaRecognitionSearch) matchUntypedID(ctx context.Context, identity mediafacts.Identity) (*mediaRecognition, MediaRecognitionDecision, error) {
+// 仅展示核对所需的有界摘要，不将上游详情原文写入任务记录。
+func mediaRecognitionWorkSummary(kind string, detail *tmdb.Detail) string {
+	title := strings.TrimSpace(detail.Title)
+	if title == "" {
+		title = strings.TrimSpace(detail.OriginalTitle)
+	}
+	if title == "" {
+		title = "未提供片名"
+	}
+	title = boundedLogText(persistentLogText(strings.Join(strings.Fields(title), " ")), 180)
+	if year := mediaRecognitionYear(detail.Date); len(year) == 4 && strings.Trim(year, "0123456789") == "" {
+		title += " (" + year + ")"
+	}
+	return mediaRecognitionKindLabel(kind) + "《" + title + "》"
+}
+
+// 电影和剧集的编号可能重复。目录分类只决定核验顺序，无分类时仍需排除两侧同时命中。
+func (s *mediaRecognitionSearch) matchIDByTitle(ctx context.Context, identity mediafacts.Identity, kinds ...string) (*mediaRecognition, MediaRecognitionDecision, error) {
 	var match *mediaRecognition
-	title := mediaRecognitionTitle(identity)
-	decision := MediaRecognitionDecision{ResultCode: "NO_CANDIDATE", Message: "明确的 TMDB ID 未找到对应作品"}
-	for _, kind := range []string{"movie", "tv"} {
+	decision := MediaRecognitionDecision{ResultCode: "NO_CANDIDATE"}
+	var summaries []string
+	for _, kind := range kinds {
 		detail, err := s.detail(ctx, kind, identity.TMDBID)
 		if err != nil {
-			return nil, decision, fmt.Errorf("核对未指定类型的 TMDB ID: %w", err)
+			return nil, decision, fmt.Errorf("核对 TMDB ID 对应作品: %w", err)
 		}
 		if detail == nil {
 			continue
 		}
-		decision = MediaRecognitionDecision{ResultCode: "NO_ELIGIBLE_CANDIDATE", Message: "TMDB 详情与来源声明不符，请核对作品"}
-		if detail.Kind != kind || detail.ID != identity.TMDBID || identity.SeasonExplicit && kind != "tv" {
+		summaries = append(summaries, mediaRecognitionWorkSummary(kind, detail))
+		if detail.Kind != kind || detail.ID != identity.TMDBID || identity.Name == "" {
 			continue
 		}
-		if code, _ := mediaRecognitionContentType(identity.ContentType, detail); code != "" {
-			continue
+		candidate, err := s.matchIDDetail(ctx, identity, detail)
+		// 若完整数字片名不符，再用同一份详情核对与明确年份一致的备选解释。
+		if err == nil && candidate == nil && identity.KindFromCategory && identity.AlternativeName != "" &&
+			(identity.Year == "" || identity.Year == identity.AlternativeYear) {
+			candidate, err = s.matchIDDetail(ctx, mediaAlternativeIdentity(identity), detail)
 		}
-		if kind == "movie" && identity.Year != "" {
-			declared, err := strconv.Atoi(identity.Year)
-			released, dateErr := strconv.Atoi(mediaRecognitionYear(detail.Date))
-			if err != nil || dateErr != nil || released < declared-1 || released > declared+1 {
-				continue
-			}
-		}
-		names := []string{detail.Title, detail.OriginalTitle}
-		if !mediaExactName(title, names) {
-			aliases, err := s.alternativeNames(ctx, &mediaRecognitionObservation{item: detail.Item})
-			if err != nil {
-				return nil, decision, fmt.Errorf("核对未指定类型的 TMDB ID 别名: %w", err)
-			}
-			if !mediaExactName(title, aliases) {
-				continue
-			}
-			names = append(names, aliases...)
-		}
-		season, ok, err := s.season(ctx, identity, detail, names, identity.Year)
 		if err != nil {
 			return nil, decision, err
 		}
-		if !ok {
+		if candidate == nil {
 			continue
 		}
 		if match != nil {
-			return nil, MediaRecognitionDecision{ResultCode: "AMBIGUOUS_KIND", Message: "该 TMDB ID 同时匹配电影与剧集，请指定作品类型"}, nil
+			return nil, MediaRecognitionDecision{ResultCode: "AMBIGUOUS_KIND", Message: fmt.Sprintf("TMDB 编号 %d 同时匹配电影与剧集，请指定作品类型", identity.TMDBID)}, nil
 		}
-		match = &mediaRecognition{Detail: detail, Season: season}
+		match = candidate
+		if identity.KindFromCategory {
+			break
+		}
 	}
 	if match != nil {
 		decision = MediaRecognitionDecision{ResultCode: "TMDB_ID", Message: "已核实来源声明的作品及类型"}
+	} else if len(summaries) > 0 {
+		decision.ResultCode = "NO_ELIGIBLE_CANDIDATE"
+		decision.Message = fmt.Sprintf("TMDB 编号 %d 对应%s，与来源声明不符，请核对后手动选择或忽略旧编号重搜", identity.TMDBID, strings.Join(summaries, "、"))
+	} else {
+		decision.Message = fmt.Sprintf("TMDB 编号 %d 在电影和剧集中均不存在（可能已删除或变更），可忽略旧编号按片名重搜或手动选择作品", identity.TMDBID)
 	}
 	return match, decision, nil
+}
+
+// 用详情本身核实来源声明，避免同号作品或过期搜索索引绕过片名、年份和季集约束。
+func (s *mediaRecognitionSearch) matchIDDetail(ctx context.Context, identity mediafacts.Identity, detail *tmdb.Detail) (*mediaRecognition, error) {
+	if identity.SeasonExplicit && detail.Kind != "tv" {
+		return nil, nil
+	}
+	if code, _ := mediaRecognitionContentType(identity.ContentType, detail); code != "" {
+		return nil, nil
+	}
+	if identity.Year != "" {
+		year := mediaRecognitionYear(detail.Date)
+		if identity.KindFromCategory && year != identity.Year {
+			return nil, nil
+		}
+		// 只有无类型电影标识允许邻年。
+		if !identity.KindFromCategory && detail.Kind == "movie" {
+			declared, err := strconv.Atoi(identity.Year)
+			released, dateErr := strconv.Atoi(year)
+			if err != nil || dateErr != nil || released < declared-1 || released > declared+1 {
+				return nil, nil
+			}
+		}
+	}
+	title := mediaRecognitionTitle(identity)
+	names := []string{detail.Title, detail.OriginalTitle}
+	if !mediaExactName(title, names) {
+		aliases, err := s.alternativeNames(ctx, &mediaRecognitionObservation{item: detail.Item})
+		if err != nil {
+			return nil, fmt.Errorf("核对 TMDB ID 对应作品别名: %w", err)
+		}
+		if !mediaExactName(title, aliases) {
+			return nil, nil
+		}
+		names = append(names, aliases...)
+	}
+	identity.Name = title
+	season, ok, err := s.season(ctx, identity, detail, names, identity.Year)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &mediaRecognition{Detail: detail, Season: season}, nil
 }
 
 func (o *mediaRecognitionObservation) matchesYear() bool {
@@ -73,7 +123,48 @@ func (o *mediaRecognitionObservation) matchesYear() bool {
 	return year != "" && strings.HasPrefix(o.item.Date, year)
 }
 
+// 回退只接受四位数字年份或以该年份开头的标准日期，避免把短前缀或五位数当作年份。
+func mediaFallbackYear(date string) string {
+	year := mediaRecognitionYear(date)
+	if year == "" || year == "0000" || strings.Trim(year, "0123456789") != "" || len(date) > 4 && date[4] != '-' {
+		return ""
+	}
+	return year
+}
+
+func (s *mediaRecognitionSearch) matchesYear(date, year string) bool {
+	if s.missingID > 0 {
+		return mediaFallbackYear(date) == year
+	}
+	return strings.HasPrefix(date, year)
+}
+
+// 仅在原编号明确不存在时复筛。直接片名优先于别名，任一层无法证明唯一都保留原诊断。
+func (s *mediaRecognitionSearch) uniqueAfter404(ctx context.Context, year string) (*mediaRecognition, MediaRecognitionDecision, error) {
+	if s.cannotConfirmUnique || year == "" || mediaFallbackYear(year) != year {
+		return nil, *s.decision, nil
+	}
+	observations := make([]*mediaRecognitionObservation, 0, len(s.observations))
+	for _, observation := range s.observations {
+		if observation.item.ID != s.missingID && observation.query.identity.Year == year {
+			observations = append(observations, observation)
+		}
+	}
+	for _, mode := range []string{"exact", "alias"} {
+		match, err := s.choose(ctx, observations, mode)
+		if err != nil || s.cannotConfirmUnique {
+			return nil, *s.decision, err
+		}
+		if match != nil {
+			return match, MediaRecognitionDecision{ResultCode: mediaRecognitionBasisCode(mode), Message: "旧 TMDB 编号不存在，已按片名和年份唯一匹配作品"}, nil
+		}
+	}
+	return nil, *s.decision, nil
+}
+
 func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*mediaRecognitionObservation, mode string) (*mediaRecognition, error) {
+	after404 := s.missingID > 0
+	var unique *mediaRecognition
 	if mode == "alias" {
 		// 先把别名查询额度留给同年候选，保持同组顺序和后续模糊匹配的原始顺序。
 		ordered := make([]*mediaRecognitionObservation, 0, len(observations))
@@ -91,6 +182,12 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 			return nil, err
 		}
 		item, identity := observation.item, observation.query.identity
+		if after404 {
+			identity.TMDBID = 0
+			if unique != nil && item.ID == unique.Detail.ID && item.Kind == unique.Detail.Kind {
+				continue
+			}
+		}
 		if identity.Year == "" && mode == "fuzzy" {
 			continue
 		}
@@ -99,12 +196,15 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		}
 		names := []string{item.Title, item.OriginalTitle}
 		if mode == "alias" {
-			if year := mediaRecognitionYear(item.Date); item.Kind == "movie" && identity.Year != "" && year != "" && year != identity.Year {
+			if year := mediaRecognitionYear(item.Date); !after404 && item.Kind == "movie" && identity.Year != "" && year != "" && year != identity.Year {
 				continue
 			}
 			aliases, err := s.alternativeNames(ctx, observation)
 			if err != nil {
 				s.queryError = fmt.Errorf("查询作品别名: %w", err)
+				if after404 {
+					return nil, s.queryError
+				}
 				continue
 			}
 			names = append(names, aliases...)
@@ -119,7 +219,7 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		}
 		identity.Name = mediaRecognitionTitle(identity)
 		basis, _ := mediaRecognitionNameBasis(observation.query.name, identity.Name, item.Kind, names, mode)
-		if basis == "" {
+		if basis == "" || after404 && !mediaExactName(identity.Name, names) {
 			continue
 		}
 		year := identity.Year
@@ -128,7 +228,7 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		if parentYear && !relatedParent && !identity.YearExplicit {
 			year = ""
 		}
-		if year == "" && mode == "fuzzy" {
+		if year == "" && (mode == "fuzzy" || after404) {
 			continue
 		}
 		detail, err := s.detail(ctx, item.Kind, item.ID)
@@ -138,6 +238,36 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		if detail == nil || detail.ID != item.ID || detail.Kind != item.Kind {
 			continue
 		}
+		stale := detail.Title != item.Title || detail.OriginalTitle != item.OriginalTitle
+		if after404 && stale {
+			// 旧索引只用于召回，别名也必须等到别名层才能参与确认。
+			names = append([]string{detail.Title, detail.OriginalTitle}, names[2:]...)
+			if !mediaExactName(identity.Name, names) {
+				continue
+			}
+			relatedParent = parentYear && mediaRelatedName(identity.ParentName, names)
+			if parentYear && !relatedParent && !identity.YearExplicit {
+				continue
+			}
+		}
+		if identity.TMDBID > 0 && stale {
+			// 旧索引只能召回候选，不能用旧名确认归属。邻年电影仍留给两侧编号核验。
+			if detail.Kind == "movie" && identity.Year != "" && mediaRecognitionYear(detail.Date) != identity.Year {
+				continue
+			}
+			match, err := s.matchIDDetail(ctx, identity, detail)
+			if err != nil {
+				return nil, err
+			}
+			if match == nil {
+				continue
+			}
+			if s.queryError != nil {
+				return nil, s.queryError
+			}
+			s.decision.ResultCode, s.decision.Message = "TMDB_ID", "已核实来源声明的作品及类型"
+			return match, nil
+		}
 		if code, _ := mediaRecognitionContentType(identity.ContentType, detail); code != "" {
 			continue
 		}
@@ -146,10 +276,10 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 			(!identity.YearExplicit && identity.Season != 1 || mediaRecognitionSeasonSubtitle(identity.ParentName, detail, names)) {
 			year = ""
 		}
-		if year == "" && mode == "fuzzy" {
+		if year == "" && (mode == "fuzzy" || after404) {
 			continue
 		}
-		if item.Kind == "movie" && year != "" && !strings.HasPrefix(detail.Date, year) {
+		if item.Kind == "movie" && year != "" && !s.matchesYear(detail.Date, year) {
 			continue
 		}
 		season, ok, err := s.season(ctx, identity, detail, names, year)
@@ -162,11 +292,19 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 		if s.queryError != nil {
 			return nil, s.queryError
 		}
+		if after404 {
+			if unique != nil {
+				s.cannotConfirmUnique = true
+				return nil, nil
+			}
+			unique = &mediaRecognition{Detail: detail, Season: season}
+			continue
+		}
 		// 第一条合格结果核实后立即返回，不为统计候选数量继续请求。
 		s.decision.ResultCode, s.decision.Message = mediaRecognitionBasisCode(basis), "已匹配作品"
 		return &mediaRecognition{Detail: detail, Season: season}, nil
 	}
-	return nil, nil
+	return unique, nil
 }
 
 func mediaRecognitionTitle(identity mediafacts.Identity) string {
@@ -252,6 +390,8 @@ func (s *mediaRecognitionSearch) detail(ctx context.Context, kind string, id int
 	detail, err := s.source.Details(lookup, kind, id)
 	if errors.Is(err, tmdb.ErrNotFound) {
 		detail, err = nil, nil
+	} else if detail == nil && err == nil {
+		err = fmt.Errorf("TMDB 未返回有效作品详情")
 	}
 	s.details[key], s.detailErrors[key] = detail, err
 	return detail, err
@@ -265,18 +405,23 @@ func (s *mediaRecognitionSearch) alternativeNames(ctx context.Context, observati
 	source, ok := s.source.(interface {
 		AlternativeNames(context.Context, string, int) ([]string, error)
 	})
-	if !ok || observation.rank > 3 && !observation.matchesYear() {
+	if !ok || s.missingID == 0 && observation.rank > 3 && !observation.matchesYear() {
 		return nil, nil
 	}
 	if s.aliasCalls >= mediaRecognitionAliasLimit {
+		s.cannotConfirmUnique = true
 		return nil, nil
 	}
 	s.aliasCalls++
 	names, err := source.AlternativeNames(ctx, observation.item.Kind, observation.item.ID)
+	if errors.Is(err, tmdb.ErrNotFound) {
+		s.aliases[key], s.aliasErrors[key] = nil, nil
+		return nil, nil
+	}
 	// 别名只保留本次比较所需的有界文本，外部返回不能使任务快照无限增长。
 	bounded := make([]string, 0, min(len(names), 50))
 	seen := make(map[string]bool, cap(bounded))
-	for _, name := range names {
+	for i, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" || seen[name] || len([]rune(name)) > 200 {
 			continue
@@ -284,6 +429,9 @@ func (s *mediaRecognitionSearch) alternativeNames(ctx context.Context, observati
 		seen[name] = true
 		bounded = append(bounded, name)
 		if len(bounded) == 50 {
+			if s.missingID > 0 && i+1 < len(names) {
+				s.cannotConfirmUnique = true
+			}
 			break
 		}
 	}

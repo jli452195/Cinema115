@@ -72,6 +72,7 @@ type MediaOrganizeEntry struct {
 type MediaOrganizeGroup struct {
 	ID            string              `json:"id"`
 	Identity      mediafacts.Identity `json:"identity"`
+	IgnoreTMDBID  bool                `json:"ignoreTmdbId,omitempty"`
 	Kind          string              `json:"kind,omitempty"`
 	TMDBID        int                 `json:"tmdbId,omitempty"`
 	Title         string              `json:"title,omitempty"`

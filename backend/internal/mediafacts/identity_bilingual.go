@@ -1,12 +1,74 @@
 package mediafacts
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 var identityTitleSeparators = strings.NewReplacer("_", " ", ".", " ")
+
+var identitySquareBlock = regexp.MustCompile(`^(?:\[([^\[\]【】]*)\]|【([^\[\]【】]*)】)`)
+var identityTitleYear = regexp.MustCompile(`^(.+?)[\s\p{Zs}]+((?:19|20)[0-9]{2})$`)
+
+// 仅首个配对方括号内的“片名 空格 年份”构成明确声明，普通发布组和数字片名沿用原解析。
+func identityBracketedRelease(value string, out *Identity) (string, string) {
+	if !strings.HasPrefix(value, "[") && !strings.HasPrefix(value, "【") {
+		return "", ""
+	}
+	block := identitySquareBlock.FindStringSubmatch(value)
+	if block == nil {
+		return "", ""
+	}
+	parts := identityTitleYear.FindStringSubmatch(strings.TrimSpace(block[1] + block[2]))
+	if parts == nil {
+		return "", ""
+	}
+	title, year := strings.TrimSpace(parts[1]), parts[2]
+	if identityGroup.MatchString(title) || !strings.ContainsFunc(title, unicode.IsLetter) || identityBareEpisode.MatchString(title) ||
+		identitySeason.MatchString(title) || identityEpisode.MatchString(title) || coordinateExtraEpisode.MatchString(title) ||
+		identityEpisodeCount.MatchString(title) || identitySpec.MatchString(title) {
+		return "", ""
+	}
+	tail := strings.TrimSpace(identityID.ReplaceAllString(value[len(block[0]):], ""))
+	// 附加标签也可能是另一份片名与年份声明，先排除分辨率和年份范围再逐个核对。
+	checkYears := func(text string) [][]int {
+		years := identityYearIndices(text, true)
+		for _, span := range years {
+			if text[span[0]:span[1]] != year {
+				identityAddConflict(out, "YEAR_CONFLICT")
+				break
+			}
+		}
+		return years
+	}
+	for {
+		tag := identitySquareBlock.FindStringSubmatch(tail)
+		if tag == nil {
+			break
+		}
+		checkYears(tag[1] + tag[2])
+		tail = strings.TrimSpace(tail[len(tag[0]):])
+	}
+	// 只核对规格或季集之前的发行年，分集名和规格中的数字不参与比较。
+	for _, pattern := range []*regexp.Regexp{identitySeason, identityExplicitEpisode, coordinateExtraEpisode, identitySpec, identityVersion, identitySpecial, identityMovieTag} {
+		if loc := pattern.FindStringIndex(tail); loc != nil {
+			tail = tail[:loc[0]]
+		}
+	}
+	// 方括号数字也能表示集号，独立的四位发行年仍需参与一致性校验。
+	if loc := identityEpisode.FindStringIndex(tail); loc != nil && !identityYear.MatchString(tail[loc[0]:loc[1]]) {
+		tail = tail[:loc[0]]
+	}
+	if years := checkYears(tail); len(years) > 0 {
+		tail = tail[:years[0][0]]
+	}
+	if _, english := identityBilingualTitles("[" + title + "]" + tail); english != "" {
+		return "[" + title + "]." + english, year
+	}
+	return title, year
+}
 
 // 先按原始分隔符判断双语边界，避免单侧去掉中文标题的左括号。
 func identityTitles(raw string) (string, string, string) {

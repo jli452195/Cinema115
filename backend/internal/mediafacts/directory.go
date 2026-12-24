@@ -140,7 +140,32 @@ func ResolveFilenameIdentity(facts FilenameFacts, ctx DirectoryContext) Identity
 		}
 	}
 	directoryMergeConflicts(&out, inherited)
+	if out.TMDBID > 0 && facts.Identity.Kind == "" && inherited.Kind != "" && !out.SeasonExplicit && !facts.Coordinate.Found {
+		out.KindFromCategory = ctx.onlyCategoryEvidence(facts.stem)
+	}
 	return out
+}
+
+var directoryTypedID = regexp.MustCompile(`(?i)tmdb:(?:tv|movie):[0-9]+`)
+
+// 分类目录只能提供弱提示。文件或上层目录中的集数、编号和明确类型即使未参与继承，也不能跨类型回退。
+func (ctx DirectoryContext) onlyCategoryEvidence(stem string) bool {
+	strong := func(name string) bool {
+		return identityEpisodeCount.MatchString(name) || coordinateExtraEpisode.MatchString(name) ||
+			coordinateExtraBracketNumber(name) || coordinateExtraBareNumber(name) || directoryTypedID.MatchString(name)
+	}
+	if stem == "" || strong(stem) {
+		return false
+	}
+	category := false
+	for _, fact := range ctx.Ancestors {
+		if fact.Role == DirectoryCategory {
+			category = category || fact.Identity.KindSource == ctx.Identity.KindSource
+		} else if fact.Identity.Kind != "" || strong(fact.Name) || identitySeason.MatchString(fact.Name) || identityMovieTag.MatchString(fact.Name) {
+			return false
+		}
+	}
+	return category
 }
 
 func directoryNormalizePath(value string) (string, error) {
@@ -223,7 +248,7 @@ func directoryFact(name, fullPath, source string) DirectoryFact {
 	case "真人", "真人版", "真人剧", "真人电影", "liveaction":
 		fact.Role, fact.Identity.ContentType, fact.Identity.ContentTypeSource = DirectoryCategory, "live_action", source
 		return fact
-	case "root", "source", "sources", "target", "destination", "inbox", "media", "library", "download", "downloads", "strm", "手动整理", "待整理", "cinema115", "c115整理测试", "整理测试", "待整理目录", "整理完成目录", "整理失败目录", "c115待整理目录", "c115整理完成目录", "c115整理失败目录", "来源", "来源目录", "目标", "目标目录", "根目录":
+	case "root", "source", "sources", "target", "destination", "inbox", "media", "library", "download", "downloads", "strm", "手动整理", "待整理", "cinema115", "c115整理测试", "整理测试", "待整理目录", "整理完成目录", "整理失败目录", "识别失败", "整理失败", "识别失败目录", "c115待整理目录", "c115整理完成目录", "c115整理失败目录", "来源", "来源目录", "目标", "目标目录", "根目录":
 		fact.Role = DirectoryContainer
 		return fact
 	}

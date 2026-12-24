@@ -11,8 +11,122 @@ import (
 	"testing"
 	"time"
 
+	"strm115/backend/internal/client/tmdb"
 	"strm115/backend/internal/mediafacts"
 )
+
+func TestMediaOrganizerRetryNumberingBlocksCategoryFallback(t *testing.T) {
+	const source = "电视剧/作品名 (2025) {tmdb-42}/作品名 (2025).1080p.strm"
+	zero, one, three := 0, 1, 3
+	for _, tc := range []struct {
+		name            string
+		season, episode *int
+	}{
+		{"单独填集号", nil, &three},
+		{"明确第零集", nil, &zero},
+		{"人工第一季", &one, nil},
+		{"特别篇", &zero, &zero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := mediaRegressionRun(source)
+			run.Entries[0].Status = "needs_match"
+			if !run.Groups[0].Identity.KindFromCategory {
+				t.Fatal("输入应只有弱目录类型")
+			}
+			for _, input := range []MediaOrganizeCorrection{
+				{FileID: source, Season: tc.season, Episode: tc.episode}, {FileID: source},
+			} {
+				if err := mediaPrepareRetry(&run, input); err != nil {
+					t.Fatal(err)
+				}
+				if run.Groups[len(run.Groups)-1].Identity.KindFromCategory {
+					t.Fatal("重试不应恢复弱分类回退资格")
+				}
+			}
+			group := &run.Groups[len(run.Groups)-1]
+			if tc.episode != nil {
+				// 模拟旧任务仅在文件上保存人工集号，识别前必须重新复核。
+				group.Identity.KindFromCategory = true
+				if !run.Entries[0].File.EpisodeExplicit || run.Entries[0].File.Episode != *tc.episode {
+					t.Fatal("重试丢失人工集号")
+				}
+			}
+			metadata := newMediaDecisionMetadata(tmdb.Item{ID: 42, Kind: "movie", Title: "作品名", Date: "2025-01-01"})
+			organizer := MediaOrganizer{metadata: metadata}
+			if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.Identity.KindFromCategory ||
+				group.TMDBID != 0 || group.ResultCode != "NO_CANDIDATE" || metadata.detailCalls != 1 {
+				t.Fatalf("有季集证据时不应核对电影: %+v 详情次数=%d %v", group, metadata.detailCalls, err)
+			}
+		})
+	}
+}
+
+func TestMediaOrganizeTaskUntypedNumberingLocksTV(t *testing.T) {
+	const source = "识别失败/作品名 (2025) {tmdb-42}/作品名 (2025).strm"
+	zero, one, three := 0, 1, 3
+	for _, tc := range []struct {
+		name            string
+		season, episode *int
+	}{
+		{"第一季", &one, nil}, {"特别季", &zero, nil}, {"第三集", nil, &three}, {"第零集", nil, &zero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := mediaRegressionRun(source)
+			if run.Groups[0].Identity.Kind != "" {
+				t.Fatal("输入应为无类型任务")
+			}
+			for _, input := range []MediaOrganizeCorrection{
+				{FileID: source, Season: tc.season, Episode: tc.episode}, {FileID: source},
+			} {
+				if err := mediaPrepareRetry(&run, input); err != nil {
+					t.Fatal(err)
+				}
+				if id := run.Groups[len(run.Groups)-1].Identity; id.Kind != "tv" || id.KindFromCategory {
+					t.Fatalf("重试时必须保留剧集类型: %+v", id)
+				}
+			}
+			// 模拟类型尚未持久化的旧任务，识别前仍应根据已有季集约束类型。
+			group := &run.Groups[len(run.Groups)-1]
+			group.Identity.Kind = ""
+			metadata := newMediaDecisionMetadata(tmdb.Item{ID: 43, Kind: "movie", Title: "作品名", Date: "2025-01-01"})
+			organizer := MediaOrganizer{metadata: metadata}
+			if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.Identity.Kind != "tv" ||
+				group.TMDBID != 0 || group.ResultCode != "NO_CANDIDATE" || metadata.detailCalls != 1 ||
+				len(metadata.queries) != 1 || metadata.queries[0].Kind != "tv" {
+				t.Fatalf("有季集的无类型任务不得命中电影: %+v %+v %v", group, metadata.queries, err)
+			}
+		})
+	}
+}
+
+func TestMediaOrganizerMovieSeasonProjection(t *testing.T) {
+	const source = "电视剧/作品名 (2025) {tmdb-42}/作品名 (2025).1080p.strm"
+	run := mediaRegressionRun(source)
+	organizer := MediaOrganizer{metadata: newMediaDecisionMetadata(tmdb.Item{ID: 42, Kind: "movie", Title: "作品名", Date: "2025-01-01"})}
+	if err := organizer.recognize(context.Background(), &run, nil); err != nil {
+		t.Fatal(err)
+	}
+	group := run.Groups[0]
+	if group.Kind != "movie" || group.MatchedSeason != nil || group.Identity.Season != 0 || run.Entries[0].File.Season != 0 {
+		t.Fatalf("电影不应沿用默认季号: %+v", group)
+	}
+	next := mediaRegressionRun(source).Entries[0]
+	next.File.ID = "另一个版本"
+	mediaAppendScanEntries(&run, []MediaOrganizeEntry{next})
+	if len(run.Groups) != 1 || run.Entries[1].File.Season != 0 {
+		t.Fatal("后续批次未复用已确认的电影分组")
+	}
+	one := 1
+	run.Groups[0].Identity.Season, run.Groups[0].MatchedSeason = 1, &one
+	run.Entries[0].File.Season = 1
+	if task := mediaTasks(run)[0]; task.Season != 0 || task.Group.MatchedSeason != nil || task.Entries[0].File.Season != 0 || run.Entries[0].File.Season != 1 {
+		t.Fatal("旧电影快照应仅在历史投影中去掉默认季号")
+	}
+	run.Groups[0].Identity.SeasonExplicit = true
+	if task := mediaTasks(run)[0]; task.Season != 1 || task.Entries[0].File.Season != 1 {
+		t.Fatal("人工明确的季号不能被当作默认值清除")
+	}
+}
 
 func TestMediaOrganizerRetryRebuildsUnmatchedIdentity(t *testing.T) {
 	for _, tc := range []struct {

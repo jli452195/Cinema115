@@ -4,6 +4,8 @@ export interface MediaRule {
 }
 export interface MediaIdentity {
   name: string
+  tmdbId?: number
+  conflict?: string
 }
 export interface MediaEntry {
   file: { id: string; name: string; sourcePath: string; mediaType: string; season: number; episode: number; episodeExplicit?: boolean; endEpisode?: number; namingValues?: Record<string, string> }

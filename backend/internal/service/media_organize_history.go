@@ -185,6 +185,7 @@ func mediaTasks(run MediaOrganizeRun) []MediaOrganizeTask {
 		if e.File.Episode == 0 && !e.File.EpisodeExplicit {
 			e.File.EpisodeExplicit = mediaOrganizeHasNumbering(e.File)
 		}
+		g.clearDefaultMovieSeason(&e.File)
 		entries := append([]MediaOrganizeEntry{e}, companions[e.File.ID]...)
 		at := e.UpdatedAt
 		if at.IsZero() {

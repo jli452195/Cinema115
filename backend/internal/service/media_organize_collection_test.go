@@ -46,10 +46,10 @@ func TestMediaOrganizerMixedCollection(t *testing.T) {
 			add(mixed, fmt.Sprintf("[SAIO-Raws] Nanatsu no Taizai Imashime no Fukkatsu NCED %02d [BD 1920x1080 HEVC-10bit OPUS].mkv", episode), expected{0, 1, 0})
 		}
 	}
-	add(mixed, "[SAIO-Raws] Gekijouban Nanatsu no Taizai Tenkuu no Torawarebito [BD 1920x1080 HEVC-10bit OPUSx2 ASSx2].mkv", expected{101, 1, 0})
-	add("七大罪剧场版 天空的囚人 2018.1080P.内封多国字幕多国音轨", "[DragsterPS] The Seven Deadly Sins the Movie - Prisoners of the Sky [1080p] [Multi-Audio] [Multi-Subs] [6FA5BD15].mkv", expected{101, 1, 0})
-	add("七大罪剧场版 天空的囚人 2018.1080P.内封多国字幕多国音轨", "[Ohys-Raws] Gekijouban Nanatsu no Taizai Tenkuu no Torawarebito (BD 1920x1080 x264 FLACx2).mkv", expected{101, 1, 0})
-	add("七大罪剧场版 光芒诅咒之人 2021.1080P.日语中字", "[BeanSub][The_Seven_Deadly_Sins-Hikari_ni_Norowareshi_Mono_tachi][MOVIE][GB][1080P][x264_AAC].mp4", expected{102, 1, 0})
+	add(mixed, "[SAIO-Raws] Gekijouban Nanatsu no Taizai Tenkuu no Torawarebito [BD 1920x1080 HEVC-10bit OPUSx2 ASSx2].mkv", expected{101, 0, 0})
+	add("七大罪剧场版 天空的囚人 2018.1080P.内封多国字幕多国音轨", "[DragsterPS] The Seven Deadly Sins the Movie - Prisoners of the Sky [1080p] [Multi-Audio] [Multi-Subs] [6FA5BD15].mkv", expected{101, 0, 0})
+	add("七大罪剧场版 天空的囚人 2018.1080P.内封多国字幕多国音轨", "[Ohys-Raws] Gekijouban Nanatsu no Taizai Tenkuu no Torawarebito (BD 1920x1080 x264 FLACx2).mkv", expected{101, 0, 0})
+	add("七大罪剧场版 光芒诅咒之人 2021.1080P.日语中字", "[BeanSub][The_Seven_Deadly_Sins-Hikari_ni_Norowareshi_Mono_tachi][MOVIE][GB][1080P][x264_AAC].mp4", expected{102, 0, 0})
 	for _, name := range []string{
 		"[BeanSub][Nanatsu no Taizai][OAD][01][GB][480P][MP4].mp4",
 		"[BeanSub][Nanatsu no Taizai][OAD][02][GB][576P][MP4].mp4",

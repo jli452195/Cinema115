@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -252,6 +253,35 @@ func TestMediaOrganizeAPIWorkflowAndValidation(t *testing.T) {
 	}
 	if data, err := os.ReadFile(failedFile); err != nil || string(data) != conflictingBody {
 		t.Fatal("删除失败历史不得删除或修改失败目录中的文件", err)
+	}
+	// 冲突任务只在管理员明确忽略来源编号后重新搜索，通过正式接口核对持久化结果。
+	const conflictName = "Work (2024) {tmdb-7} [tmdbid=8].720p.strm"
+	conflictPath := filepath.Join(source, conflictName)
+	if err := os.WriteFile(conflictPath, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(conflictPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(request("POST", "/rules/"+rule.ID+"/run", "", 202).Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+	wait("partial")
+	response = request("GET", "/runs/"+run.ID+"/task?fileId="+url.QueryEscape(conflictName), "", 200)
+	var conflict mediaOrganizeTaskResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &conflict); err != nil || conflict.Group.Identity.TMDBID != 7 ||
+		conflict.Group.Identity.Conflict != "TMDB_ID_CONFLICT" || !strings.Contains(conflict.Message, "多个冲突的 TMDB 编号") {
+		t.Fatalf("冲突编号未出现在任务详情中: %+v %v", conflict, err)
+	}
+	request("POST", "/runs/"+run.ID+"/retry", fmt.Sprintf(`{"fileId":%q,"ignoreTmdbId":true,"kind":"movie","tmdbId":42}`, conflictName), 400)
+	response = request("POST", "/runs/"+run.ID+"/retry", fmt.Sprintf(`{"fileId":%q,"ignoreTmdbId":true}`, conflictName), 202)
+	var queued mediaOrganizeTaskResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &queued); err != nil || queued.Group.Identity.TMDBID != 0 || queued.Group.Identity.Conflict != "" {
+		t.Fatalf("忽略编号后仍返回旧声明: %+v %v", queued, err)
+	}
+	wait("completed")
+	if len(run.Groups) != 1 || run.Groups[0].TMDBID != 42 || !run.Groups[0].IgnoreTMDBID {
+		t.Fatal("重新搜索的作品和忽略状态未保存", run.Groups)
 	}
 	request("POST", "/rules/missing/stop", "", 400)
 	var stopped struct{ Rule service.MediaOrganizeRule }

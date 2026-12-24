@@ -8,6 +8,65 @@ import (
 	"strm115/backend/internal/releaseparse"
 )
 
+func TestIdentityBracketedRelease(t *testing.T) {
+	for _, tc := range []struct {
+		file, name, chinese, english, year string
+	}{
+		{"[超时空辉夜姬！ 2026][中日双语字幕].Cosmic.Princess.Kaguya.2026.V1.1080p.BluRay.Remux.AVC.TrueHD.5.1.2Audio-AnimeF@ADE.strm",
+			"超时空辉夜姬！ Cosmic Princess Kaguya", "超时空辉夜姬！", "Cosmic Princess Kaguya", "2026"},
+		{"[美人猎色 1994][箭影版原盘 DIY 简繁字幕][LPCM 2.0][Audies][35.57G].strm", "美人猎色", "", "", "1994"},
+		{"【作品名　2025】[标签]【版本】.Sample.Title.v2.1080p.strm", "作品名 Sample Title", "作品名", "Sample Title", "2025"},
+		{"[Sample Title 2025][标签].1080p.strm", "Sample Title", "", "", "2025"},
+	} {
+		got := ParseFilename(tc.file).Identity
+		if got.Name != tc.name || got.ChineseTitle != tc.chinese || got.EnglishTitle != tc.english ||
+			got.Year != tc.year || !got.YearExplicit || got.AlternativeName != "" || got.Conflict != "" {
+			t.Errorf("%s 首括号片名与年份提取错误: %+v", tc.file, got)
+		}
+	}
+}
+
+func TestIdentityBracketedReleaseBoundaries(t *testing.T) {
+	for _, prefix := range []string{"[ANi]", "[LoliHouse]", "[ReinForce]", "[JYFanSub]", "[DHR]", "[1917]", "[2012]",
+		"[01]", "[S01E01]", "[2026 01]", "[1917 2025]", "[S01E01 2025]", "[ 2025]", "[片名.2025]", "[片名 2025】"} {
+		if _, year := identityBracketedRelease(prefix+".Other.Title.2026", &Identity{}); year != "" {
+			t.Errorf("不应将 %s 拆作片名和年份", prefix)
+		}
+	}
+	for _, file := range []string{
+		"[片名 2025][字幕].Title.2026.1080p.strm", "【片名 2025】【2026】.strm", "[片名 2025].Title.[2026].strm",
+		"[片名 2025][Other Title 2026].strm", "【片名 2025】[标签]【Other Title (2026)】.Title.2025.strm",
+	} {
+		if got := ParseFilename(file).Identity; got.Conflict != "YEAR_CONFLICT" {
+			t.Errorf("矛盾年份未拦截: %+v", got)
+		}
+	}
+	for _, prefix := range []string{"[LoliHouse 2025]", "【某字幕组 2025】", "[Example-Raws 2025]"} {
+		got := ParseFilename(prefix + " Real.Title (2024).1080p.strm").Identity
+		if got.Name != "Real Title" || got.Year != "2024" || got.Conflict != "" {
+			t.Errorf("%s 不应抢占作品标题或年份: %+v", prefix, got)
+		}
+	}
+	if got := ParseFilename("[片名 2025][Other Title 2025][1920x1080][tmdbid=2026].strm").Identity; got.Conflict != "" || got.Year != "2025" || got.TMDBID != 2026 {
+		t.Errorf("同年、分辨率或标识不应误报年份冲突: %+v", got)
+	}
+	for _, file := range []string{
+		"[作品名 2025][tmdbid=42][字幕].S01E01v2.strm",
+		"【作品名 2025】【标签】[S01E01]{tmdb-42}.strm",
+	} {
+		facts := ParseFilename(file)
+		got := facts.Identity
+		if got.Name != "作品名" || got.Year != "2025" || got.TMDBID != 42 || got.Kind != "tv" || got.Season != 1 ||
+			!got.SeasonExplicit || !facts.Coordinate.Valid || facts.Coordinate.Numbering.Episode != 1 || got.Conflict != "" {
+			t.Errorf("附加括号不能遮住坐标和标识: %+v", facts)
+		}
+	}
+	got := ParseFilename("[中文].English.2021.S01E01.strm").Identity
+	if got.ChineseTitle != "中文" || got.EnglishTitle != "English" || got.Year != "2021" || got.Kind != "tv" || got.Season != 1 {
+		t.Errorf("普通双语剧集解析发生变化: %+v", got)
+	}
+}
+
 func TestIdentityBilingualBareYear(t *testing.T) {
 	if got := ParseIdentity("[中文名].EnglishName.1985.mkv"); got.AlternativeChineseTitle != "中文名" || got.AlternativeEnglishTitle != "EnglishName" || got.AlternativeYear != "1985" {
 		t.Fatalf("独立括号中的完整中文名应和英文名分离: %+v", got)

@@ -5,6 +5,30 @@ import (
 	"testing"
 )
 
+func TestResolveIdentityFailureContainers(t *testing.T) {
+	for _, dir := range []string{"识别失败", "整理失败", "识别失败目录"} {
+		const name = "某作品 (2025).strm"
+		ctx, err := ParseDirectoryContext("/root", dir+"/"+name)
+		if err != nil || ctx.WorkPath != "" || ctx.Ancestors[0].Role != DirectoryContainer {
+			t.Fatalf("失败目录不应提供作品信息: %+v %v", ctx, err)
+		}
+		if got := ResolveIdentity(name, ctx); got.ParentName != "" || got.Name != "某作品" || got.Year != "2025" {
+			t.Fatalf("失败目录污染文件声明: %+v", got)
+		}
+	}
+	const title = "2025年中央广播电视总台春节联欢晚会"
+	const file = title + " (2025) - 360p.Ultra HDTV.AVS3-P2.IEEE1857.10.10-bit.MP2 2.0.strm"
+	const dir = "识别失败/" + title + " (2025) {tmdb-1425518}"
+	ctx, err := ParseDirectoryContext("/root", dir+"/"+file)
+	if err != nil || ctx.WorkPath != "/root/"+dir || ctx.Ancestors[1].Role != DirectoryContainer {
+		t.Fatalf("未正确识别作品目录: %+v %v", ctx, err)
+	}
+	if got := ResolveIdentity(file, ctx); got.Name != title || got.Year != "2025" || got.ParentName != "" ||
+		got.TMDBID != 1425518 || got.Kind != "" || got.KindFromCategory || got.Conflict != "" {
+		t.Fatalf("应保留无类型的作品编号: %+v", got)
+	}
+}
+
 func TestResolveIdentityUsesDirectoryRolesAndAllAncestors(t *testing.T) {
 	ctx, err := ParseDirectoryContext("/Cinema115/待整理目录", "剧集/日番/作品 (2024) {tmdb-42}/1080p HEVC/Season 02/[CHS]/S02E03 - 第 3 话.mkv")
 	if err != nil {

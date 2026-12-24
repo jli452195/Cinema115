@@ -310,6 +310,10 @@ async function loadingModels(browser) {
   records[43] = row(44, 'done', { title: 'needle_% 已成功' })
   records.push(row(47, 'running', { title: 'needle_% 正在整理', canDelete: false }), row(48, 'done', { runId: 'active-run' }), row(49, 'running', { runId: 'active-run', canDelete: false }))
   const calls = [], errors = [], passed = [], taskResponses = new Map(), missingTasks = new Set()
+  const recognitionCases = new Map()
+  // 后端把已排队的整理批次投影为运行中的单条任务。
+  const queuedTask = { status: 'running', message: '已排队，等待整理', canRetry: false, canDelete: false }
+  let rejectRecognition = false
   let heldHistory, heldTask, detailFailure, queueRetry = false, loseDelete = false, compactDetails = false, attachmentStateCases = false, completedMain = false, retrySucceeds = false, activity = [{ runId: 'scanning-run', ruleName: '目录监控', status: 'scanning', message: '正在扫描来源目录', at: records[0].at }]
   const category = item => item.status
   await context.route('**/api/**', async route => {
@@ -336,6 +340,19 @@ async function loadingModels(browser) {
       }
     } else if (endpoint === '/api/admin/tmdb/browse') {
       data = { items: [{ id: 4242, kind: 'tv', title: 'Corrected Work', date: '2024-01-01' }] }
+    } else if (endpoint.endsWith('/retry') && method === 'POST' && body.ignoreTmdbId) {
+      if (rejectRecognition) return route.fulfill({ status: 409, json: { error: '文件移动待核实，暂时不能忽略旧编号' } })
+      const item = records.find(item => item.fileId === body.fileId)
+      const task = clone(taskResponses.get(body.fileId))
+      const identity = task.group.identity
+      delete identity.tmdbId
+      identity.conflict = identity.conflict?.split(',').filter(code => code !== 'TMDB_ID_CONFLICT').join(',')
+      delete task.group.message
+      delete task.entries[0].message
+      recognitionCases.set(body.fileId, { identity })
+      Object.assign(item, queuedTask)
+      data = { ...task, ...item }
+      taskResponses.set(body.fileId, clone(data))
     } else if (endpoint.endsWith('/retry') && method === 'POST') {
       const item = records.find(item => item.fileId === body.fileId), task = clone(taskResponses.get(body.fileId))
       assert.ok(item, 'retry must address the selected fixture')
@@ -343,7 +360,7 @@ async function loadingModels(browser) {
       if (body.season !== undefined) task.entries[0].file.season = body.season
       if (body.episode !== undefined) Object.assign(task.entries[0].file, { episode: body.episode, episodeExplicit: true })
       Object.assign(item, { title: task.group.title, kind: task.group.kind, season: task.entries[0].file.season, episode: task.entries[0].file.episode, episodeExplicit: task.entries[0].file.episodeExplicit, ...(item.status === 'done' ? { canRetry: false, canDelete: false } : { status: retrySucceeds ? 'done' : 'failed', canRetry: !retrySucceeds, canDelete: true, at: new Date().toISOString() }) })
-      if (queueRetry) Object.assign(item, { status: 'running', canRetry: false, canDelete: false })
+      if (queueRetry) Object.assign(item, queuedTask)
       if (retrySucceeds) task.entries.forEach(entry => { entry.status = 'done'; entry.message = '' })
       data = { ...task, ...clone(item) }
       taskResponses.set(item.fileId, clone(data))
@@ -357,6 +374,13 @@ async function loadingModels(browser) {
       const item = records.find(item => item.fileId === url.searchParams.get('fileId'))
       assert.ok(item, 'detail must address an existing record')
       data = { ...clone(item), rule, group: { id: '1', kind: 'tv', tmdbId: 42, title: item.title, identity: { name: 'Work' } }, entries: [{ file: { id: item.fileId, name: item.name, sourcePath: item.name, mediaType: 'video', season: item.season, episode: item.episode, episodeExplicit: item.episodeExplicit }, status: item.status === 'done' ? 'done' : 'error', target: item.target }] }
+      if (recognitionCases.has(item.fileId)) {
+        const { identity, message, primaryMessage, tmdbId, p115Move, attachmentMove, detailStatus } = recognitionCases.get(item.fileId)
+        Object.assign(data.group, { identity, message, tmdbId })
+        Object.assign(data.entries[0], { p115Move, message: primaryMessage })
+        if (attachmentMove) data.entries.push({ file: { id: 'subtitle-' + item.fileId, name: 'Work.ass', sourcePath: 'Work.ass', mediaType: 'subtitle' }, videoId: item.fileId, status: 'error', p115Move: attachmentMove })
+        if (detailStatus) data.status = detailStatus
+      }
       if (item.prewrite && item.status === 'running') Object.assign(data.entries[0], { status: 'ready', p115Move: { phase: 'prepared' }, message: '模拟旧失败消息：文件移动结果尚未确认，请重试' })
       if (item.attachmentFailed) data.entries.push({ file: { id: `subtitle-${item.fileId}`, name: 'Work.ass', sourcePath: 'Work.ass', mediaType: 'subtitle' }, videoId: item.fileId, status: item.attachmentFinished ? 'done' : 'error', message: item.attachmentFinished ? '' : '字幕整理失败' })
       if (compactDetails) {
@@ -389,6 +413,14 @@ async function loadingModels(browser) {
   const statusButton = label => page.getByRole('group', { name: '记录状态', exact: true }).getByRole('button', { name: label, exact: true })
   const readCount = () => calls.filter(call => call.endpoint.endsWith('/history') && call.method === 'GET').length
   const deleteCalls = () => calls.filter(call => call.endpoint.endsWith('/history') && call.method === 'DELETE')
+  // 重试回执会先回填列表，等随后的列表请求和详情刷新都结束再继续操作。
+  async function retryAndWaitForRefresh(button) {
+    await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/admin/media-organize/history' && response.ok()),
+      button.click(),
+    ])
+    await page.locator('.mo-history-grid[aria-busy="false"]').waitFor()
+  }
   try {
     await fs.mkdir('test-results', { recursive: true })
     await page.goto(origin + '/media/organize/history?page=2'); await section.locator('.mo-result').first().waitFor()
@@ -551,13 +583,113 @@ async function loadingModels(browser) {
     await detail.getByRole('alert').filter({ hasText: '请填写有效的目标季集' }).waitFor()
     assert.equal(calls.filter(call => call.endpoint.endsWith('/retry')).length, zeroRetryCount)
     await detail.getByRole('spinbutton', { name: '集', exact: true }).fill('0')
-    await detail.getByRole('button', { name: '保存并重试此任务', exact: true }).click()
+    await retryAndWaitForRefresh(detail.getByRole('button', { name: '保存并重试此任务', exact: true }))
     await detail.getByRole('button', { name: '重试此任务', exact: true }).waitFor()
     assert.deepEqual(calls.filter(call => call.endpoint.endsWith('/retry')).at(-1).body, { fileId: 'video-59', season: 2, episode: 0 })
     assert.match(await detail.innerText(), /S02E00/)
     await detail.getByRole('button', { name: '关闭', exact: true }).click()
     passed.push('明确 S02E00 在列表和详情正常显示，未识别的默认零值不显示为 E00，集号输入允许零')
     passed.push('未知零值仅更改季号仍阻止提交；用户明确填写零集后允许保存，重试回执保留 E00')
+
+    // 来源编号与已匹配的作品编号分开模拟，避免错误地允许覆盖已确认的匹配。
+    const oldIdentity = { name: 'Work', tmdbId: 1425518 }
+    const invalidIdMessage = '来源中的 TMDB 编号 1425518 已失效，请按片名重新识别或手动匹配作品。'
+    const recognitionFixtures = [
+      { identity: oldIdentity, message: invalidIdMessage, primaryMessage: invalidIdMessage },
+      { identity: { name: 'Work', conflict: 'YEAR_CONFLICT,TMDB_ID_CONFLICT' }, message: '文件名与目录中的 TMDB 编号冲突。', primaryMessage: '无法确认主文件对应的作品。' },
+      { identity: { name: '', tmdbId: 1425518 } },
+      { identity: oldIdentity, tmdbId: 42, message: '目标文件已存在。', primaryMessage: '目标文件已存在。' },
+      { identity: oldIdentity, p115Move: { phase: 'prepared' } },
+      { identity: oldIdentity, attachmentMove: { phase: 'prepared' } },
+      { identity: { name: 'Work', conflict: 'OTHER_TMDB_ID_CONFLICT' } },
+      { identity: oldIdentity, canRetry: false },
+      { identity: oldIdentity, status: 'done' },
+      { identity: oldIdentity, status: 'running' },
+      // 独立模拟直接读取 queued 的兼容场景，不依赖重试与刷新之间的瞬时状态。
+      { identity: oldIdentity, status: 'running', detailStatus: 'queued', canRetry: false },
+    ]
+    records = recognitionFixtures.map((fixture, i) => {
+      const item = row(70 + i, fixture.status || 'failed', { canRetry: fixture.canRetry ?? true })
+      recognitionCases.set(item.fileId, fixture)
+      return item
+    })
+    await page.goto(origin + '/media/organize/history')
+    const ignoreId = detail.getByRole('button', { name: '忽略旧编号重搜', exact: true })
+    const matchWork = detail.getByRole('button', { name: '匹配作品', exact: true })
+    const openRecognition = async item => {
+      await section.getByRole('button', { name: `查看${item.name}的整理记录`, exact: true }).click()
+      await detail.waitFor()
+    }
+    const closeRecognition = async () => {
+      await detail.getByRole('button', { name: '关闭', exact: true }).click()
+      await detail.waitFor({ state: 'detached' })
+    }
+    for (const item of records.slice(2)) {
+      await openRecognition(item)
+      const fixture = recognitionCases.get(item.fileId)
+      if (fixture.attachmentMove) {
+        await detail.locator('.mo-attachment-list').getByText('Work.ass', { exact: true }).waitFor()
+        assert.equal(await detail.getByRole('button', { name: '重试此任务', exact: true }).isEnabled(), true)
+      }
+      if (fixture.tmdbId) await detail.locator('.mo-file').getByText(fixture.primaryMessage, { exact: true }).waitFor()
+      if (fixture.detailStatus === 'queued') await detail.locator('.mo-title .mo-chip').filter({ hasText: /^排队中$/ }).waitFor()
+      assert.equal(await ignoreId.count(), 0, item.fileId)
+      await closeRecognition()
+    }
+    await openRecognition(records[0])
+    await ignoreId.waitFor()
+    assert.match(await ignoreId.getAttribute('title'), /按片名/)
+    const season = detail.getByRole('spinbutton', { name: '季', exact: true })
+    await season.fill('2')
+    assert.equal(await ignoreId.count(), 0)
+    await season.fill('1')
+    await ignoreId.waitFor()
+    await matchWork.click()
+    await detail.getByRole('textbox', { name: '搜索 TMDB 作品' }).waitFor()
+    assert.equal(await ignoreId.count(), 0)
+    await closeRecognition()
+    for (const [i, width] of [1440, 375].entries()) {
+      const item = records[i], { message, primaryMessage } = recognitionFixtures[i]
+      const diagnostic = detail.getByText(message, { exact: true })
+      await page.setViewportSize({ width, height: 900 })
+      await openRecognition(item)
+      await detail.locator('.mo-work-summary').getByText(message, { exact: true }).waitFor()
+      assert.equal(await diagnostic.count(), 1, '未匹配作品的诊断文案只展示一次')
+      if (primaryMessage !== message) await detail.locator('.mo-file').getByText(primaryMessage, { exact: true }).waitFor()
+      await matchWork.waitFor()
+      await ignoreId.waitFor()
+      for (const dark of [false, true]) {
+        await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark)
+        await page.screenshot({ path: `test-results/media-ignore-tmdb-${width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' })
+        assert(await detail.evaluate(dialog => [document.documentElement, dialog,
+          ...dialog.querySelectorAll('.floating-dialog-body,.mo-work,.mo-work>header,.mo-work-actions,.mo-work-actions button')]
+          .every(el => el.scrollWidth <= el.clientWidth)), `重搜操作溢出 ${width}px 深色=${dark}`)
+      }
+      if (i === 0) {
+        assert.equal((await ignoreId.boundingBox()).y, (await matchWork.boundingBox()).y)
+        rejectRecognition = true
+        await ignoreId.click()
+        await detail.getByRole('alert').filter({ hasText: '文件移动待核实' }).waitFor()
+        assert(await ignoreId.isEnabled())
+        rejectRecognition = false
+      }
+      const before = calls.length
+      await retryAndWaitForRefresh(ignoreId)
+      await detail.locator('.mo-title .mo-chip').filter({ hasText: /^整理中$/ }).waitFor()
+      assert.equal(await ignoreId.count(), 0)
+      assert.equal(await diagnostic.count(), 0)
+      assert.equal(await detail.getByRole('alert').count(), 0)
+      await closeRecognition()
+      const card = section.getByRole('button', { name: `查看${item.name}的整理记录`, exact: true })
+      await card.getByText('整理中', { exact: true }).waitFor()
+      await card.getByText('已排队，等待整理', { exact: true }).waitFor()
+      const writes = calls.slice(before).filter(call => call.method === 'POST')
+      assert.equal(writes.length, 1)
+      assert.equal(writes[0].endpoint, `/api/admin/media-organize/runs/${item.runId}/retry`)
+      assert.deepEqual(writes[0].body, { fileId: item.fileId, ignoreTmdbId: true })
+      assert(calls.slice(before).some(call => call.endpoint.endsWith('/history') && call.method === 'GET'))
+    }
+    passed.push('来源 TMDB 编号失效或冲突时按片名重搜，覆盖诊断、互斥条件、失败重试、请求体、排队回执和双主题布局')
 
     compactDetails = true
     records = [row(61, 'failed', { name: 'Northern Story (2026) - S00E01 - 2160p.WEB-DL.H265.DDP 2.0.strm', title: 'Northern Story', season: 0, episode: 1 })]
@@ -663,16 +795,15 @@ async function loadingModels(browser) {
     await detail.getByRole('alert').filter({ hasText: '请填写有效的目标季集' }).waitFor()
     assert.equal(retries().length, retriesBeforeInvalid)
     await detail.getByRole('spinbutton', { name: '集', exact: true }).fill('0')
-    await detail.getByRole('button', { name: '保存并重试此任务', exact: true }).click()
+    await retryAndWaitForRefresh(detail.getByRole('button', { name: '保存并重试此任务', exact: true }))
     await detail.getByRole('button', { name: '重试此任务', exact: true }).waitFor()
     assert.deepEqual(retries().at(-1).body, { fileId: 'video-62', season: 0, episode: 0, kind: 'tv', tmdbId: 4242 })
     assert.match(await detail.innerText(), /S00E00/)
     assert.equal(new URLSearchParams(calls.find(call => call.endpoint === '/api/admin/tmdb/browse').query).get('query'), 'Corrected Work')
-    await detail.getByRole('button', { name: '重试此任务', exact: true }).click()
-    await page.waitForFunction(() => !document.querySelector('.mo-footer .mo-primary')?.disabled)
+    await retryAndWaitForRefresh(detail.getByRole('button', { name: '重试此任务', exact: true }))
     assert.deepEqual(retries().at(-1).body, { fileId: 'video-62' })
     retrySucceeds = true
-    await detail.getByRole('button', { name: '重试此任务', exact: true }).click()
+    await retryAndWaitForRefresh(detail.getByRole('button', { name: '重试此任务', exact: true }))
     await detail.getByText('成功', { exact: true }).waitFor()
     await page.waitForFunction(() => document.querySelectorAll('.mo-result').length === 1)
     assert.equal(await section.getByRole('button', { name: '查看Work.S01E62.mkv的整理记录', exact: true }).count(), 0)
@@ -737,7 +868,7 @@ async function loadingModels(browser) {
     records = [row(65, 'failed'), row(66, 'failed')]
     await page.goto(origin + '/media/organize/history?status=failed'); await section.locator('.mo-result').first().click()
     queueRetry = true
-    await detail.getByRole('button', { name: '重试此任务', exact: true }).click()
+    await retryAndWaitForRefresh(detail.getByRole('button', { name: '重试此任务', exact: true }))
     await detail.locator('.mo-title .mo-chip').filter({ hasText: /^整理中$/ }).waitFor()
     queueRetry = false
     await section.getByRole('button', { name: '查看Work.S01E66.mkv的整理记录', exact: true }).waitFor()

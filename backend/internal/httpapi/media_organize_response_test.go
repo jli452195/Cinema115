@@ -74,6 +74,22 @@ func TestMediaOrganizeTaskResponsePreservesPresentationWithoutExecutionContext(t
 	}
 }
 
+func TestMediaOrganizeTaskResponseSourceTMDBIDConflict(t *testing.T) {
+	task := service.MediaOrganizeTask{Group: service.MediaOrganizeGroup{
+		Identity: mediafacts.Identity{Name: "作品", TMDBID: 1425518, Conflict: "CONTENT_TYPE_CONFLICT,TMDB_ID_CONFLICT"},
+	}}
+	raw, err := json.Marshal(mediaOrganizeTaskOutput(task).Group.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, map[string]any{
+		"name": "作品", "tmdbId": float64(1425518), "conflict": task.Group.Identity.Conflict,
+	}) {
+		t.Fatalf("任务详情缺少来源编号和冲突: %s %v", raw, err)
+	}
+}
+
 func TestMediaOrganizeTaskResponseDistinguishesExplicitZeroEpisode(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		task := service.MediaOrganizeTask{

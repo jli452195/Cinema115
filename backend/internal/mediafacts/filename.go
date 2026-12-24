@@ -10,6 +10,7 @@ import (
 type FilenameFacts struct {
 	Identity   Identity
 	Coordinate CoordinateClaim
+	stem       string
 }
 
 // ParseFilename 按坐标原文位置截取作品部分，分集标题不再提供作品名或年份。
@@ -17,7 +18,7 @@ func ParseFilename(name string) FilenameFacts {
 	stem := strings.TrimSuffix(name, path.Ext(name))
 	coordinate := ParseStandardCoordinates(stem)
 	if !coordinate.Found {
-		return FilenameFacts{Identity: ParseIdentity(name), Coordinate: coordinate}
+		return FilenameFacts{Identity: ParseIdentity(name), Coordinate: coordinate, stem: stem}
 	}
 	// 补一个固定扩展名，避免片名中的点号被旧身份解析当成文件扩展名。
 	identity := ParseIdentity(stem[:coordinate.End] + ".mediafacts")

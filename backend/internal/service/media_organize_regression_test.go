@@ -111,6 +111,10 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 		{detail: tv(42972, "轮回的拉格朗日", "輪廻のラグランジェ", "2012-01-08", 0, 1, 2)},
 		{detail: animation, aliases: []string{"Kuzu no Honkai"}},
 		{detail: liveAction, aliases: []string{"Kuzu no Honkai"}},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 1425518, Kind: "movie", Title: "2025年中央广播电视总台春节联欢晚会", Date: "2025-01-28"}}},
+		// 无显式标识的方括号样本使用本地测试编号，不依赖线上元数据。
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 90000001, Kind: "movie", Title: "超时空辉夜姬！", Date: "2026-01-22"}}, aliases: []string{"Cosmic Princess Kaguya"}},
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 90000002, Kind: "movie", Title: "美人猎色", Date: "1994-01-01"}}},
 	}}
 }
 

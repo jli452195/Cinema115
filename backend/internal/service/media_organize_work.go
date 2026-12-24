@@ -156,6 +156,10 @@ func (s *MediaOrganizer) scan(ctx context.Context, files *mediaOrganizeFiles, ru
 }
 
 func mediaGroupIdentityKey(identity mediafacts.Identity) mediafacts.Identity {
+	// 电影确认后会清掉预填季号，下一批同名文件仍须复用原分组。
+	if !identity.SeasonExplicit && identity.Season == 1 {
+		identity.Season = 0
+	}
 	identity.Name, identity.ParentName = mediafacts.NameKey(identity.Name), mediafacts.NameKey(identity.ParentName)
 	identity.ChineseTitle, identity.EnglishTitle = mediafacts.NameKey(identity.ChineseTitle), mediafacts.NameKey(identity.EnglishTitle)
 	if identity.ParentName == identity.Name {
@@ -201,8 +205,32 @@ func mediaAppendScanEntries(run *MediaOrganizeRun, entries []MediaOrganizeEntry)
 			indices[key] = len(run.Groups)
 			run.Groups = append(run.Groups, MediaOrganizeGroup{ID: strconv.Itoa(len(run.Groups) + 1), Identity: identity})
 		}
-		e.Group = run.Groups[indices[key]].ID
+		group := &run.Groups[indices[key]]
+		group.clearDefaultMovieSeason(&e.File)
+		e.Group = group.ID
 		run.Entries = append(run.Entries, e)
+	}
+}
+
+// 电影不沿用扫描时预填的第一季。保留原始季集声明和人工编号，便于后续修正。
+func (g *MediaOrganizeGroup) clearDefaultMovieSeason(file *OrganizeFile) {
+	if g.Kind != "movie" || g.Identity.SeasonExplicit || file.Season != 1 || mediaOrganizeHasNumbering(*file) {
+		return
+	}
+	file.Season = 0
+	if g.Identity.Season == 1 {
+		g.Identity.Season = 0
+	}
+	if g.MatchedSeason != nil && *g.MatchedSeason == 1 {
+		g.MatchedSeason = nil
+	}
+}
+
+// 明确季集约束无类型任务，不能让旧编号失效后的重搜命中电影。
+func (g *MediaOrganizeGroup) constrainNumberedKind() {
+	g.Identity.KindFromCategory = false
+	if g.Identity.Kind == "" {
+		g.Identity.Kind = "tv"
 	}
 }
 
@@ -236,6 +264,9 @@ func (s *MediaOrganizer) recognize(ctx context.Context, run *MediaOrganizeRun, g
 			continue
 		}
 		if g.TMDBID > 0 {
+			for _, index := range indices {
+				g.clearDefaultMovieSeason(&run.Entries[index].File)
+			}
 			continue
 		}
 		g.ResultCode = ""
@@ -244,6 +275,10 @@ func (s *MediaOrganizer) recognize(ctx context.Context, run *MediaOrganizeRun, g
 			e := &run.Entries[index]
 			numbered = numbered || mediaOrganizeHasNumbering(e.File)
 			special = special || organizeSpecialFile.MatchString(e.File.Name)
+		}
+		// 旧快照和人工修正的集号可能只在文件上，查询前按整组实际编号复核。
+		if numbered || g.Identity.SeasonExplicit {
+			g.constrainNumberedKind()
 		}
 		if special && !numbered && g.Identity.Kind == "tv" {
 			g.Message = "特殊内容需确认对应作品与季集"
@@ -269,10 +304,14 @@ func (s *MediaOrganizer) recognize(ctx context.Context, run *MediaOrganizeRun, g
 		g.ResultCode = "MATCHED"
 		g.Year = mediaRecognitionYear(match.Detail.Date)
 		g.Message = ""
-		g.MatchedSeason = mediaOptionalNumber(&match.Season)
 		if g.Kind == "tv" {
+			g.MatchedSeason = mediaOptionalNumber(&match.Season)
 			for _, index := range indices {
 				run.Entries[index].File.Season = match.Season
+			}
+		} else {
+			for _, index := range indices {
+				g.clearDefaultMovieSeason(&run.Entries[index].File)
 			}
 		}
 	}
@@ -372,15 +411,24 @@ func (s *MediaOrganizer) render(ctx context.Context, files *mediaOrganizeFiles, 
 			e.Status = "needs_match"
 			e.Message = "请选择对应作品"
 			for _, group := range run.Groups {
-				if group.ID == e.Group && group.ResultCode == "NUMBERING_MISSING" {
+				if group.ID != e.Group {
+					continue
+				}
+				switch group.ResultCode {
+				case "NUMBERING_MISSING":
 					if code, message := mediaOrganizeNumberingError(e.File); code != "" {
 						e.ResultCode, e.Message = code, message
 						if code == "NUMBERING_CONFLICT" || code == "NUMBERING_INVALID" {
 							e.Status = "invalid"
 						}
 					}
-					break
+				case "NO_CANDIDATE", "NO_ELIGIBLE_CANDIDATE", "AMBIGUOUS_KIND", "DECLARATION_CONFLICT":
+					// 任务详情与历史优先展示文件消息，不能用通用选片提示遮掉编号诊断。
+					if group.Message != "" && (group.Identity.TMDBID > 0 || mediaHasTMDBIDConflict(group.Identity)) {
+						e.Message = group.Message
+					}
 				}
+				break
 			}
 			continue
 		}

@@ -122,6 +122,8 @@ func mediaIdentityNumberedTitle(name string) string {
 
 // 裸数字只有在同作品的剧集证据成立后才从片名中剥离，避免误改数字电影名。
 func mediaResolveEpisodeIdentity(identity mediafacts.Identity, file *OrganizeFile, contexts map[string]bool) mediafacts.Identity {
+	// 扫描补出的集号也属于剧集证据，不能按纯目录分类跨类型核验。
+	identity.KindFromCategory = false
 	if identity.Conflict != "" || identity.Kind == "movie" {
 		return identity
 	}

@@ -71,16 +71,16 @@ func mediaRecognitionSeasonSubtitle(parent string, detail *tmdb.Detail, names []
 }
 
 // 季名称和日期用于识别作品，不作为文件集号上限。
-func mediaRecognitionSeason(identity mediafacts.Identity, detail *tmdb.Detail, names []string, year string) (int, bool) {
+func (s *mediaRecognitionSearch) mediaRecognitionSeason(identity mediafacts.Identity, detail *tmdb.Detail, names []string, year string) (int, bool) {
 	if detail.Kind != "tv" {
 		return identity.Season, true
 	}
 	if identity.SeasonExplicit {
-		if year == "" || strings.HasPrefix(detail.Date, year) {
+		if year == "" || s.matchesYear(detail.Date, year) {
 			return identity.Season, true
 		}
 		for _, season := range detail.Seasons {
-			if season.Number == identity.Season && strings.HasPrefix(season.Date, year) {
+			if season.Number == identity.Season && s.matchesYear(season.Date, year) {
 				return identity.Season, true
 			}
 		}
@@ -97,11 +97,11 @@ func mediaRecognitionSeason(identity mediafacts.Identity, detail *tmdb.Detail, n
 		}
 	}
 	if len(suffixes) == 0 {
-		return identity.Season, year == "" || strings.HasPrefix(detail.Date, year)
+		return identity.Season, year == "" || s.matchesYear(detail.Date, year)
 	}
 	named, dated := make([]int, 0, 1), make([]int, 0, 1)
 	for _, season := range detail.Seasons {
-		if season.Number <= 0 || year != "" && !strings.HasPrefix(season.Date, year) {
+		if season.Number <= 0 || year != "" && !s.matchesYear(season.Date, year) {
 			continue
 		}
 		dated = append(dated, season.Number)
@@ -122,7 +122,7 @@ func mediaRecognitionSeason(identity mediafacts.Identity, detail *tmdb.Detail, n
 		return dated[0], true
 	}
 	if len(named) == 0 && mediaExactName(identity.Name, names) {
-		return identity.Season, year == "" || strings.HasPrefix(detail.Date, year)
+		return identity.Season, year == "" || s.matchesYear(detail.Date, year)
 	}
 	return 0, false
 }
@@ -138,15 +138,19 @@ type mediaRecognitionSeasonEvidence struct {
 }
 
 func (s *mediaRecognitionSearch) rejectSeason(code, message string) {
+	if s.missingID > 0 && code == "SEASON_METADATA_INSUFFICIENT" {
+		s.cannotConfirmUnique = true
+	}
 	if s.seasonRejection.ResultCode == "" || code == "SEASON_METADATA_INSUFFICIENT" && s.seasonRejection.ResultCode == "YEAR_MISMATCH" {
 		s.seasonRejection = MediaRecognitionDecision{ResultCode: code, Message: message}
 	}
 }
 
 func (s *mediaRecognitionSearch) season(ctx context.Context, identity mediafacts.Identity, detail *tmdb.Detail, names []string, year string) (int, bool, error) {
-	number, ok := mediaRecognitionSeason(identity, detail, names, year)
-	// 同名目录的裸年份仅约束日期，即使与首播年相同也不能证明指定季存在。
-	if ok && detail.Kind == "tv" && identity.SeasonExplicit && (year == "" || identity.YearFromParent && !identity.YearExplicit) {
+	number, ok := s.mediaRecognitionSeason(identity, detail, names, year)
+	// 回退时已有的季列表必须支持明确季号，首播年相同不能覆盖季号冲突。
+	if ok && detail.Kind == "tv" && identity.SeasonExplicit && (year == "" || identity.YearFromParent && !identity.YearExplicit ||
+		s.missingID > 0 && len(detail.Seasons) > 0) {
 		for _, season := range detail.Seasons {
 			if season.Number == identity.Season {
 				return identity.Season, true, nil
@@ -168,6 +172,10 @@ func (s *mediaRecognitionSearch) season(ctx context.Context, identity mediafacts
 		found = found || season.Number == identity.Season
 	}
 	if !found {
+		if s.missingID > 0 && len(detail.Seasons) > 0 {
+			s.rejectSeason("SEASON_MISMATCH", "候选不包含来源声明的季号，请核对作品")
+			return number, false, nil
+		}
 		s.rejectSeason("SEASON_METADATA_INSUFFICIENT", "候选首播年份不符，且缺少对应季信息，无法确认作品")
 		return number, false, nil
 	}
@@ -200,6 +208,9 @@ func (s *mediaRecognitionSearch) season(ctx context.Context, identity mediafacts
 			evidence.incomplete = false
 			for _, episode := range season.Episodes {
 				date := mediaRecognitionYear(episode.Date)
+				if s.missingID > 0 {
+					date = mediaFallbackYear(episode.Date)
+				}
 				if date == "" {
 					evidence.incomplete = true
 					continue

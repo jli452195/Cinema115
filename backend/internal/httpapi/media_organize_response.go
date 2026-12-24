@@ -39,7 +39,9 @@ type mediaOrganizeTaskRule struct {
 type mediaOrganizeTaskGroup struct {
 	ID       string `json:"id"`
 	Identity struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		TMDBID   int    `json:"tmdbId,omitempty"`
+		Conflict string `json:"conflict,omitempty"`
 	} `json:"identity"`
 	Kind     string `json:"kind,omitempty"`
 	TMDBID   int    `json:"tmdbId,omitempty"`
@@ -97,6 +99,8 @@ func mediaOrganizeTaskOutput(task service.MediaOrganizeTask) mediaOrganizeTaskRe
 		Entries: make([]mediaOrganizeTaskEntry, 0, len(task.Entries)),
 	}
 	out.Group.Identity.Name = task.Group.Identity.Name
+	out.Group.Identity.TMDBID = task.Group.Identity.TMDBID
+	out.Group.Identity.Conflict = task.Group.Identity.Conflict
 	for _, entry := range task.Entries {
 		row := mediaOrganizeTaskEntry{
 			File: mediaOrganizeTaskFile{
