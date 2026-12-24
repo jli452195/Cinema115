@@ -3,6 +3,10 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,6 +110,50 @@ func TestAccountSummaryStatusAndLoginReuseVerification(t *testing.T) {
 	a, _ = accounts.Get("default")
 	if a.Summary.CheckedAt != "" {
 		t.Fatal("stale summary saved across credential change")
+	}
+}
+
+func TestPrimaryStatusAndLoginIgnoreCachedSummary(t *testing.T) {
+	var nav, space atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/nav":
+			if nav.Add(1) <= 2 {
+				fmt.Fprint(w, `{"state":true,"data":{"user_id":222,"vip":1}}`)
+				return
+			}
+			fmt.Fprint(w, `{"state":false}`)
+		case "/space":
+			space.Add(1)
+			fmt.Fprint(w, `{"state":true,"data":{"space_info":{"all_remain":{"size":123}}}}`)
+		case "/devices":
+			fmt.Fprint(w, `{"state":false}`)
+		default:
+			t.Error("意外的账号查询")
+		}
+	}))
+	defer server.Close()
+	client := p115.NewAccountClient()
+	client.InfoURL, client.SpaceURL, client.DevicesURL = server.URL+"/nav", server.URL+"/space", server.URL+"/devices"
+	r, accounts, id := setupAccountsAPI(t, client, nil)
+	a, _ := accounts.Get(id)
+	if _, valid, err := client.QuerySummary(context.Background(), id, a.Cookie); err != nil || !valid {
+		t.Fatal("未生成展示缓存", err)
+	}
+	path := "/accounts/" + id
+	for i, state := range []string{"ready", "invalid"} {
+		out := accountRequest(t, r, "GET", path+"/status", "", 200)
+		var status struct{ Connected bool }
+		got, _ := accounts.Get(id)
+		if json.Unmarshal(out.Body.Bytes(), &status) != nil || status.Connected != (i == 0) || got.Summary.LoginState != state || !got.Summary.SpaceKnown || nav.Load() != int32(i+2) || space.Load() != 2 {
+			t.Fatal("主动检测未实时核验或重复查询", state, nav.Load(), space.Load())
+		}
+	}
+	body, _ := json.Marshal(gin.H{"revision": a.Revision, "cookie": a.Cookie})
+	accountRequest(t, r, "POST", path+"/login", string(body), 422)
+	got, _ := accounts.Get(id)
+	if nav.Load() != 4 || space.Load() != 2 || got.Revision != a.Revision || got.Summary.LoginState != "invalid" {
+		t.Fatal("失效凭据通过旧缓存重新登录或覆盖了原状态")
 	}
 }
 

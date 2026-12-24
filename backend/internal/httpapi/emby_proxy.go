@@ -929,6 +929,10 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 				return true
 			}
 		}
+		if errors.Is(err, service.ErrDeferredDriveCheck) {
+			fail(playbackAuthorizationFailure(ctx, err))
+			return false
+		}
 		var pending *service.PlaybackPendingError
 		if errors.As(err, &pending) {
 			outcome = "HTTP 503（等待秒传结果确认）"

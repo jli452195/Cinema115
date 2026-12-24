@@ -16,6 +16,12 @@ import (
 	"strm115/backend/internal/model"
 )
 
+var (
+	ErrAccountResponse    = errors.New("账号资料响应格式异常")
+	ErrAccountUIDMismatch = errors.New("账号资料身份不一致")
+	errAccountClient      = errors.New("115 账号资料客户端未配置")
+)
+
 type summaryEntry struct {
 	done    chan struct{}
 	value   model.P115Summary
@@ -27,6 +33,9 @@ type summaryEntry struct {
 // QuerySummary coalesces callers without detached goroutines. The initiating
 // request owns all I/O. Entries are isolated by configuration and credential.
 func (a *AccountClient) QuerySummary(ctx context.Context, id, cookie string) (model.P115Summary, bool, error) {
+	if a == nil {
+		return model.P115Summary{}, false, errAccountClient
+	}
 	key := sha256.Sum256([]byte(id + "\x00" + cookie))
 	a.summaryMu.Lock()
 	if a.summaries == nil {
@@ -62,7 +71,7 @@ func (a *AccountClient) QuerySummary(ctx context.Context, id, cookie string) (mo
 	entry := &summaryEntry{done: make(chan struct{})}
 	a.summaries[key] = entry
 	a.summaryMu.Unlock()
-	value, valid, err := a.querySummary(ctx, cookie)
+	value, valid, err := a.QueryFreshSummary(ctx, cookie)
 	a.summaryMu.Lock()
 	entry.value, entry.valid, entry.err = value, valid, err
 	entry.expires = time.Now().Add(30 * time.Second)
@@ -75,6 +84,9 @@ func (a *AccountClient) QuerySummary(ctx context.Context, id, cookie string) (mo
 }
 
 func (a *AccountClient) summaryJSON(ctx context.Context, address, cookie string, out any) error {
+	if a == nil || a.HTTP == nil || strings.TrimSpace(address) == "" {
+		return errAccountClient
+	}
 	if err := WaitRequestBudget(ctx, cookie); err != nil {
 		return err
 	}
@@ -90,11 +102,17 @@ func (a *AccountClient) summaryJSON(ctx context.Context, address, cookie string,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		ObserveRequestBudget(ctx, resp.StatusCode, retryAfter(resp.Header.Get("Retry-After")))
-		return fmt.Errorf("账号资料接口返回 HTTP %d", resp.StatusCode)
+		retry := retryAfter(resp.Header.Get("Retry-After"))
+		ObserveRequestBudget(ctx, resp.StatusCode, retry)
+		return &HTTPError{Status: resp.StatusCode, Method: req.Method, Endpoint: req.URL.Host + req.URL.Path, RetryAfter: retry}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(out); err != nil {
-		return fmt.Errorf("解析账号资料: %w", err)
+	const limit = 512 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return fmt.Errorf("读取账号资料: %w", err)
+	}
+	if len(raw) > limit || json.Unmarshal(raw, out) != nil {
+		return ErrAccountResponse
 	}
 	return nil
 }
@@ -102,31 +120,39 @@ func (a *AccountClient) summaryJSON(ctx context.Context, address, cookie string,
 // QueryMembership 只查询账号资料，核验 UID 后返回会员状态。
 func (a *AccountClient) QueryMembership(ctx context.Context, cookie string) (model.P115Summary, bool, error) {
 	var summary model.P115Summary
-	if CookieUserID(cookie) == "" || strings.ContainsAny(cookie, "\r\n") {
+	if err := ctx.Err(); err != nil {
+		return summary, false, err
+	}
+	uid := CookieUserID(cookie)
+	if uid == "" || strings.ContainsAny(cookie, "\r\n") {
 		return summary, false, nil
+	}
+	if a == nil {
+		return summary, false, errAccountClient
 	}
 	var info struct {
 		State json.RawMessage `json:"state"`
-		Data  struct {
-			UID json.RawMessage `json:"user_id"`
-			VIP json.RawMessage `json:"vip"`
-		} `json:"data"`
+		Data  json.RawMessage `json:"data"`
 	}
 	if err := a.summaryJSON(ctx, a.InfoURL, cookie, &info); err != nil {
 		return summary, false, err
 	}
 	state := strings.TrimSpace(string(info.State))
-	if state == "false" || state == "0" {
+	if state == "false" || state == "0" || state == `"0"` {
 		return summary, false, nil
 	}
-	if !deviceFlag(info.State) {
-		return summary, false, errors.New("账号资料缺少登录状态")
+	// 失效响应的 data 可能是空数组，只有成功时才要求账号对象和数字身份。
+	var data struct {
+		UID json.Number     `json:"user_id"`
+		VIP json.RawMessage `json:"vip"`
 	}
-	uid := strings.Trim(string(info.Data.UID), `"`)
-	if uid != CookieUserID(cookie) {
-		return summary, false, errors.New("账号资料身份不一致")
+	if !deviceFlag(info.State) || json.Unmarshal(info.Data, &data) != nil || !validDriveID(data.UID.String(), false) {
+		return summary, false, ErrAccountResponse
 	}
-	switch strings.TrimSpace(string(info.Data.VIP)) {
+	if data.UID.String() != uid {
+		return summary, false, ErrAccountUIDMismatch
+	}
+	switch strings.TrimSpace(string(data.VIP)) {
 	case "1", `"1"`, "true":
 		summary.VIP = "vip"
 	case "0", `"0"`, "false":
@@ -136,7 +162,8 @@ func (a *AccountClient) QueryMembership(ctx context.Context, cookie string) (mod
 	return summary, true, nil
 }
 
-func (a *AccountClient) querySummary(ctx context.Context, cookie string) (model.P115Summary, bool, error) {
+// QueryFreshSummary 用于主动检测和登录保存，不读取展示用的历史摘要。
+func (a *AccountClient) QueryFreshSummary(ctx context.Context, cookie string) (model.P115Summary, bool, error) {
 	summary, valid, err := a.QueryMembership(ctx, cookie)
 	if err != nil || !valid {
 		return summary, valid, err

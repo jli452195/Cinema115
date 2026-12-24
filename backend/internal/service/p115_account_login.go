@@ -17,6 +17,23 @@ type AccountLoginChecker interface {
 	CheckCookie(context.Context, string) (bool, error)
 }
 
+// CheckManagedLogin 优先实时核验并读取完整资料，兼容只提供摘要或登录验证的检查器。
+func CheckManagedLogin(ctx context.Context, checker AccountLoginChecker, id, cookie string, previous model.P115Summary) (model.P115Summary, bool, error) {
+	switch reader := checker.(type) {
+	case interface {
+		QueryFreshSummary(context.Context, string) (model.P115Summary, bool, error)
+	}:
+		return reader.QueryFreshSummary(ctx, cookie)
+	case interface {
+		QuerySummary(context.Context, string, string) (model.P115Summary, bool, error)
+	}:
+		return reader.QuerySummary(ctx, id, cookie)
+	default:
+		valid, err := checker.CheckCookie(ctx, cookie)
+		return previous, valid, err
+	}
+}
+
 type AccountDirectoryChecker interface {
 	ValidateCacheParent(context.Context, string, string) error
 }
@@ -47,14 +64,7 @@ func (s *P115Accounts) VerifyManagedCredential(ctx context.Context, id string, r
 		return a, ErrAccountVerification
 	}
 	var valid bool
-	a.Summary = model.P115Summary{}
-	if reader, ok := checker.(interface {
-		QuerySummary(context.Context, string, string) (model.P115Summary, bool, error)
-	}); ok {
-		a.Summary, valid, err = reader.QuerySummary(ctx, id, cookie)
-	} else {
-		valid, err = checker.CheckCookie(ctx, cookie)
-	}
+	a.Summary, valid, err = CheckManagedLogin(ctx, checker, id, cookie, model.P115Summary{})
 	if err != nil {
 		return a, ErrAccountVerification
 	}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/p115"
-	"strm115/backend/internal/model"
 	"strm115/backend/internal/service"
 )
 
@@ -150,16 +149,7 @@ func (a *p115AccountsAPI) status(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
-	var valid bool
-	var err error
-	summary := v.Summary
-	if reader, ok := a.checker.(interface {
-		QuerySummary(context.Context, string, string) (model.P115Summary, bool, error)
-	}); ok {
-		summary, valid, err = reader.QuerySummary(ctx, v.ID, v.Cookie)
-	} else {
-		valid, err = a.checker.CheckCookie(ctx, v.Cookie)
-	}
+	summary, valid, err := service.CheckManagedLogin(ctx, a.checker, v.ID, v.Cookie, v.Summary)
 	// 仅记录管理员主动检测的结果，不把网络异常认作登录失效。
 	if v.Primary && c.Request.Context().Err() == nil {
 		state := "ready"

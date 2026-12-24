@@ -272,6 +272,14 @@ type mediaDriveProbe struct {
 	err  error
 }
 
+// PlaybackDriveCheckError 保留故障分类需要的错误链，展示文本不包含上游请求或响应。
+type PlaybackDriveCheckError struct{ Err error }
+
+func (e *PlaybackDriveCheckError) Error() string {
+	return "115 网盘核验暂不可用，请稍后重试"
+}
+func (e *PlaybackDriveCheckError) Unwrap() error { return e.Err }
+
 // Only overlapping probes share work. Completed results are immediately removed;
 // there is no TTL authorization cache and no detached goroutine.
 func (s *MemberPlaybackService) checkMediaDrive(ctx context.Context, a P115Account) error {
@@ -321,7 +329,7 @@ func (s *MemberPlaybackService) probeMediaDrive(ctx context.Context, a P115Accou
 				return errors.Join(ctx.Err(), err)
 			}
 			if err != nil {
-				return fmt.Errorf("网盘登录或目录不可用: %w", err)
+				return &PlaybackDriveCheckError{Err: err}
 			}
 			return nil
 		}
@@ -337,7 +345,7 @@ func (s *MemberPlaybackService) probeMediaDriveSeparate(ctx context.Context, a P
 		return errors.Join(ctx.Err(), err)
 	}
 	if err != nil {
-		return fmt.Errorf("暂时无法检查网盘登录: %w", err)
+		return &PlaybackDriveCheckError{Err: err}
 	}
 	if !valid {
 		return fmt.Errorf("%w: %w", ErrMemberPlayback, p115.ErrShareLoginRequired)
@@ -348,7 +356,7 @@ func (s *MemberPlaybackService) probeMediaDriveSeparate(ctx context.Context, a P
 			return errors.Join(ctx.Err(), err)
 		}
 		if err != nil {
-			return fmt.Errorf("网盘目录不可用: %w", err)
+			return &PlaybackDriveCheckError{Err: err}
 		}
 	}
 	return nil
@@ -368,6 +376,20 @@ func (s *MemberPlaybackService) mediaCheckTiming(ctx context.Context, stage stri
 	})
 	err := check(readCtx)
 	message := fmt.Sprintf("媒体授权计时：%s=%d ms｜成功=%t", stage, time.Since(started).Milliseconds(), err == nil)
+	if err != nil {
+		// 仅输出本地分类与数字状态，不能直接打印错误链或上游正文。
+		category := ClassifyPoolFault(PoolFaultProbe, err).Code
+		var upstream *p115.HTTPError
+		switch {
+		case errors.Is(err, p115.ErrAccountUIDMismatch):
+			category = "uid_mismatch"
+		case errors.Is(err, p115.ErrAccountResponse):
+			category = "invalid_response"
+		case errors.As(err, &upstream):
+			message += fmt.Sprintf("｜上游HTTP=%d", upstream.Status)
+		}
+		message += "｜分类=" + category
+	}
 	if total.Requests > 0 || total.Wait > 0 {
 		message += fmt.Sprintf("｜115 请求=%d｜重试=%d｜排队及限速=%d ms｜HTTP合计=%d ms", total.Requests, total.Retries, total.Wait.Milliseconds(), total.HTTP.Milliseconds())
 	}

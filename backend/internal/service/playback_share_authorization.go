@@ -2,8 +2,12 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
+
+var ErrDeferredDriveCheck = errors.New("延后网盘核验失败")
 
 type resolutionAuthorizationKey struct{}
 
@@ -24,7 +28,7 @@ func (a *MediaAuthorization) ValidateTargetDirectory(ctx context.Context) error 
 		return nil
 	}
 	if err := a.CheckCurrent(ctx); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrDeferredDriveCheck, err)
 	}
 	probeCtx := ctx
 	if a.poolLease != nil {
@@ -33,10 +37,11 @@ func (a *MediaAuthorization) ValidateTargetDirectory(ctx context.Context) error 
 		defer cancel()
 	}
 	if err := a.service.checkMediaDrive(probeCtx, a.account); err != nil {
-		return &playbackTargetError{stage: "目标账号登录与目录核验失败", err: err}
+		// 保留目标故障标记供共享池先处理，不能换号时再由反代按授权错误返回。
+		return &playbackTargetError{stage: ErrDeferredDriveCheck.Error(), err: errors.Join(ErrDeferredDriveCheck, err)}
 	}
 	if err := a.CheckCurrent(ctx); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrDeferredDriveCheck, err)
 	}
 	a.deferredRead = false
 	if a.poolLease != nil {

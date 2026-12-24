@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"time"
 
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
 )
 
@@ -30,6 +32,10 @@ type DriveMembershipView struct {
 
 type driveMembershipQuerier interface {
 	QueryMembership(context.Context, string) (model.P115Summary, bool, error)
+}
+
+type driveLoginWithMembership interface {
+	CheckCookieWithMembership(context.Context, string) (model.P115Summary, bool, error)
 }
 
 func driveHealthFingerprint(a P115Account) [32]byte {
@@ -185,21 +191,38 @@ func (s *MemberPlaybackService) refreshDriveHealth(ctx context.Context, a P115Ac
 	}
 	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
 	v := DriveHealthView{State: "ready", Message: "最近检查通过"}
-	valid, err := s.checker.CheckCookie(probe, a.Cookie)
-	switch {
-	case err != nil:
-		v.State, v.Message = "error", "暂时无法检查网盘登录，请稍后刷新"
-	case !valid:
-		v.State, v.Message = "invalid_login", "登录已失效，请重新登录"
-	case !a.Primary:
-		if err := s.drive.ValidateCacheParent(probe, a.PlaybackParentCID, a.Cookie); err != nil {
-			v.State, v.Message = "invalid_directory", "目录暂不可用，请检查目录及账号"
+	personal := a.Ownership == "member" && a.OwnerUserID != ""
+	var membership DriveMembershipView
+	var valid bool
+	combined, canCombine := s.checker.(driveLoginWithMembership)
+	if personal && canCombine {
+		// 会员资料来自本次登录响应，目录检查仍与登录共用原有的八秒预算。
+		var summary model.P115Summary
+		summary, valid, err = combined.CheckCookieWithMembership(probe, a.Cookie)
+		if valid && err == nil {
+			membership = DriveMembershipView{VIP: summary.VIP, VIPCheckedAt: summary.CheckedAt}
 		}
+	} else {
+		valid, err = s.checker.CheckCookie(probe, a.Cookie)
+	}
+	verified := err == nil && valid
+	if verified && !a.Primary {
+		err = s.drive.ValidateCacheParent(probe, a.PlaybackParentCID, a.Cookie)
+	}
+	switch {
+	case errors.Is(err, p115.ErrShareLoginRequired) || err == nil && !valid:
+		v.State, v.Message = "invalid_login", "登录已失效，请重新登录"
+		membership = DriveMembershipView{}
+		verified = false
+	case errors.Is(err, p115.ErrPlaybackDirectory):
+		v.State, v.Message = "invalid_directory", "目录暂不可用，请检查目录及账号"
+	case err != nil:
+		v.State, v.Message = "error", "暂时无法检查网盘登录或目录，请稍后刷新"
 	}
 	cancel()
 	v.CheckedAt = time.Now().UTC().Format(time.RFC3339)
-	var membership DriveMembershipView
-	if reader, ok := s.checker.(driveMembershipQuerier); ok && a.Ownership == "member" && a.OwnerUserID != "" && valid && err == nil {
+	// 兼容独立提供会员资料的检查器，附加查询失败不能覆盖登录结果。
+	if reader, canQuery := s.checker.(driveMembershipQuerier); personal && !canCombine && canQuery && verified {
 		infoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		summary, verified, queryErr := reader.QueryMembership(infoCtx, a.Cookie)
 		cancel()

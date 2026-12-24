@@ -9,12 +9,13 @@ import (
 	"strm115/backend/internal/service"
 )
 
-// Only the request context proves that the client canceled. An unexplained
-// upstream cancellation is an upstream failure, never a binding denial.
+// 只有请求上下文可以证明客户端取消，上游自行取消不能误报为绑定失效。
 func playbackAuthorizationFailure(ctx context.Context, err error) (string, int) {
 	service.ObservePoolAdmission(ctx, err)
 	var admission *service.PoolAdmissionError
 	var recovery *service.PoolRecoveryError
+	var check *service.PlaybackDriveCheckError
+	var upstream *p115.HTTPError
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return "播放请求已取消，未判定账号绑定失效", 499
@@ -44,6 +45,15 @@ func playbackAuthorizationFailure(ctx context.Context, err error) (string, int) 
 		return "共享池会话已满或正在检查，请稍后重试", http.StatusServiceUnavailable
 	case errors.Is(err, service.ErrPoolUnavailable), errors.Is(err, p115.ErrRateQueueFull), errors.Is(err, p115.ErrShareThrottled):
 		return "共享池暂无可用容量或正在冷却，请稍后重试", http.StatusServiceUnavailable
+	case errors.Is(err, p115.ErrShareLoginRequired):
+		return "115 网盘登录已失效，请重新登录", http.StatusForbidden
+	case errors.Is(err, p115.ErrPlaybackDirectory):
+		return "115 网盘播放目录不可用，请检查目录配置", http.StatusForbidden
+	case errors.As(err, &check):
+		if errors.As(err, &upstream) && upstream.Status == http.StatusTooManyRequests {
+			return "115 网盘核验请求过于频繁，请稍后重试", http.StatusServiceUnavailable
+		}
+		return check.Error(), http.StatusBadGateway
 	case errors.Is(err, service.ErrPlaybackIdentityUnavailable), errors.Is(err, context.Canceled):
 		return "Emby 播放身份查询暂不可用，请稍后重试", http.StatusBadGateway
 	default:

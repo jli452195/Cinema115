@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"strm115/backend/internal/client/emby"
+	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
 )
 
@@ -211,8 +215,111 @@ type personalMembershipChecker struct {
 	query func(string) (model.P115Summary, bool, error)
 }
 
+func TestPersonalDriveHealthUsesOneLiveMembershipProbe(t *testing.T) {
+	s, remote, owner := memberFixture(t)
+	memberScan(t, s, owner)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != remote.cookie {
+			t.Error("个人网盘检查使用了错误的凭据")
+		}
+		switch calls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"state":"1","data":{"user_id":123,"vip":"1"}}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"state":true,"data":{"user_id":456,"vip":1}}`))
+		case 3:
+			_, _ = w.Write([]byte(`{"state":false}`))
+		default:
+			t.Error("重复查询个人网盘会员资料")
+		}
+	}))
+	defer server.Close()
+	client := p115.NewAccountClient()
+	client.InfoURL = server.URL
+	s.checker = client
+	for i, want := range []string{"ready", "error", "invalid_login"} {
+		remote.directoryCookie = ""
+		if err := s.CheckPersonalDrive(context.Background(), owner); err != nil {
+			t.Fatal(err)
+		}
+		row := s.PersonalDriveStatuses()[0]
+		if row.DriveStatus.State != want || calls.Load() != int32(i+1) {
+			t.Fatal("个人网盘状态或请求次数错误", row.DriveStatus, calls.Load())
+		}
+		if want == "ready" {
+			if row.VIP != "vip" || row.VIPCheckedAt == "" || remote.directoryCookie != remote.cookie {
+				t.Fatal("登录成功后未使用同一凭据验证目录并更新会员资料")
+			}
+		} else if row.VIP != "" || row.VIPCheckedAt != "" || remote.directoryCookie != "" {
+			t.Fatal("身份核验失败后仍保留会员资料或检查了目录")
+		}
+	}
+}
+
 func (c personalMembershipChecker) QueryMembership(_ context.Context, cookie string) (model.P115Summary, bool, error) {
 	return c.query(cookie)
+}
+
+type healthDirectoryFailure struct {
+	memberDriveClient
+	err error
+}
+
+func (d healthDirectoryFailure) ValidateCacheParent(context.Context, string, string) error {
+	return fmt.Errorf("核验目录: %w", d.err)
+}
+
+type combinedHealthChecker struct{ personalMembershipChecker }
+
+func (c combinedHealthChecker) CheckCookieWithMembership(ctx context.Context, cookie string) (model.P115Summary, bool, error) {
+	return c.QueryMembership(ctx, cookie)
+}
+
+func TestPersonalDriveDirectoryHealthClassification(t *testing.T) {
+	s, remote, owner := memberFixture(t)
+	memberScan(t, s, owner)
+	for _, combined := range []bool{false, true} {
+		for _, tc := range []struct {
+			err   error
+			state string
+		}{
+			{p115.ErrShareLoginRequired, "invalid_login"},
+			{p115.ErrPlaybackDirectory, "invalid_directory"},
+			{context.DeadlineExceeded, "error"},
+			{errors.New("网络连接失败"), "error"},
+			{&p115.HTTPError{Status: 503}, "error"},
+			{p115.ErrShareThrottled, "error"},
+			{p115.ErrRateQueueFull, "error"},
+			{p115.ErrAccountResponse, "error"},
+			{p115.ErrAccountUIDMismatch, "error"},
+		} {
+			queries := 0
+			checker := personalMembershipChecker{remote.CheckCookie, func(string) (model.P115Summary, bool, error) {
+				queries++
+				return model.P115Summary{VIP: "vip", CheckedAt: "2026-12-24T00:00:00Z"}, true, nil
+			}}
+			s.checker = checker
+			if combined {
+				s.checker = combinedHealthChecker{checker}
+			}
+			s.drive = healthDirectoryFailure{remote, tc.err}
+			if err := s.CheckPersonalDrive(context.Background(), owner); err != nil {
+				t.Fatal(err)
+			}
+			row := s.PersonalDriveStatuses()[0]
+			if row.DriveStatus.State != tc.state {
+				t.Fatalf("合并=%t，目录错误 %v 分类为 %s", combined, tc.err, row.DriveStatus.State)
+			}
+			if tc.state == "invalid_login" {
+				if row.VIP != "" || row.VIPCheckedAt != "" || !combined && queries != 0 {
+					t.Fatal("目录检查确认登录失效后仍保留或查询会员资料")
+				}
+			} else if queries != 1 || row.VIP != "vip" {
+				t.Fatal("非登录故障不应丢失已核验的会员信息")
+			}
+		}
+	}
 }
 
 func TestPersonalDriveStatusUsesBoundAccountWithoutPlaybackDetails(t *testing.T) {
