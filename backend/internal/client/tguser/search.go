@@ -18,7 +18,6 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"strm115/backend/internal/client/p115"
-	"strm115/backend/internal/client/resourcesearch"
 )
 
 type Action struct {
@@ -29,19 +28,29 @@ type Action struct {
 	Kind   string `json:"kind"`
 }
 type SearchResult struct {
-	Text      string     `json:"text"`
-	Items     []Action   `json:"items"`
-	Links     []string   `json:"links"`
-	Remaining *int       `json:"remaining,omitempty"`
-	Page      *int       `json:"page,omitempty"`
-	Empty     bool       `json:"empty"`
-	AllLoaded bool       `json:"allLoaded,omitempty"`
-	Cached    bool       `json:"cached"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
-	Partial   bool       `json:"partial,omitempty"`
-	Warning   string     `json:"warning,omitempty"`
+	Versions    []BotResourceVersion `json:"versions,omitempty"`
+	ED2KExport  *BotCallbackAction   `json:"ed2kExport,omitempty"`
+	ED2KActions []BotCallbackAction  `json:"ed2kActions,omitempty"`
+	ED2KFiles   []BotED2KFile        `json:"ed2kFiles,omitempty"`
+	Text        string               `json:"text"`
+	Items       []Action             `json:"items"`
+	Links       []string             `json:"links"`
+	Remaining   *int                 `json:"remaining,omitempty"`
+	Page        *int                 `json:"page,omitempty"`
+	Empty       bool                 `json:"empty"`
+	AllLoaded   bool                 `json:"allLoaded,omitempty"`
+	Cached      bool                 `json:"cached"`
+	ExpiresAt   *time.Time           `json:"expiresAt,omitempty"`
+	Partial     bool                 `json:"partial,omitempty"`
+	Warning     string               `json:"warning,omitempty"`
+	resolved    []BotED2KFile        // 仅在串行队列内传递本次解析的子集。
 }
 type storedAction struct {
+	id          string
+	owner, peer int64
+	row, col    int
+	fileIDs     []string
+
 	expires   time.Time
 	message   int
 	command   string
@@ -50,11 +59,8 @@ type storedAction struct {
 	kind      string
 	searchKey string
 }
-type searchError struct{ message string }
 
-func (e *searchError) Error() string { return e.message }
-
-var webURL = regexp.MustCompile(`https?://[^\s<>"\x{3000}]+`)
+var webURL = regexp.MustCompile(`https?://[^\s<>"\x{a0}\x{3000}]+`)
 var startPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var passwordPattern = regexp.MustCompile(`(?:提取码|访问码|密码)\s*[:：]?\s*([A-Za-z0-9]{4})`)
 
@@ -80,7 +86,7 @@ func botCommand(raw, botUsername string) string {
 	return "/start " + payload
 }
 func shareLink(raw string) string {
-	raw = strings.TrimRight(raw, "。，、；）)]}")
+	raw = strings.TrimRight(raw, "。，、；）)]}#&")
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return ""
@@ -98,7 +104,7 @@ func randomID() (int64, error) {
 	}
 	return int64(binary.LittleEndian.Uint64(b[:])), nil
 }
-func history(ctx context.Context, api *tg.Client, peer *tg.InputPeerUser) ([]*tg.Message, error) {
+func history(ctx context.Context, api *tg.Client, peer *tg.InputPeerUser, sourceID int) ([]*tg.Message, error) {
 	data, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, Limit: 30})
 	if err != nil {
 		return nil, err
@@ -111,16 +117,41 @@ func history(ctx context.Context, api *tg.Client, peer *tg.InputPeerUser) ([]*tg
 	for _, raw := range modified.GetMessages() {
 		if m, ok := raw.(*tg.Message); ok {
 			messages = append(messages, m)
+			if m.ID == sourceID {
+				sourceID = 0
+			}
 		}
 	}
-	return messages, nil
+	if sourceID == 0 {
+		return messages, nil
+	}
+	// 逐项取链后原键盘可能已落出历史窗口。快照与轮询都要包含它，才能识别原地编辑。
+	data, err = api.MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: sourceID}})
+	if err != nil {
+		return nil, err
+	}
+	if original, ok := data.AsModified(); ok {
+		for _, raw := range original.GetMessages() {
+			m, ok := raw.(*tg.Message)
+			if !ok || m.ID != sourceID || m.Out {
+				continue
+			}
+			// 按消息编号取回的结果不限定对话，须重新确认 Bot 归属。
+			owner, ok := m.PeerID.(*tg.PeerUser)
+			if ok && owner.UserID == peer.UserID {
+				return append(messages, m), nil
+			}
+		}
+	}
+	return nil, expiredBotAction()
 }
 func fingerprint(m *tg.Message) [32]byte {
 	raw, _ := json.Marshal(struct {
 		Text     string
 		Entities []tg.MessageEntityClass
 		Markup   tg.ReplyMarkupClass
-	}{m.Message, m.Entities, m.ReplyMarkup})
+		Media    tg.MessageMediaClass
+	}{m.Message, m.Entities, m.ReplyMarkup, m.Media})
 	return sha256.Sum256(raw)
 }
 func resolveBot(ctx context.Context, api *tg.Client, botUsername string) (*tg.InputPeerUser, error) {
@@ -145,104 +176,38 @@ func (c *Client) addAction(action storedAction, title, kind, tmdbID, size string
 		return Action{}, err
 	}
 	id := hex.EncodeToString(bytes[:])
-	action.expires = time.Now().Add(searchCacheTTL)
+	now := time.Now()
+	action.expires = now.Add(searchCacheTTL)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, value := range c.results {
-		if time.Now().After(value.expires) {
-			delete(c.results, key)
+	if len(c.results) >= 2048 {
+		// 优先淘汰之前搜索的动作，避免在解析一页中途清空整个缓存。
+		var oldest, other string
+		for key, value := range c.results {
+			if !now.Before(value.expires) {
+				delete(c.results, key)
+				continue
+			}
+			if oldest == "" || value.expires.Before(c.results[oldest].expires) {
+				oldest = key
+			}
+			if value.searchKey != action.searchKey && (other == "" || value.expires.Before(c.results[other].expires)) {
+				other = key
+			}
+		}
+		if len(c.results) >= 2048 {
+			if other != "" {
+				oldest = other
+			}
+			delete(c.results, oldest)
 		}
 	}
-	if len(c.results) >= 2048 {
-		c.results = make(map[string]storedAction)
-		c.searchCache = make(map[string]cachedSearch)
-	}
 	action.kind = kind
+	action.id = id
+	action.owner = c.userID
 	c.results[id] = action
 	return Action{ID: id, Title: title, Kind: kind, TMDBID: tmdbID, Size: size}, nil
 }
-func (c *Client) parse(m *tg.Message, botUsername, searchKey string) (SearchResult, bool, error) {
-	message := resourcesearch.Message{ID: m.ID, Text: m.Message, Entities: make([]resourcesearch.Entity, 0, len(m.Entities))}
-	links := make([]string, 0)
-	seen := make(map[string]bool)
-	addLink := func(value string) {
-		if value = shareLink(value); value != "" && !seen[value] {
-			seen[value] = true
-			links = append(links, value)
-		}
-	}
-	for _, entity := range m.Entities {
-		switch e := entity.(type) {
-		case *tg.MessageEntityTextURL:
-			message.Entities = append(message.Entities, resourcesearch.Entity{Type: "text_link", Offset: e.Offset, Length: e.Length, URL: e.URL})
-			addLink(e.URL)
-		case *tg.MessageEntityURL:
-			message.Entities = append(message.Entities, resourcesearch.Entity{Type: "url", Offset: e.Offset, Length: e.Length})
-		}
-	}
-	for _, match := range webURL.FindAllString(m.Message, -1) {
-		addLink(match)
-	}
-	parsed := resourcesearch.Parse(message)
-	result := SearchResult{Text: m.Message, Items: make([]Action, 0, len(parsed.Items)), Links: links, Remaining: parsed.Remaining, Page: parsed.Page, Empty: parsed.Empty}
-	// 单链接消息若把提取码单独列出，可安全地补到该链接；多链接不猜测提取码归属。
-	if len(result.Links) == 1 {
-		result.Links[0] = shareWithPassword(result.Links[0], m.Message)
-	}
-	for _, item := range parsed.Items {
-		action := storedAction{message: m.ID, command: botCommand(item.URL, botUsername), direct: shareLink(item.URL), searchKey: searchKey}
-		if action.command == "" && action.direct == "" {
-			continue
-		}
-		entry, err := c.addAction(action, item.Title, "resource", item.TMDBID, item.Size)
-		if err != nil {
-			return result, false, err
-		}
-		result.Items = append(result.Items, entry)
-	}
-	if markup, ok := m.ReplyMarkup.(*tg.ReplyInlineMarkup); ok {
-		for _, row := range markup.Rows {
-			for _, raw := range row.Buttons {
-				switch button := raw.(type) {
-				case *tg.KeyboardButtonCallback:
-					title := button.Text
-					// 单向追加资源，只暴露下一页；不自动发起其他 Bot 操作。
-					if !strings.Contains(title, "下一页") {
-						continue
-					}
-					entry, err := c.addAction(storedAction{message: m.ID, data: append([]byte(nil), button.Data...), searchKey: searchKey}, title, "page", "", "")
-					if err != nil {
-						return result, false, err
-					}
-					result.Items = append(result.Items, entry)
-				case *tg.KeyboardButtonURL:
-					addLink(button.URL)
-				}
-			}
-		}
-	}
-	// 按钮里的直达分享也属于本次回复。
-	for _, value := range links {
-		found := false
-		for _, existing := range result.Links {
-			if existing == value {
-				found = true
-				break
-			}
-		}
-		if !found {
-			result.Links = append(result.Links, value)
-		}
-	}
-	recognized := parsed.Recognized || len(result.Links) > 0
-	for _, text := range []string{"认证", "权限", "次数不足", "次数已用完", "订阅", "请先加入", "操作频繁", "稍后再试"} {
-		if strings.Contains(m.Message, text) {
-			recognized = true
-		}
-	}
-	return result, recognized, nil
-}
-
 func shareWithPassword(link, text string) string {
 	u, err := url.Parse(link)
 	if err != nil {
@@ -276,10 +241,14 @@ func (c *Client) SearchWithProgress(ctx context.Context, title string, refresh b
 	return c.exchange(ctx, storedAction{command: query, kind: "search", searchKey: key}, key, refresh, onUpdate, onProgress)
 }
 func (c *Client) Select(ctx context.Context, id string) (SearchResult, error) {
-	return c.exchange(ctx, storedAction{kind: "select"}, "select:"+id, false, nil, nil)
+	if !validActionID(id) {
+		return SearchResult{}, ErrInput
+	}
+	id = strings.ToLower(id)
+	return c.exchange(ctx, storedAction{kind: "select", id: id}, "select:"+id, false, nil, nil)
 }
 
-// The single Bot worker owns reply correlation and the operation deadline.
+// 同一个串行工作协程负责关联回复与控制操作时限。
 func (c *Client) performExchange(ctx context.Context, action storedAction, key string, refresh bool, onUpdate func(SearchResult)) (SearchResult, error) {
 	result := SearchResult{Items: []Action{}, Links: []string{}}
 	if err := ctx.Err(); err != nil {
@@ -287,41 +256,20 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 	}
 	c.mu.Lock()
 	botUsername := c.config.Bot
-	c.mu.Unlock()
-	if !validBotUsername(botUsername) {
-		return result, ErrBotConfig
-	}
-	if strings.HasPrefix(key, "select:") {
-		c.mu.Lock()
-		selected, ok := c.results[strings.TrimPrefix(key, "select:")]
-		c.mu.Unlock()
-		if !ok || !time.Now().Before(selected.expires) {
-			return result, &searchError{"搜索结果已过期，请刷新搜索"}
-		}
-		action = selected
-		if action.direct != "" {
-			return SearchResult{Items: []Action{}, Links: []string{action.direct}}, nil
-		}
-	}
-	if !refresh {
-		if cached, ok := c.cachedResult(key, time.Now()); ok {
-			if action.kind == "page" {
-				if aggregate, exists := c.cachedResult(action.searchKey, time.Now()); exists {
-					return aggregate, nil
-				}
-			}
-			return cached, nil
-		}
-	}
-	c.mu.Lock()
+	action, cached, ok, err := c.prepareExchangeLocked(action, key, refresh)
 	cooldownErr := c.cooldownErrorLocked()
 	c.mu.Unlock()
+	if err != nil || ok {
+		return cached, err
+	}
 	if cooldownErr != nil {
 		return result, cooldownErr
 	}
+	resolving := action.isED2K()
+	var batch botFileBatch
 	dispatched := false
 	received := false
-	err := c.run(ctx, func(ctx context.Context, client *telegram.Client) error {
+	err = c.run(ctx, func(ctx context.Context, client *telegram.Client) error {
 		if err := c.status(ctx, client); err != nil {
 			return err
 		}
@@ -333,22 +281,46 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 		if err != nil {
 			return err
 		}
-		before, err := history(ctx, api, peer)
+		if resolving || action.kind == "page" {
+			c.mu.Lock()
+			current, ok := c.results[action.id]
+			valid := ok && current.owner == c.userID && current.peer == peer.UserID && time.Now().Before(current.expires)
+			c.mu.Unlock()
+			if !valid {
+				return expiredBotAction()
+			}
+		}
+		sourceID := 0
+		if action.data != nil {
+			sourceID = action.message
+		}
+		before, err := history(ctx, api, peer, sourceID)
 		if err != nil {
 			return err
 		}
 		snapshot := make(map[int][32]byte, len(before))
 		maxID := 0
 		for _, m := range before {
+			if m.ID == action.message && action.data != nil && !action.matchesButton(m) {
+				return expiredBotAction()
+			}
 			snapshot[m.ID] = fingerprint(m)
 			if m.ID > maxID {
 				maxID = m.ID
 			}
 		}
 		requestID := 0
+		recognized := false
 		if action.data != nil {
 			dispatched = true
-			_, err = api.MessagesGetBotCallbackAnswer(ctx, &tg.MessagesGetBotCallbackAnswerRequest{Peer: peer, MsgID: action.message, Data: action.data})
+			var answer *tg.MessagesBotCallbackAnswer
+			answer, err = api.MessagesGetBotCallbackAnswer(ctx, &tg.MessagesGetBotCallbackAnswerRequest{Peer: peer, MsgID: action.message, Data: action.data})
+			if resolving && tgerr.Is(err, "BOT_RESPONSE_TIMEOUT") {
+				err = nil
+			}
+			if resolving && err == nil && answer != nil {
+				recognized, err = batch.collect(ctx, client, &tg.Message{Message: answer.Message})
+			}
 		} else {
 			id, e := randomID()
 			if e != nil {
@@ -369,7 +341,9 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 		timer := time.NewTimer(c.searchTiming.firstPoll)
 		defer timer.Stop()
 		var lastChange time.Time
-		var recognized bool
+		if recognized {
+			lastChange = time.Now()
+		}
 		seenMessages := make(map[int][32]byte)
 		replies := make(map[int]SearchResult)
 		for {
@@ -378,7 +352,7 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 				return ctx.Err()
 			case <-timer.C:
 			}
-			messages, e := history(ctx, api, peer)
+			messages, e := history(ctx, api, peer, sourceID)
 			if e != nil {
 				return e
 			}
@@ -401,12 +375,24 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 				if previous, ok := seenMessages[m.ID]; ok && previous == fp {
 					continue
 				}
-				parsed, ok, e := c.parse(m, botUsername, action.searchKey)
+
+				seenMessages[m.ID] = fp
+				received = true
+				if resolving {
+					found, e := batch.collect(ctx, client, m)
+					if e != nil {
+						return e
+					}
+					if !found {
+						continue
+					}
+					recognized, lastChange = true, time.Now()
+					continue
+				}
+				parsed, ok, e := c.parseBotReply(m, botUsername, action.searchKey, peer.UserID)
 				if e != nil {
 					return e
 				}
-				seenMessages[m.ID] = fp
-				received = true
 				if !ok {
 					continue
 				}
@@ -429,6 +415,10 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 			timer.Reset(c.searchTiming.poll)
 		}
 	})
+	var detail *OperationError
+	if errors.As(err, &detail) {
+		return SearchResult{}, detail
+	}
 	if dispatched && err != nil {
 		c.mu.Lock()
 		c.cooldown = time.Now().Add(c.searchTiming.quarantine)
@@ -441,7 +431,7 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 				code, message = "unrecognized_reply", "已收到 Bot 消息，但未能完成资源识别，正在隔离后续回复"
 			}
 		}
-		if len(result.Items) > 0 || len(result.Links) > 0 {
+		if result.hasResources() || len(batch.files) > 0 {
 			result.Partial, result.AllLoaded = true, false
 			result.Warning = "已保留收到的资源，后续回复未收集完整；稍后可刷新补充"
 			code, message = "partial_result", result.Warning
@@ -450,20 +440,14 @@ func (c *Client) performExchange(ctx context.Context, action storedAction, key s
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		err = &OperationError{Code: "connection_timeout", Message: "连接 Telegram 超时，本次 Bot 查询尚未发送"}
 	}
-	var expected *searchError
-	if errors.As(err, &expected) {
-		return result, err
+	if resolving && (err == nil || result.Partial) {
+		return c.saveBotFiles(action, result, batch)
 	}
 	if err == nil || result.Partial {
 		now := time.Now()
 		switch action.kind {
-		case "search":
+		case "search", "page":
 			result = c.appendSearchResult(action.searchKey, result, now)
-		case "page":
-			result = c.appendSearchResult(action.searchKey, result, now)
-			if err == nil {
-				c.cacheResult(key, result, now)
-			}
 		default:
 			result = c.cacheResult(key, result, now)
 		}
@@ -549,6 +533,11 @@ func combineReplies(replies map[int]SearchResult) SearchResult {
 		}
 		result.Text += part.Text
 		result.Items = append(result.Items, part.Items...)
+		result.Versions = append(result.Versions, part.Versions...)
+		result.ED2KActions = append(result.ED2KActions, part.ED2KActions...)
+		if part.ED2KExport != nil {
+			result.ED2KExport = part.ED2KExport
+		}
 		for _, link := range part.Links {
 			if !seen[link] {
 				seen[link] = true
@@ -563,7 +552,7 @@ func combineReplies(replies map[int]SearchResult) SearchResult {
 		}
 		result.Empty = part.Empty
 	}
-	if len(result.Items) > 0 || len(result.Links) > 0 {
+	if result.hasResources() {
 		result.Empty = false
 	}
 	return result

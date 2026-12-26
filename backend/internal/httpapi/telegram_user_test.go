@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"strm115/backend/internal/client/tguser"
 	"strm115/backend/internal/client/tmdb"
+	"strm115/backend/internal/service"
 )
 
 type userTestStore struct{ value string }
@@ -176,5 +177,54 @@ func TestChannelSearchIncrementalResponse(t *testing.T) {
 	r.PreviousItems = 2
 	if page := channelSearchPage(r, true); page.Items == nil || len(page.Items) != 0 || page.BaseCount != 2 {
 		t.Fatal("空增量应保留前页")
+	}
+}
+
+func TestTelegramBotActionValidationAndLogs(t *testing.T) {
+	r := gin.New()
+	logs := &service.GenerationLogs{}
+	account, err := tguser.New(&userTestStore{value: `{"bot":"example_bot"}`}, &userTestStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer account.Close()
+	RegisterTelegramUser(r.Group("/api/admin"), account, &telegramSearchReader{}, logs)
+	id := strings.Repeat("c", 32)
+	invalid := strings.Repeat("x", 32)
+	for _, tc := range []struct {
+		path, id, kind string
+		status         int
+	}{
+		{"resolve", "123", "ed2k_export", 400},
+		{"resolve", invalid, "ed2k_item", 400},
+		{"resolve", id, "resource", 400},
+		{"resolve", id, "page", 400},
+		{"resolve", id, "ed2k_export", 409},
+		{"resolve", id, "ed2k_item", 409},
+		{"select", invalid, "", 400},
+		{"select", id, "ed2k_item", 400},
+		{"select", id, "ed2k_export", 400},
+		{"select", id, "", 409},
+	} {
+		body := `{"id":"` + tc.id + `","kind":"` + tc.kind + `","cookie":"private-cookie","token":"private-token","session":"private-session"}`
+		req := httptest.NewRequest("POST", "/api/admin/telegram-user/"+tc.path, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != tc.status || strings.Contains(w.Body.String(), "private-") || strings.Contains(w.Body.String(), id) || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%+v: %d %s", tc, w.Code, w.Body)
+		}
+		if tc.status == 409 && !strings.Contains(w.Body.String(), "过期") {
+			t.Fatalf("失效错误不明确: %s", w.Body)
+		}
+	}
+	seen := false
+	for _, log := range logs.Snapshot("ALL", "搜索") {
+		if strings.Contains(log.Message, "private-") || strings.Contains(log.Message, id) || strings.Contains(log.Message, invalid) {
+			t.Fatal("日志泄露参数")
+		}
+		seen = seen || strings.Contains(log.Message, "获取 Bot ED2K 资源")
+	}
+	if !seen {
+		t.Fatal("缺少获取 ED2K 操作日志")
 	}
 }

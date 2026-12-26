@@ -1,0 +1,51 @@
+/* ED2K 固定批量底栏：紧贴底栏保留可持续操作的分享状态/核实条，确保手机滚动后仍可触达。 */
+.tg-footer-stack { display: grid; gap: 8px; }
+.tg-share-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 7px 10px; border-radius: 10px; font-size: 12px; line-height: 1.5; }
+.tg-share-status-bar.is-success { background: #e6f2e9; color: #246044; }
+.dark .tg-share-status-bar.is-success { background: #223d31; color: #a5d8b8; }
+.tg-share-status-bar.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
+.dark .tg-share-status-bar.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
+.tg-share-status-text { min-width: 0; overflow-wrap: anywhere; }
+.tg-share-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.tg-share-status-button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 3px 10px; border-radius: 999px; background: rgb(255 255 255 / 65%); color: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.dark .tg-share-status-button { background: rgb(255 255 255 / 12%); }
+.tg-share-status-button:disabled { opacity: .5; cursor: default; }
+.tg-share-status-link { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; color: var(--search-dialog-primary); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.tg-share-status-dismiss { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .75; }
+.tg-spin { animation: tg-spin 1s linear infinite; }
+@keyframes tg-spin { to { transform: rotate(360deg); } }
+.tg-batch-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+.tg-batch-summary { display: grid; gap: 2px; min-width: 0; }
+.tg-batch-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12px; }
+.tg-batch-heading strong { font-size: 13px; font-weight: 600; color: var(--search-dialog-text); font-variant-numeric: tabular-nums; }
+.tg-batch-hidden { font-size: 11px; color: var(--search-dialog-muted); }
+.tg-batch-clear { padding: 2px 6px; border-radius: 999px; font-size: 12px; color: var(--search-dialog-primary); }
+.tg-batch-targets { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 11px; color: var(--search-dialog-muted); overflow-wrap: anywhere; }
+.tg-batch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.tg-batch-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 6px 14px; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--search-dialog-text); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
+.tg-batch-pill.tg-batch-primary { background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); }
+.tg-batch-pill:disabled, .tg-batch-clear:disabled { opacity: .45; cursor: default; }
+.tg-batch-pill:focus-visible, .tg-batch-clear:focus-visible, .tg-share-status-button:focus-visible, .tg-share-status-link:focus-visible, .tg-share-status-dismiss:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
+@media (hover: hover) {
+  .tg-batch-pill:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); }
+  .tg-batch-pill.tg-batch-primary:hover:not(:disabled), .tg-batch-clear:hover:not(:disabled) { background: var(--search-dialog-action-hover); }
+}
+@media (max-width: 639px) {
+  .tg-share-status-button, .tg-share-status-link { min-height: 44px; }
+  .tg-share-status-dismiss { width: 44px; height: 44px; }
+  .tg-batch-footer { gap: 6px; }
+  .tg-batch-summary { width: 100%; }
+  .tg-batch-actions { width: 100%; margin-left: 0; gap: 6px; }
+  .tg-batch-pill { flex: 1 0 auto; min-width: 44px; min-height: 44px; padding: 6px 8px; font-size: 12px; }
+  .tg-batch-copy { flex: 0 0 44px; }
+  .tg-batch-copy span { display: none; }
+}
+@media (min-width: 360px) and (max-width: 379px) {
+  .tg-batch-pill:not(.tg-batch-copy) > svg { display: none; }
+}
+@media (max-width: 359px) {
+  .tg-batch-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tg-batch-actions.is-running { grid-template-columns: minmax(0, 1fr); }
+  .tg-batch-copy span { display: inline; }
+}
+@media (prefers-reduced-motion: reduce) { .tg-batch-pill { transition: none; } .tg-spin { animation: none; } }

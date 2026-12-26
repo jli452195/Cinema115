@@ -20,14 +20,18 @@ import (
 
 // Exercise the real exchange, parser, cache and worker with only the MTProto transport replaced.
 type searchTransport struct {
-	mu        sync.Mutex
-	sends     []string
-	messageID int
-	polls     int
-	sent      bool
-	deadline  time.Duration
-	reply     func(int, int) []*tg.Message
-	sendError error
+	mu         sync.Mutex
+	sends      []string
+	messageID  int
+	polls      int
+	sent       bool
+	deadline   time.Duration
+	reply      func(int, int) []*tg.Message
+	original   func(int) *tg.Message
+	historyErr error
+	sendError  error
+	callback   func(*tg.MessagesGetBotCallbackAnswerRequest, *tg.MessagesBotCallbackAnswer) error
+	download   func(*tg.UploadGetFileRequest, *tg.UploadFileBox) error
 }
 
 func (f *searchTransport) invoke(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
@@ -52,7 +56,30 @@ func (f *searchTransport) invoke(ctx context.Context, in bin.Encoder, out bin.De
 			f.deadline = time.Until(deadline)
 		}
 		out.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: f.messageID}
+	case *tg.MessagesGetBotCallbackAnswerRequest:
+		if f.callback == nil {
+			return ErrInput
+		}
+		return f.callback(request, out.(*tg.MessagesBotCallbackAnswer))
+	case *tg.UploadGetFileRequest:
+		if f.download == nil {
+			return ErrInput
+		}
+		return f.download(request, out.(*tg.UploadFileBox))
+	case *tg.MessagesGetMessagesRequest:
+		if f.original == nil || len(request.ID) != 1 {
+			return ErrInput
+		}
+		id := request.ID[0].(*tg.InputMessageID).ID
+		msgs := &tg.MessagesMessages{}
+		if original := f.original(id); original != nil {
+			msgs.Messages = []tg.MessageClass{original}
+		}
+		out.(*tg.MessagesMessagesBox).Messages = msgs
 	case *tg.MessagesGetHistoryRequest:
+		if f.historyErr != nil {
+			return f.historyErr
+		}
 		messages := make([]tg.MessageClass, 0)
 		if f.sent {
 			f.polls++

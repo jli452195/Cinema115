@@ -1,6 +1,9 @@
 package tguser
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const searchCacheTTL = 24 * time.Hour
 const searchCacheLimit = 64
@@ -23,8 +26,46 @@ func (c *Client) clearBotSearchLocked() {
 	c.results = make(map[string]storedAction)
 }
 
+func cloneBotMetadata(m *ChannelMetadata) *ChannelMetadata {
+	if m == nil {
+		return nil
+	}
+	copy := *m
+	copy.Specs = slices.Clone(m.Specs)
+	if m.Season != nil {
+		value := *m.Season
+		copy.Season = &value
+	}
+	if m.EpisodeNumber != nil {
+		value := *m.EpisodeNumber
+		copy.EpisodeNumber = &value
+	}
+	return &copy
+}
+
+func cloneBotFiles(files []BotED2KFile) []BotED2KFile {
+	files = slices.Clone(files)
+	for i := range files {
+		files[i].Metadata = cloneBotMetadata(files[i].Metadata)
+	}
+	return files
+}
+
 // 缓存独立副本，避免调用方修改链接或配额指针后污染下次响应。
 func cloneResult(result SearchResult) SearchResult {
+	result.Versions = slices.Clone(result.Versions)
+	for i := range result.Versions {
+		v := &result.Versions[i]
+		v.Links = slices.Clone(v.Links)
+		v.Metadata = cloneBotMetadata(v.Metadata)
+	}
+	if result.ED2KExport != nil {
+		value := *result.ED2KExport
+		result.ED2KExport = &value
+	}
+	result.ED2KActions = slices.Clone(result.ED2KActions)
+	result.ED2KFiles = cloneBotFiles(result.ED2KFiles)
+	result.resolved = cloneBotFiles(result.resolved)
 	result.Items = append([]Action{}, result.Items...)
 	result.Links = append([]string{}, result.Links...)
 	if result.Remaining != nil {
@@ -59,11 +100,26 @@ func (c *Client) cachedResultLocked(key string, now time.Time) (SearchResult, bo
 		action, exists := c.results[item.ID]
 		valid = valid && exists && now.Before(action.expires)
 	}
+	for _, version := range entry.result.Versions {
+		for _, link := range version.Links {
+			valid = valid && now.Before(c.results[link.ID].expires)
+		}
+	}
 	if !valid {
 		delete(c.searchCache, key)
 		return SearchResult{}, false
 	}
 	result := cloneResult(entry.result)
+	// 回调失效不影响已取得的文件和直链。
+	expired := func(id string) bool { return !now.Before(c.results[id].expires) }
+	if result.ED2KExport != nil && expired(result.ED2KExport.ID) {
+		result.ED2KExport.Expired = true
+	}
+	for i := range result.ED2KActions {
+		if expired(result.ED2KActions[i].ID) {
+			result.ED2KActions[i].Expired = true
+		}
+	}
 	result.Cached = true
 	return result, true
 }
@@ -76,7 +132,7 @@ func (c *Client) cacheResult(key string, result SearchResult, now time.Time) Sea
 
 func (c *Client) cacheResultLocked(key string, result SearchResult, now time.Time) SearchResult {
 	// 权限、配额和其他提示不作为资源结果缓存；明确的“未找到”也缓存。
-	if !result.Empty && len(result.Items) == 0 && len(result.Links) == 0 {
+	if !result.Empty && !result.hasResources() {
 		delete(c.searchCache, key)
 		return result
 	}
@@ -118,7 +174,7 @@ func (c *Client) previewAppendedResult(key string, result SearchResult, now time
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if previous, ok := c.cachedResultLocked(key, now); ok {
-		return appendSearchResults(previous, result)
+		return cloneResult(appendSearchResults(previous, result))
 	}
 	return cloneResult(result)
 }
@@ -135,14 +191,18 @@ func (c *Client) appendSearchResult(key string, result SearchResult, now time.Ti
 // 搜索缓存保留所有已返回资源，但翻页动作只保留最新结果里的“下一页”。
 func appendSearchResults(previous, next SearchResult) SearchResult {
 	result := SearchResult{
-		Items:     make([]Action, 0, len(previous.Items)+len(next.Items)),
-		Links:     make([]string, 0, len(previous.Links)+len(next.Links)),
-		Remaining: next.Remaining,
-		Page:      next.Page,
-		Empty:     next.Empty,
-		AllLoaded: next.AllLoaded,
-		Partial:   next.Partial,
-		Warning:   next.Warning,
+		Versions:    slices.Concat(previous.Versions, next.Versions),
+		ED2KExport:  next.ED2KExport,
+		ED2KActions: next.ED2KActions,
+		ED2KFiles:   previous.ED2KFiles,
+		Items:       make([]Action, 0, len(previous.Items)+len(next.Items)),
+		Links:       make([]string, 0, len(previous.Links)+len(next.Links)),
+		Remaining:   next.Remaining,
+		Page:        next.Page,
+		Empty:       next.Empty,
+		AllLoaded:   next.AllLoaded,
+		Partial:     next.Partial,
+		Warning:     next.Warning,
 	}
 	for _, item := range previous.Items {
 		if item.Kind == "resource" {
@@ -167,7 +227,7 @@ func appendSearchResults(previous, next SearchResult) SearchResult {
 	if result.Page == nil {
 		result.Page = previous.Page
 	}
-	if len(previous.Items) > 0 || len(previous.Links) > 0 {
+	if previous.hasResources() {
 		result.Empty = false
 	}
 	return result

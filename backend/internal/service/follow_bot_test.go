@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf16"
 
+	"strm115/backend/internal/client/resourcesearch"
 	"strm115/backend/internal/client/tguser"
 	"strm115/backend/internal/model"
 	"strm115/backend/internal/storage"
@@ -52,6 +54,7 @@ func TestFollowResourceMatchesChineseTitleAndYear(t *testing.T) {
 }
 
 type followBotFake struct {
+	selected   []string
 	result     tguser.SearchResult
 	selections map[string]tguser.SearchResult
 }
@@ -79,6 +82,7 @@ func (f *followBotFake) Search(context.Context, string, bool) (tguser.SearchResu
 	return f.result, nil
 }
 func (f *followBotFake) Select(_ context.Context, id string) (tguser.SearchResult, error) {
+	f.selected = append(f.selected, id)
 	return f.selections[id], nil
 }
 
@@ -217,3 +221,44 @@ func TestFollowBotJobGeneratesAndWaitsForLibrary(t *testing.T) {
 }
 
 func testNow() time.Time { return time.Now().Add(time.Second) }
+
+type followEpisodeMatcher struct{}
+
+func (followEpisodeMatcher) Match(_ context.Context, kind string, id int, candidates []ResourceCandidate) (ResourceMatchBatch, error) {
+	target := MediaIdentity{Kind: kind, TMDBID: id, Title: "正相反的你与我", Year: "2026"}
+	missing := []EpisodeRef{{Season: 1, Episode: 2, Label: "S01E02"}}
+	batch := ResourceMatchBatch{}
+	for _, candidate := range candidates {
+		batch.Results = append(batch.Results, MatchResource(target, missing, candidate))
+	}
+	return batch, nil
+}
+
+func TestFollowBotGroupedEpisodesNeverSelectED2K(t *testing.T) {
+	for _, spec := range []string{"S01E01-E12 更新至E12", "S01-S02", "更新至E12"} {
+		t.Run(spec, func(t *testing.T) {
+			header := "资源列表\n[日番] 正相反的你与我 (2026) {tmdb-12}\n热更 · " + spec + " · 16.39 GB\n"
+			offset := len(utf16.Encode([]rune(header)))
+			parsed := resourcesearch.Parse(resourcesearch.Message{Text: header + "E01 · E02", Entities: []resourcesearch.Entity{
+				{Type: "text_link", Offset: offset, Length: 3, URL: "https://115.com/s/one"},
+				{Type: "text_link", Offset: offset + 6, Length: 3, URL: "https://115.com/s/two"},
+			}})
+			bot := &followBotFake{result: tguser.SearchResult{ED2KExport: &tguser.BotCallbackAction{ID: "export", Kind: "ed2k_export"}, ED2KActions: []tguser.BotCallbackAction{{ID: "item", Kind: "ed2k_item"}}}, selections: map[string]tguser.SearchResult{}}
+			for _, item := range parsed.Items {
+				bot.result.Items = append(bot.result.Items, tguser.Action{Kind: "resource", ID: item.Label, TMDBID: item.TMDBID, Title: item.Title})
+				bot.selections[item.Label] = tguser.SearchResult{Links: []string{item.URL}}
+			}
+			service := FollowService{BotSearch: bot, ResourceMatcher: followEpisodeMatcher{}}
+			links, err := service.followBotLinks(context.Background(), model.FollowBotJob{Kind: "tv", Title: "正相反的你与我", TMDBID: 12})
+			if spec != "S01E01-E12 更新至E12" {
+				if err != nil || len(links) != 0 || len(bot.selected) != 0 || len(parsed.Versions[0].Links) != 2 {
+					t.Fatalf("季号不明确时只能手动选择: %v %v %v", links, bot.selected, err)
+				}
+				return
+			}
+			if err != nil || len(links) != 1 || links[0] != "https://115.com/s/two" || len(bot.selected) != 1 || bot.selected[0] != "S01E02" {
+				t.Fatalf("分集匹配或选择错误: %v %v %v", links, bot.selected, err)
+			}
+		})
+	}
+}

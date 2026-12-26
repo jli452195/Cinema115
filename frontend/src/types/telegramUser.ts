@@ -39,7 +39,35 @@ export interface TelegramChannelSourceGroup { id: string; title: string; links: 
 export interface TelegramChannelSourceResult { sourceId: string; pageTitle: string; groups: TelegramChannelSourceGroup[]; shareGroups?: TelegramChannelSourceGroup[]; cached: boolean; expiresAt?: string }
 export interface TelegramChannelSearchResult { baseCount?: number; items: TelegramChannelResource[]; warnings: { channel: TelegramChannel; error: string }[]; cursor: string; hasMore: boolean; partial: boolean; cached: boolean; expiresAt: string; retryAt?: string; truncated?: boolean }
 interface ChannelProgress { stage: 'more' | 'id' }
-export interface BotSearchResult { text: string; items: { id: string; title: string; tmdbId?: string; size?: string; kind: 'resource' | 'page' }[]; links: string[]; remaining?: number; page?: number; empty: boolean; allLoaded?: boolean; cached?: boolean; expiresAt?: string; partial?: boolean; warning?: string }
+export interface BotVersionLink { id: string; label: string; url?: string }
+export interface BotResourceVersion {
+  id: string; groupTitle: string; title: string; tmdbId?: string
+  quality?: string; spec?: string; size?: string; metadata?: TelegramChannelMetadata
+  links: BotVersionLink[]
+}
+export interface BotCallbackAction {
+  id: string; label: string; kind: 'ed2k_export' | 'ed2k_item'; count?: number; expired?: boolean
+}
+export interface BotED2KFile {
+  id: string; url: string; name: string; hash: string; sizeBytes: string
+  title?: string; tmdbId?: string; metadata?: TelegramChannelMetadata
+}
+export interface BotSearchResult {
+  text: string
+  items: { id: string; title: string; tmdbId?: string; size?: string; kind: 'resource' | 'page' }[]
+  links: string[]
+  remaining?: number; page?: number; empty: boolean; allLoaded?: boolean
+  cached: boolean; expiresAt?: string; partial?: boolean; warning?: string
+  versions?: BotResourceVersion[]
+  ed2kExport?: BotCallbackAction
+  ed2kActions?: BotCallbackAction[]
+  ed2kFiles?: BotED2KFile[]
+}
+export interface BotResolveResult {
+  id: string; kind: BotCallbackAction['kind']; message: string
+  files: BotED2KFile[]; ed2kFiles: BotED2KFile[]
+  partial: boolean; warning: string; cached: boolean
+}
 export interface BotSearchStreamEvent { complete: boolean; result: BotSearchResult }
 export interface BotSearchProgress { stage: 'queued' | 'waiting' | 'collecting'; position?: number }
 export class TelegramSearchError extends Error {
@@ -47,7 +75,7 @@ export class TelegramSearchError extends Error {
 }
 const responseError = (data: { error?: string; code?: string; retryAt?: string } | null, fallback: string) => new TelegramSearchError(data?.error || fallback, data?.code, data?.retryAt)
 export async function telegramUserRequest<T>(token: string, path: string, signal: AbortSignal, body?: object): Promise<T> {
-  const timeout = path === 'search' || path === 'select' ? 140000 : 75000
+  const timeout = path === 'search' || path === 'select' || path === 'resolve' ? 140000 : 75000
   const response = await fetch(`/api/admin/telegram-user/${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), body: body === undefined ? undefined : JSON.stringify(body) })
   const data = await response.json().catch(() => null)
   if (!response.ok || !data) throw responseError(response.status === 401 ? null : data, response.status === 401 ? '管理员登录已过期，请重新登录' : 'Telegram 请求失败，请稍后重试')

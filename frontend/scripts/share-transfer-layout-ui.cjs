@@ -65,6 +65,7 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
       const transfer = page.locator('.resource-action-button')
       try { await transfer.waitFor() } catch (error) { console.error(errors, await page.locator('body').innerText()); throw error }
       await page.waitForFunction(() => !document.querySelector('.resource-action-button').disabled)
+      await page.locator('.bot-dialog').evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
       const before = await measure()
       await transfer.click()
       await page.waitForFunction(() => document.querySelector('.resource-action-button')?.textContent.includes('获取链接'))
@@ -92,7 +93,7 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
       const strmBefore = await measure()
       const strmRequest = new Promise(resolve => { strmRequested = resolve })
       await page.locator('[data-bot-action="strm"]').click()
-      const loadingToast = page.locator('[data-sonner-toast][data-type="loading"]')
+      const loadingToast = page.locator('[data-sonner-toast]').filter({ has: page.locator('.task-resource-summary') }).filter({ hasNotText: /STRM 生成成功|STRM 生成失败/ })
       await loadingToast.waitFor()
       const summary = await loadingToast.locator('[data-description]').innerText()
       assert.equal(summary, 'Bot · 测试作品 (2022) 3.73G')
@@ -103,7 +104,7 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
       await strmRequest
       assert.equal(typeof resolveSTRM, 'function')
       resolveSTRM()
-      await page.waitForFunction(() => !document.querySelector('[title="停止本窗口已提交的 STRM 批次"]').disabled)
+      await page.waitForFunction(() => document.querySelector('[title="停止本窗口已提交的 STRM 批次"]')?.disabled === false)
       assert.equal(await loadingToast.count(), 1, '后台接收后原通知仍应保持加载状态')
       assert.equal(await page.getByText('已提交后台', { exact: true }).count(), 0)
       assert.equal(await loadingToast.locator('[data-button]').count(), 0)
@@ -125,9 +126,9 @@ const origin = process.env.CINEMA_URL || 'http://127.0.0.1:5173'
       const resultToast = page.locator('[data-sonner-toast]').filter({ hasText: failed ? '模拟生成失败' : 'STRM 生成成功' })
       await resultToast.waitFor()
       assert.equal(await resultToast.getAttribute('data-type'), failed ? 'error' : 'success')
-      assert.ok(await resultToast.evaluate((element, original) => element === original, toastElement), '任务结果应在原通知上更新')
+      assert.ok(await resultToast.evaluate((element, original) => element !== original, toastElement), '终态通知应重新获得完整的展示时长')
       assert.equal(await resultToast.locator('[data-button]').count(), 0)
-      assert.equal(await resultToast.locator('[data-description]').innerText(), summary)
+      assert.ok((await resultToast.locator('[data-description]').innerText()).startsWith(summary))
       if (!failed) {
         await page.waitForFunction(() => document.querySelector('[data-bot-action="strm"]').textContent.includes('已生成'))
         const after = await measure()

@@ -62,31 +62,49 @@ func (c *Client) Close() {
 	c.workers.Wait()
 }
 
-// Caller holds mu. Cache reads never acquire the Telegram connection gate.
-func (c *Client) cachedExchangeLocked(action storedAction, key string, refresh bool) (SearchResult, bool, error) {
+// 入队前与实际执行前共用校验，避免排队期间翻页、缓存淘汰或更换账号后重放旧动作。
+// 调用方持有 mu，命中缓存时不需要 Telegram 连接。
+func (c *Client) prepareExchangeLocked(action storedAction, key string, refresh bool) (storedAction, SearchResult, bool, error) {
 	if !validBotUsername(c.config.Bot) {
-		return SearchResult{}, false, ErrBotConfig
+		return action, SearchResult{}, false, ErrBotConfig
 	}
-	if len(key) > 7 && key[:7] == "select:" {
-		selected, ok := c.results[key[7:]]
-		if !ok || !time.Now().Before(selected.expires) {
-			return SearchResult{}, false, &OperationError{Code: "expired", Message: "搜索结果已过期，请刷新搜索"}
+	if action.isED2K() {
+		selected, cached, err := c.resolveLocked(action)
+		return selected, cached, cached.Cached, err
+	}
+	now := time.Now()
+	if action.kind == "select" {
+		selected, ok := c.results[action.id]
+		if !ok || !now.Before(selected.expires) {
+			return action, SearchResult{}, false, expiredBotAction()
 		}
 		action = selected
-		if action.direct != "" {
-			return SearchResult{Items: []Action{}, Links: []string{action.direct}}, true, nil
+		switch action.kind {
+		case "resource":
+			if action.direct != "" {
+				return action, SearchResult{Items: []Action{}, Links: []string{action.direct}}, true, nil
+			}
+		case "page":
+			aggregate, exists := c.cachedResultLocked(action.searchKey, now)
+			if !exists {
+				return action, SearchResult{}, false, expiredBotAction()
+			}
+			for _, item := range aggregate.Items {
+				if item.ID == action.id {
+					return action, SearchResult{}, false, nil
+				}
+			}
+			// 已翻过的页只返回最新聚合结果，不再发送旧按钮，也不重复缓存每一页。
+			return action, aggregate, true, nil
+		default:
+			return action, SearchResult{}, false, ErrBotActionKind
 		}
 	}
 	if refresh {
-		return SearchResult{}, false, nil
+		return action, SearchResult{}, false, nil
 	}
-	result, ok := c.cachedResultLocked(key, time.Now())
-	if ok && action.kind == "page" {
-		if aggregate, exists := c.cachedResultLocked(action.searchKey, time.Now()); exists {
-			return aggregate, true, nil
-		}
-	}
-	return result, ok, nil
+	result, ok := c.cachedResultLocked(key, now)
+	return action, result, ok, nil
 }
 
 func notifySearch(job *searchJob) {
@@ -101,7 +119,7 @@ func (c *Client) exchange(ctx context.Context, action storedAction, key string, 
 	// Local cached results do not need a connection or an account lifecycle lease.
 	c.mu.Lock()
 	if !c.closed && c.searches[key] == nil {
-		cached, ok, err := c.cachedExchangeLocked(action, key, refresh)
+		_, cached, ok, err := c.prepareExchangeLocked(action, key, refresh)
 		if err != nil || ok {
 			c.mu.Unlock()
 			return cached, err
@@ -128,7 +146,7 @@ func (c *Client) exchange(ctx context.Context, action storedAction, key string, 
 	}
 	job := c.searches[key]
 	if job == nil {
-		cached, ok, err := c.cachedExchangeLocked(action, key, refresh)
+		_, cached, ok, err := c.prepareExchangeLocked(action, key, refresh)
 		if err != nil || ok {
 			c.mu.Unlock()
 			return cached, err

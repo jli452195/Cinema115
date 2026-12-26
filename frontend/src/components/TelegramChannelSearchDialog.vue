@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconShare, IconSparkles, IconX } from '@tabler/icons-vue'
+import { IconCopy, IconDownload, IconExternalLink, IconFile, IconInfoCircle, IconLoader2, IconRefresh, IconSearch, IconSettings, IconSparkles } from '@tabler/icons-vue'
 import FloatingDialog from './FloatingDialog.vue'
 import ShareTransferDirectory from './ShareTransferDirectory.vue'
 import ShareTransferButton from './ShareTransferButton.vue'
 import SegmentedControl from './SegmentedControl.vue'
+import ED2KBatchFooter from './ED2KBatchFooter.vue'
 import ED2KFileList from './ED2KFileList.vue'
 import EpisodeFillJobBanner from './EpisodeFillJobBanner.vue'
 import EpisodeFillPreviewPanel from './EpisodeFillPreviewPanel.vue'
@@ -383,60 +384,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
             </div>
           </div>
         </template>
-        <template v-else>
-        <div v-if="ed2kBatch?.pendingEpisodeFill" role="status" class="tg-share-status-bar is-warning">
-          <span class="tg-share-status-text">补缺提交结果待核对（{{ ed2kBatch.pendingEpisodeFillDelivery }}，共 {{ ed2kBatch.pendingEpisodeFillCount }} 集）</span>
-          <div class="tg-share-status-actions">
-            <button type="button" class="tg-share-status-button" :disabled="ed2kBatch.busy" @click="ed2kBatch.retryEpisodeFill()">
-              <IconLoader2 v-if="ed2kBatch.episodeFillApplying" :size="14" class="tg-spin" aria-hidden="true" />
-              <span>{{ ed2kBatch.episodeFillApplying ? '核实中…' : '核实原提交' }}</span>
-            </button>
-            <RouterLink :to="ed2kBatch.pendingEpisodeFillRoute" class="tg-share-status-link" @click="emit('close')">
-              <span>{{ ed2kBatch.pendingEpisodeFillLinkLabel }}</span>
-              <IconExternalLink :size="12" aria-hidden="true" />
-            </RouterLink>
-          </div>
-        </div>
-        <div v-else-if="ed2kFooterStatus" role="status" class="tg-share-status-bar" :class="`is-${ed2kFooterStatus.tone}`">
-          <span class="tg-share-status-text">{{ ed2kFooterStatus.message }}</span>
-          <div class="tg-share-status-actions">
-            <button v-if="ed2kFooterStatus.canRetryBatch" type="button" class="tg-share-status-button" :disabled="ed2kBatch?.busy || ed2kShare.submitting.value" @click="ed2kShare.retryPendingBatch()">
-              <IconLoader2 v-if="ed2kShare.submittingBatch.value" :size="14" class="tg-spin" aria-hidden="true" />
-              <span>{{ ed2kShare.submittingBatch.value ? '核实中…' : '核实原批次' }}</span>
-            </button>
-            <RouterLink to="/115/ed2k-share" class="tg-share-status-link" @click="emit('close')">
-              <span>{{ ed2kFooterStatus.taskLinkLabel }}</span>
-              <IconExternalLink :size="12" aria-hidden="true" />
-            </RouterLink>
-            <button v-if="ed2kFooterStatus.dismissible" type="button" class="tg-share-status-dismiss" aria-label="收起分享状态提示" @click="ed2kShare.dismissFooterStatus()">
-              <IconX :size="14" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-        <div v-if="ed2kBatch?.visible" class="tg-batch-footer" role="group" :aria-label="ed2kBatch.episodeFillMode ? '补缺集批量操作' : 'ED2K 批量操作'">
-          <div class="tg-batch-summary">
-            <div class="tg-batch-heading">
-              <strong aria-live="polite">{{ ed2kBatch.episodeFillMode ? `补缺已选 ${ed2kBatch.chosenCount} 集` : `已选 ${ed2kBatch.chosenCount} 项` }}</strong>
-              <span v-if="ed2kBatch.hiddenCount" class="tg-batch-hidden">（{{ ed2kBatch.hiddenCount }} 项在其他筛选中）</span>
-              <button v-if="ed2kBatch.chosenCount" type="button" class="tg-batch-clear" :disabled="ed2kBatch.busy" @click="ed2kBatch.clear()">清空选择</button>
-            </div>
-            <p v-if="ed2kBatch.cloudTargetName || ed2kBatch.shareTargetName || ed2kBatch.strmTargetName" class="tg-batch-targets">
-              <span v-if="ed2kBatch.cloudTargetName">云下载：{{ ed2kBatch.cloudTargetName }}</span>
-              <span v-if="ed2kBatch.shareTargetName">分享 STRM：{{ ed2kBatch.shareTargetName }}</span>
-              <span v-if="ed2kBatch.strmTargetName">ED2K STRM：{{ ed2kBatch.strmTargetName }}</span>
-            </p>
-          </div>
-          <div class="tg-batch-actions" :class="{ 'is-running': ed2kBatch.cloudBatchRunning }">
-            <button v-if="ed2kBatch.cloudBatchRunning" type="button" class="tg-batch-pill" @click="ed2kBatch.stop()">停止后续提交</button>
-            <template v-else>
-              <button type="button" class="tg-batch-pill tg-batch-copy" aria-label="复制所选 ED2K 链接" :disabled="!ed2kBatch.chosenCount" @click="ed2kBatch.copySelected()"><IconCopy :size="14" aria-hidden="true" /><span>复制</span></button>
-              <button type="button" class="tg-batch-pill" aria-label="云下载所选文件" :aria-busy="ed2kBatch.cloudSubmitting" :disabled="!ed2kBatch.canCloud" @click="ed2kBatch.downloadSelected()"><component :is="ed2kBatch.cloudSubmitting ? IconLoader2 : IconDownload" :size="14" :class="{ 'tg-spin': ed2kBatch.cloudSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.cloudSubmitting ? '提交中' : '云下载' }}</span></button>
-              <button type="button" class="tg-batch-pill" aria-label="将所选文件转为 115 分享并生成分享 STRM" title="离线并创建 1 条平铺 115 分享，再写入默认分享 STRM 目录" :aria-busy="ed2kBatch.shareSubmitting" :disabled="!ed2kBatch.canShare" @click="ed2kBatch.shareSelected()"><component :is="ed2kBatch.shareSubmitting ? IconLoader2 : IconShare" :size="14" :class="{ 'tg-spin': ed2kBatch.shareSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.shareSubmitting ? '提交中' : '分享 STRM' }}</span></button>
-              <button type="button" class="tg-batch-pill tg-batch-primary" aria-label="为所选文件生成 ED2K STRM" title="按 ED2K hash 与大小直接生成 STRM，写入所选 ED2K STRM 目录" :aria-busy="ed2kBatch.strmSubmitting" :disabled="!ed2kBatch.canStrm" @click="ed2kBatch.generateSelected()"><component :is="ed2kBatch.strmSubmitting ? IconLoader2 : IconFile" :size="14" :class="{ 'tg-spin': ed2kBatch.strmSubmitting }" aria-hidden="true" /><span>{{ ed2kBatch.strmSubmitting ? '提交中' : 'ED2K STRM' }}</span></button>
-            </template>
-          </div>
-        </div>
-        </template>
+        <ED2KBatchFooter v-else :ed2k-batch="ed2kBatch" :ed2k-share="ed2kShare" @close="emit('close')" />
       </div>
     </template>
   </FloatingDialog>
@@ -494,37 +442,9 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 .tg-copy { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 4px 6px; border-radius: 8px; font-size: var(--search-dialog-font-meta, 11px); color: var(--search-dialog-muted); }
 .tg-task-status { width: 100%; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; color: var(--search-dialog-muted); }
 .tg-empty { padding: 24px 12px; text-align: center; font-size: 12px; line-height: 1.8; color: var(--search-dialog-muted); }.tg-empty p { margin-bottom: 10px; }.tg-list-end { display: flex; justify-content: center; margin-top: 14px; font-size: 12px; color: var(--search-dialog-muted); }.search-log-footer { padding: 0; }
-/* ED2K 固定批量底栏：紧贴底栏保留可持续操作的分享状态/核实条，确保手机滚动后仍可触达。 */
-.tg-footer-stack { display: grid; gap: 8px; }
-.tg-share-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 7px 10px; border-radius: 10px; font-size: 12px; line-height: 1.5; }
-.tg-share-status-bar.is-success { background: #e6f2e9; color: #246044; }
-.dark .tg-share-status-bar.is-success { background: #223d31; color: #a5d8b8; }
-.tg-share-status-bar.is-warning { background: rgb(217 119 6 / 12%); color: #92400e; }
-.dark .tg-share-status-bar.is-warning { background: rgb(217 119 6 / 18%); color: #fcd34d; }
-.tg-share-status-text { min-width: 0; overflow-wrap: anywhere; }
-.tg-share-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
-.tg-share-status-button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 3px 10px; border-radius: 999px; background: rgb(255 255 255 / 65%); color: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; }
-.dark .tg-share-status-button { background: rgb(255 255 255 / 12%); }
-.tg-share-status-button:disabled { opacity: .5; cursor: default; }
-.tg-share-status-link { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; color: var(--search-dialog-primary); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
-.tg-share-status-dismiss { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 999px; color: inherit; opacity: .75; }
-.tg-spin { animation: tg-spin 1s linear infinite; }
-@keyframes tg-spin { to { transform: rotate(360deg); } }
-.tg-batch-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
-.tg-batch-summary { display: grid; gap: 2px; min-width: 0; }
-.tg-batch-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12px; }
-.tg-batch-heading strong { font-size: 13px; font-weight: 600; color: var(--search-dialog-text); font-variant-numeric: tabular-nums; }
-.tg-batch-hidden { font-size: 11px; color: var(--search-dialog-muted); }
-.tg-batch-clear { padding: 2px 6px; border-radius: 999px; font-size: 12px; color: var(--search-dialog-primary); }
-.tg-batch-targets { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 11px; color: var(--search-dialog-muted); overflow-wrap: anywhere; }
-.tg-batch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
-.tg-batch-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 6px 14px; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--search-dialog-text); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background-color .15s ease; }
-.tg-batch-pill.tg-batch-primary { background: var(--search-dialog-action-background); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent); color: var(--search-dialog-primary); }
-.tg-batch-pill:disabled, .tg-batch-clear:disabled { opacity: .45; cursor: default; }
-.tg-button:focus-visible, .tg-copy:focus-visible, .tg-text:focus-visible, .tg-batch-pill:focus-visible, .tg-batch-clear:focus-visible, .tg-share-status-button:focus-visible, .tg-share-status-link:focus-visible, .tg-share-status-dismiss:focus-visible, .tg-filter:focus-within, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
+.tg-button:focus-visible, .tg-copy:focus-visible, .tg-text:focus-visible, .tg-filter:focus-within, summary:focus-visible, a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
 @media (hover: hover) {
-  .tg-button:hover:not(:disabled), .tg-copy:hover, .tg-batch-pill:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); }
-  .tg-batch-pill.tg-batch-primary:hover:not(:disabled), .tg-batch-clear:hover:not(:disabled) { background: var(--search-dialog-action-hover); }
+  .tg-button:hover:not(:disabled), .tg-copy:hover { background: var(--search-dialog-secondary-hover); }
   .tg-load-actions button:hover:not(:disabled)::before { background: var(--search-dialog-action-hover); }
   .tg-resource-meta a:hover { color: var(--search-dialog-primary); }
 }
@@ -545,14 +465,6 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
   .tg-load-actions { flex: none; margin-left: 0; }
   .tg-load-actions button { min-height: 44px; padding: 2px 8px; }
   .tg-load-actions button::before { inset: 7px 0; }
-  .tg-share-status-button, .tg-share-status-link { min-height: 44px; }
-  .tg-share-status-dismiss { width: 44px; height: 44px; }
-  .tg-batch-footer { gap: 6px; }
-  .tg-batch-summary { width: 100%; }
-  .tg-batch-actions { width: 100%; margin-left: 0; gap: 6px; }
-  .tg-batch-pill { flex: 1 0 auto; min-width: 44px; min-height: 44px; padding: 6px 8px; font-size: 12px; }
-  .tg-batch-copy { flex: 0 0 44px; }
-  .tg-batch-copy span { display: none; }
   .tg-share-controls { gap: 2px 8px; }
   .tg-link-heading { margin-left: -6px; }
   .tg-actions { flex: 1 0 100%; }
@@ -560,13 +472,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
   .tg-actions :deep(.transfer-action) { max-width: none; }
   .tg-copy { min-height: 44px; }
 }
-@media (min-width: 360px) and (max-width: 379px) {
-  .tg-batch-pill:not(.tg-batch-copy) > svg { display: none; }
-}
 @media (max-width: 359px) {
-  .tg-batch-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tg-batch-actions.is-running { grid-template-columns: minmax(0, 1fr); }
-  .tg-batch-copy span { display: inline; }
   .tg-resource { padding: 10px; }
   .tg-actions { gap: 6px; }
   .tg-actions :deep(.resource-action-button) { padding-inline: 8px; font-size: 13px; }
@@ -574,5 +480,6 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
 @media (prefers-contrast: more) {
   .tg-actions .resource-primary-button::before { box-shadow: inset 0 0 0 1px var(--search-dialog-primary); }
 }
-@media (prefers-reduced-motion: reduce) { .tg-load-actions button::before, .tg-batch-pill { transition: none; } .tg-spin { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .tg-load-actions button::before { transition: none; } }
 </style>
+<style scoped src="../styles/telegramBatchFooter.css"></style>

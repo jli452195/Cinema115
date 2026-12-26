@@ -65,6 +65,7 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		group.Use(operationLogs(sinks[0], "搜索", "Bot", map[string]string{
 			group.BasePath() + "/search":        "资源搜索",
 			group.BasePath() + "/search-stream": "流式资源搜索",
+			group.BasePath() + "/resolve":       "获取 Bot ED2K 资源",
 			group.BasePath() + "/select":        "获取资源或翻页",
 		}))
 		group.Use(operationLogs(sinks[0], "Telegram", "频道配置", map[string]string{
@@ -97,7 +98,7 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		if errors.Is(err, tguser.ErrBusy) {
 			status = 409
 		}
-		if errors.Is(err, tguser.ErrInput) {
+		if errors.Is(err, tguser.ErrInput) || errors.Is(err, tguser.ErrBotActionKind) {
 			status = 400
 		}
 		if errors.Is(err, tguser.ErrLogin) || errors.Is(err, tguser.ErrLoginExpired) || errors.Is(err, tguser.ErrConfig) || errors.Is(err, tguser.ErrBotConfig) {
@@ -438,9 +439,30 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		setSearchSummary(c, input, result)
 		push(result, true)
 	})
+	group.POST("/resolve", func(c *gin.Context) {
+		var input struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		}
+		if c.ShouldBindJSON(&input) != nil {
+			fail(c, tguser.ErrInput)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 110*time.Second)
+		defer cancel()
+		result, err := account.Resolve(ctx, input.ID, input.Kind)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.Set("operationLogCached", result.Cached)
+		c.Set("operationLogSummary", fmt.Sprintf("本次获取 %d 个文件，累计 %d 个", len(result.Files), len(result.ED2KFiles)))
+		c.JSON(http.StatusOK, result)
+	})
 	group.POST("/select", func(c *gin.Context) {
 		var input struct {
-			ID string `json:"id"`
+			Kind string `json:"kind"`
+			ID   string `json:"id"`
 		}
 		if c.ShouldBindJSON(&input) != nil || len(input.ID) != 32 {
 			fail(c, tguser.ErrInput)
@@ -448,6 +470,10 @@ func RegisterTelegramUser(admin *gin.RouterGroup, account *tguser.Client, tmdbRe
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 110*time.Second)
 		defer cancel()
+		if input.Kind == "ed2k_item" || input.Kind == "ed2k_export" {
+			fail(c, tguser.ErrBotActionKind)
+			return
+		}
 		result, err := account.Select(ctx, input.ID)
 		if err != nil {
 			fail(c, err)

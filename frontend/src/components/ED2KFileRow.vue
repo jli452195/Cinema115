@@ -77,7 +77,7 @@ const sizeText = computed(() => {
       <p class="ed-filename">{{ file.name }}</p>
       <p>{{ file.sizeBytes }} 字节<span class="ed-hash">ED2K {{ file.hash }}</span></p>
       <p>版本：{{ file.version }}</p>
-      <div class="ed-sources"><span>来源（{{ file.sources.length }}）</span><a v-for="source in file.sources" :key="`${source.id}/${source.url}`" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.channelTitle }}<time :datetime="source.postedAt">{{ date(source.postedAt) }}</time><IconExternalLink :size="12" aria-hidden="true" /></a></div>
+      <div class="ed-sources"><span>来源（{{ file.sources.length }}）</span><template v-for="source in file.sources" :key="`${source.id}/${source.url}`"><a v-if="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.channelTitle }}<time :datetime="source.postedAt">{{ date(source.postedAt) }}</time><IconExternalLink :size="12" aria-hidden="true" /></a><span v-else>{{ source.channelTitle }} {{ source.title }}</span></template></div>
     </div>
   </li>
 </template>

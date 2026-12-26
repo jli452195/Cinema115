@@ -1,474 +1,392 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { RouterLink, useRouter } from 'vue-router'
+import { IconCheck, IconChevronRight, IconCopy, IconDownload, IconExternalLink, IconFile, IconLoader2, IconRefresh, IconSearch, IconSettings, IconX } from '@tabler/icons-vue'
 import BottomSheetDialog from './BottomSheetDialog.vue'
-import BottomSheetExpandButton from './BottomSheetExpandButton.vue'
+import SegmentedControl from './SegmentedControl.vue'
 import ShareTransferDirectory from './ShareTransferDirectory.vue'
 import ShareTransferButton from './ShareTransferButton.vue'
+import ED2KFileList from './ED2KFileList.vue'
+import ED2KBatchFooter from './ED2KBatchFooter.vue'
+import { useBotShares } from '../composables/useBotShares'
 import { useShareTransfer } from '../composables/useShareTransfer'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
-import { useShareSTRMRun, type ShareSTRMResource } from '../composables/useShareSTRMRun'
-import { is115Share, normalize115Share } from '../utils/shareLink'
-import { telegramUserRequest, telegramUserSearchStream, TelegramSearchError, type TelegramUserStatus, type BotSearchResult, type BotSearchProgress } from '../types/telegramUser'
+import { useTelegramED2KShare } from '../composables/useTelegramED2KShare'
+import { useToast } from '../composables/useToast'
+import type { MissingEpisodes } from '../types/seasonLibrary'
+import {
+  telegramUserRequest, telegramUserSearchStream, TelegramSearchError,
+  type TelegramUserStatus, type BotSearchResult, type BotSearchProgress, type BotCallbackAction, type BotResolveResult,
+} from '../types/telegramUser'
+import { botActionComplete, botED2KFilesToTelegramRecords, botED2KIncomplete, botVersionsFromResult, mergeBotFiles, mergeBotPage, orderBotVersions } from '../utils/botSearch'
 import telegramLogo from '../assets/telegram/telegram.svg'
-const props = defineProps<{ token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string; themeColors?: Record<string, string> }>()
+
+const props = defineProps<{
+  token: string; kind: 'movie' | 'tv'; tmdbId: string; title: string; themeColors?: Record<string, string>
+  missingEpisodes?: MissingEpisodes; customNumbering?: boolean
+}>()
 const emit = defineEmits<{ close: [] }>()
-const sheetDialog = ref<InstanceType<typeof BottomSheetDialog>>()
-const dialog = computed(() => sheetDialog.value?.dialog)
-const query = ref('')
-const lockedResourceOrder = ref<string[]>([])
+const lifecycle = new AbortController()
+const router = useRouter()
+const toast = useToast()
 const state = ref<TelegramUserStatus>()
-const result = ref<BotSearchResult>()
-const searchBusy = ref(false)
-const loadingMore = ref(false)
-const checking = ref(true)
-const error = ref('')
+const result = shallowRef<BotSearchResult>()
+const checking = ref(true), searchBusy = ref(false), loadingMore = ref(false)
+const error = ref(''), queuePosition = ref(0)
 const searchStage = ref<BotSearchProgress['stage']>('waiting')
-const queuePosition = ref(0)
-const retryAt = ref(0)
-const clockNow = ref(Date.now())
+const retryAt = ref(0), clockNow = ref(Date.now())
 const retrySeconds = computed(() => Math.max(0, Math.ceil((retryAt.value - clockNow.value) / 1000)))
 let countdown: ReturnType<typeof setInterval> | undefined
-function showError(e: unknown): string {
+let searchFinished: Promise<void> = Promise.resolve()
+function showError(e: unknown) {
   if (e instanceof TelegramSearchError && e.retryAt) {
     const deadline = Date.parse(e.retryAt)
     if (Number.isFinite(deadline)) { retryAt.value = deadline; clockNow.value = Date.now() }
   }
-  return e instanceof Error ? e.message : '搜索失败'
+  return e instanceof Error ? e.message : '请求失败，请稍后重试'
 }
-const lifecycle = new AbortController()
+function navigateTo(route: string) {
+  emit('close')
+  void router.push(route)
+}
+
+const queries = ref({ '115': '', ed2k: '' })
+const lockedOrder = ref<string[]>([])
+const versions = computed(() => result.value ? botVersionsFromResult(result.value, props.title) : [])
+const resources = computed(() => orderBotVersions(versions.value, props.tmdbId, lockedOrder.value))
+function lockOrder() {
+  if (searchBusy.value) lockedOrder.value = resources.value.map(version => version.id)
+}
 const transfers = useShareTransfer(props.token, lifecycle.signal)
-let searchFinished: Promise<void> = Promise.resolve()
-const shareRuns = useShareSTRMRun(props.token, lifecycle.signal, { scope: `bot/${props.kind}/${props.tmdbId}`, beforeLoad: () => searchFinished })
-const generationStatus = shareRuns.statuses
-const activeRunID = shareRuns.activeRunID
-const stopping = shareRuns.stopping
-const linkPending = ref<Record<string, boolean>>({})
-const resolvedLinks = ref<Record<string, string[]>>({})
-const linkErrors = ref<Record<string, string>>({})
-const linkRequests = new Map<string, Promise<string[]>>()
-let linkQueue: Promise<unknown> = Promise.resolve()
-const busy = computed(() => searchBusy.value || shareRuns.preparing.value > 0 || Object.values(linkPending.value).some(Boolean))
-const resources = computed(() => {
-  const items = result.value?.items.filter(item => item.kind === 'resource') || []
-  if (items.length) return items.map(item => ({ ...item, direct: '' }))
-  return (result.value?.links.filter(is115Share) || []).map((link, index) => ({ id: `link:${index}:${link}`, title: `${props.title} · 资源 ${index + 1}`, kind: 'resource' as const, tmdbId: '', size: '', direct: link }))
+const shares = useBotShares({
+  token: props.token, scope: 'bot/' + props.kind + '/' + props.tmdbId, signal: lifecycle.signal,
+  versions: resources, query: () => queries.value['115'], beforeLoad: () => searchFinished, showError,
 })
-const orderedResources = computed(() => {
-  const positions = new Map(lockedResourceOrder.value.map((id, index) => [id, index]))
-  return [...resources.value].sort((a, b) => {
-    const position = (positions.get(a.id) ?? Infinity) - (positions.get(b.id) ?? Infinity)
-    return position || Number(matchesCurrent(b)) - Number(matchesCurrent(a))
-  })
-})
-function lockResourceOrder() {
-  // Append later batches once the user interacts, keeping actions in place.
-  if (searchBusy.value && !lockedResourceOrder.value.length) lockedResourceOrder.value = orderedResources.value.map(item => item.id)
-}
-const filteredResources = computed(() => {
-  const filter = query.value.trim().toLowerCase()
-  return orderedResources.value.filter(item => `${item.title} ${item.size || ''} ${item.tmdbId || ''}`.toLowerCase().includes(filter))
-})
-function matchesCurrent(item: (typeof resources.value)[number]) {
-  return item.tmdbId === props.tmdbId
-}
-function clearQuery() {
-  query.value = ''
-  dialog.value?.querySelector<HTMLInputElement>('input[type="search"]')?.focus({ preventScroll: true })
-}
-async function revealLinks(id: string) {
-  await nextTick()
-  const resource = Array.from(dialog.value?.querySelectorAll<HTMLElement>('[data-resource-id]') || []).find(element => element.dataset.resourceId === id)
-  const links = resource?.querySelector<HTMLElement>('.bot-share-links')
-  const body = dialog.value?.querySelector<HTMLElement>('.bot-body')
-  if (links && body) {
-    const target = links.getBoundingClientRect()
-    const viewport = body.getBoundingClientRect()
-    const top = target.top < viewport.top ? target.top - viewport.top : Math.max(0, Math.min(target.bottom - viewport.bottom, target.top - viewport.top))
-    body.scrollBy({ top, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
-  }
-  links?.querySelector<HTMLAnchorElement>('a')?.focus({ preventScroll: true })
-}
-// 打开分享与 STRM 生成共用取链队列，避免同时点击导致 Bot 回复错配。
-function loadResourceLinks(item: (typeof resources.value)[number]): Promise<string[]> {
-  const cached = resolvedLinks.value[item.id]
-  if (cached) return Promise.resolve(cached)
-  const pending = linkRequests.get(item.id)
-  if (pending) return pending
-  linkPending.value[item.id] = true
-  const task = linkQueue.then(async () => {
-    await searchFinished
-    lifecycle.signal.throwIfAborted()
-    const selection = item.direct ? { links: [item.direct] } : await telegramUserRequest<BotSearchResult>(props.token, 'select', lifecycle.signal, { id: item.id })
-    lifecycle.signal.throwIfAborted()
-    const links = [...new Set(selection.links.map(normalize115Share).filter(Boolean))]
-    if (!links.length) throw new Error('该资源没有返回可打开的 115 分享链接')
-    resolvedLinks.value[item.id] = links
-    return links
-  }).catch(e => { if (!lifecycle.signal.aborted) showError(e); throw e }).finally(() => { delete linkPending.value[item.id]; linkRequests.delete(item.id) })
-  linkRequests.set(item.id, task)
-  linkQueue = task.catch(() => {})
-  return task
-}
-async function openResource(item: (typeof resources.value)[number]) {
-  if (linkPending.value[item.id]) return
-  if ((resolvedLinks.value[item.id]?.length || 0) > 1) { await revealLinks(item.id); return }
-  const trigger = document.activeElement as HTMLElement | null
-  const returnFocus = trigger?.dataset.botAction === 'open'
-  linkErrors.value[item.id] = ''
-  // 在点击事件中预开窗口，避免异步取链完成后被浏览器拦截。
-  const tab = window.open('about:blank', '_blank')
-  if (tab) { tab.opener = null; tab.document.title = '正在获取 115 分享链接…' }
+const { cards: visibleCards, selected, pending, runs } = shares
+const { statuses, pending: generating, activeRunID, stopping } = runs
+const nextPage = computed(() => result.value?.items?.find(item => item.kind === 'page' && item.title.includes('下一页')))
+
+const ed2kList = ref<InstanceType<typeof ED2KFileList>>()
+const batch = computed(() => ed2kList.value?.batchBar)
+const ed2kShare = useTelegramED2KShare(props.token, lifecycle.signal, () => !!batch.value?.actionsBusy, () => navigateTo('/115/ed2k-share'))
+const exporting = ref('')
+const obtained = ref(new Set<string>())
+const exportAction = computed(() => result.value?.ed2kExport)
+const actions = computed(() => result.value?.ed2kActions || [])
+const expired = computed(() => exportAction.value?.expired || actions.value.some(action => action.expired))
+const files = computed(() => botED2KFilesToTelegramRecords(result.value?.ed2kFiles || [], props.title))
+const hasED2K = computed(() => !!(exportAction.value || actions.value.length || files.value.length))
+const tabChoice = ref<'115' | 'ed2k'>()
+const tab = computed(() => !hasED2K.value ? '115' : tabChoice.value || (resources.value.length ? '115' : 'ed2k'))
+const tabs = computed(() => [
+  { value: '115' as const, label: '115 资源', count: resources.value.length },
+  { value: 'ed2k' as const, label: 'ED2K', count: Math.max(files.value.length, exportAction.value?.count || 0, actions.value.length) },
+])
+// 自定义剧集组没有可靠映射，明确标注为其他作品的文件也不能用于当前剧集补缺。
+const canFill = computed(() => props.kind === 'tv' && !props.customNumbering && /^[1-9]\d*$/.test(props.tmdbId)
+  && !result.value?.ed2kFiles?.some(file => file.tmdbId && file.tmdbId !== props.tmdbId))
+const searchIncomplete = computed(() => !!result.value && botED2KIncomplete(result.value, obtained.value))
+const closeDisabled = computed(() => ed2kShare.submitting.value || !!batch.value?.episodeFillApplying)
+const busy = computed(() => searchBusy.value || shares.busy.value || !!exporting.value || !!batch.value?.busy)
+const canRequest = computed(() => !busy.value && !retrySeconds.value)
+async function resolveED2K(action: BotCallbackAction) {
+  const current = result.value
+  if (!current || !canRequest.value || action.expired || obtained.value.has(action.id)) return
+  exporting.value = action.id
   try {
-    const links = await loadResourceLinks(item)
-    if (links.length === 1 && tab && !tab.closed) tab.location.replace(links[0]!)
-    else {
-      tab?.close()
-      if (links.length > 1) await revealLinks(item.id)
-      else linkErrors.value[item.id] = '浏览器未打开新窗口，请再次点击“打开分享”。'
+    const data = await telegramUserRequest<BotResolveResult>(props.token, 'resolve', lifecycle.signal, { id: action.id, kind: action.kind })
+    if (lifecycle.signal.aborted) return
+    result.value = { ...current, ed2kFiles: mergeBotFiles(current.ed2kFiles, data.files, data.ed2kFiles) }
+    if (!botActionComplete(action, data)) {
+      toast.warning(data.warning || (action.kind === 'ed2k_export'
+        ? 'ED2K 导出不完整，可按需补取或重试导出'
+        : '未获取完整的 ED2K 文件，可稍后重试'))
+      return
     }
+    obtained.value.add(action.id)
+    toast.success('已获取 ED2K 文件，当前共 ' + files.value.length + ' 个文件')
+    if (data.warning) toast.warning(data.warning)
   } catch (e) {
-    tab?.close()
-    if (!lifecycle.signal.aborted) linkErrors.value[item.id] = showError(e)
-  } finally {
-    await nextTick()
-    if (returnFocus && dialog.value?.open && (document.activeElement === document.body || document.activeElement === dialog.value)) {
-      const resource = Array.from(dialog.value.querySelectorAll<HTMLElement>('[data-resource-id]')).find(element => element.dataset.resourceId === item.id)
-      resource?.querySelector<HTMLElement>('[data-bot-action="open"]')?.focus({ preventScroll: true })
+    if (lifecycle.signal.aborted) return
+    if (e instanceof TelegramSearchError && e.code === 'expired') {
+      const expiredAction = { ...action, expired: true }
+      result.value = action.kind === 'ed2k_export' ? { ...current, ed2kExport: expiredAction }
+        : { ...current, ed2kActions: actions.value.map(item => item.id === action.id ? expiredAction : item) }
+    }
+    toast.error(showError(e))
+  } finally { exporting.value = '' }
+}
+
+async function request(id?: string, refresh = false) {
+  if (!canRequest.value) return
+  if (id) lockedOrder.value = resources.value.map(version => version.id)
+  else {
+    lockedOrder.value = []
+    if (refresh) {
+      shares.reset()
+      obtained.value.clear()
+      tabChoice.value = undefined
     }
   }
-}
-function shareResource(item: (typeof resources.value)[number]): ShareSTRMResource {
-  const identity = item.direct ? `bot/${props.kind}/${props.tmdbId}/direct/${normalize115Share(item.direct)}` : `bot/${props.kind}/${props.tmdbId}/item/${item.id}`
-  return {
-    id: item.id,
-    identity,
-    description: ['Bot', item.title || props.title, item.size && !item.title.includes(item.size) ? item.size : ''].filter(Boolean).join(' · '),
-    load: async () => {
-      return (await loadResourceLinks(item)).map(url => ({ url }))
-    },
-  }
-}
-const nextPage = computed(() => result.value?.items.find(item => item.kind === 'page' && item.title.includes('下一页')))
-async function request(id?: string, refresh = false) {
-  if (busy.value || retrySeconds.value > 0) return
-  lockedResourceOrder.value = []
-  if (refresh) { resolvedLinks.value = {}; linkErrors.value = {} }
   let finishSearch!: () => void
   searchFinished = new Promise<void>(resolve => { finishSearch = resolve })
-  searchBusy.value = true; loadingMore.value = !!id; error.value = ''; searchStage.value = 'waiting'; queuePosition.value = 0; retryAt.value = 0
+  searchBusy.value = true
+  loadingMore.value = !!id
+  error.value = ''
+  searchStage.value = 'waiting'
+  queuePosition.value = 0
   try {
-    if (id) {
+    if (id && result.value) {
       const data = await telegramUserRequest<BotSearchResult>(props.token, 'select', lifecycle.signal, { id })
-      if (!lifecycle.signal.aborted) result.value = data
+      if (!lifecycle.signal.aborted) result.value = mergeBotPage(result.value, data)
     } else {
       await telegramUserSearchStream(props.token, lifecycle.signal, { kind: props.kind, tmdbId: props.tmdbId, ...(refresh ? { refresh: true } : {}) }, event => {
         if (lifecycle.signal.aborted) return
         result.value = event.result
         if (!event.complete) searchStage.value = 'collecting'
-      }, progress => { if (!lifecycle.signal.aborted) { searchStage.value = progress.stage; queuePosition.value = progress.position || 0 } })
+      }, progress => { searchStage.value = progress.stage; queuePosition.value = progress.position || 0 })
     }
-  } catch (e) { if (!lifecycle.signal.aborted) error.value = showError(e) }
-  finally { searchBusy.value = false; loadingMore.value = false; searchStage.value = 'waiting'; finishSearch() }
-  if (!lifecycle.signal.aborted) await shareRuns.restore(resources.value.map(shareResource))
+  } catch (e) {
+    if (!lifecycle.signal.aborted) error.value = showError(e)
+  } finally {
+    searchBusy.value = false
+    loadingMore.value = false
+    finishSearch()
+  }
+  if (!lifecycle.signal.aborted) await shares.restore()
 }
-function stopRun() { void shareRuns.stop() }
-function shareSTRM(item: (typeof resources.value)[number]) { void shareRuns.submit(shareResource(item)) }
+
 onMounted(async () => {
   countdown = setInterval(() => { clockNow.value = Date.now() }, 1000)
   try { state.value = await telegramUserRequest<TelegramUserStatus>(props.token, 'config', lifecycle.signal) }
-  catch (e) { if (!lifecycle.signal.aborted) error.value = e instanceof Error ? e.message : '配置读取失败' }
+  catch (e) { if (!lifecycle.signal.aborted) error.value = showError(e) }
   finally { checking.value = false }
   if (!lifecycle.signal.aborted && state.value?.botConfigured && state.value.hasSession) await request()
 })
-onBeforeUnmount(() => {
-  clearInterval(countdown); lifecycle.abort()
-})
+onBeforeUnmount(() => { clearInterval(countdown); lifecycle.abort() })
 </script>
+
 <template>
   <Teleport to="body">
-    <BottomSheetDialog ref="sheetDialog" :style="themeColors" aria-labelledby="bot-search-title" aria-describedby="bot-work-title" class="bot-dialog media-search-dialog" @close="emit('close')" v-slot="{ close, expanded, toggleExpanded }">
+    <BottomSheetDialog :style="themeColors" aria-labelledby="bot-search-title" aria-describedby="bot-work-title"
+      class="bot-dialog media-search-dialog" :close-disabled="closeDisabled" @close="emit('close')" v-slot="{ close }">
       <div class="bot-layout">
         <header class="bot-header" data-sheet-drag>
-          <div class="bot-brand"><img :src="telegramLogo" alt="" width="36" height="36" /></div>
+          <img :src="telegramLogo" alt="" width="30" height="30" />
           <div class="bot-heading">
             <h2 id="bot-search-title">Telegram 资源搜索</h2>
-            <p id="bot-work-title" :title="title">{{ title }}<span v-if="state?.bot" class="bot-identity">@{{ state.bot }}</span></p>
+            <p id="bot-work-title"><span :title="title">{{ title }}</span><span v-if="state?.bot">@{{ state.bot.replace(/^@/, '') }}</span></p>
           </div>
-          <BottomSheetExpandButton :expanded="expanded" @click="toggleExpanded" />
-          <button autofocus type="button" aria-label="关闭资源搜索" class="bot-icon-button" @click="close()">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg>
+          <button type="button" class="bot-icon" aria-label="刷新搜索" title="刷新搜索" :disabled="!state?.botConfigured || !state.hasSession || !canRequest" @click="request(undefined, true)">
+            <IconRefresh :size="19" :class="{ spinning: searchBusy }" aria-hidden="true" />
           </button>
+          <button autofocus type="button" aria-label="关闭资源搜索" class="bot-icon" :disabled="closeDisabled" @click="close()"><IconX :size="21" aria-hidden="true" /></button>
         </header>
-
-        <div class="bot-toolbar">
-          <label class="bot-search-field">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
-            <span class="sr-only">筛选当前结果</span>
-            <input v-model="query" type="search" placeholder="筛选资源名称、大小或 TMDB ID" :disabled="!resources.length" />
-          </label>
-          <div class="bot-tools">
-            <button v-if="resources.length" type="button" class="bot-tool-button" :disabled="!activeRunID || stopping" title="停止本窗口已提交的 STRM 批次" @click="stopRun">{{ stopping ? '停止中…' : '停止批次' }}</button>
-            <button type="button" :disabled="!state?.botConfigured || !state.hasSession || busy || checking || retrySeconds > 0" class="bot-tool-button" @click="request(undefined, true)">
-              <svg aria-hidden="true" :class="{ 'bot-spinning': searchBusy }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7v5h-5M4 17v-5h5M6.2 6.2A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.8 5.8" /></svg>
-              刷新搜索
-            </button>
-            <RouterLink to="/resources/telegram" class="bot-tool-button" @click="close()">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 17h16" /><circle cx="9" cy="7" r="3" fill="var(--bot-container)" /><circle cx="15" cy="17" r="3" fill="var(--bot-container)" /></svg>
-              搜索配置
-            </RouterLink>
-          </div>
-        </div>
-
         <div class="bot-body" data-auto-scrollbar>
-          <p v-if="checking" role="status" class="bot-notice bot-info">读取 Telegram 登录状态…</p>
-          <div v-else-if="!state?.botConfigured || !state.hasSession" class="bot-setup">
-            <h3>{{ state?.hasSession ? '先配置资源 Bot' : '登录 Telegram 后搜索资源' }}</h3>
-            <p>{{ state?.hasSession ? '选择已获得使用权限的资源 Bot。' : '请使用已获资源 Bot 认证的 Telegram 用户账号。' }}</p>
-            <RouterLink :to="state?.hasSession ? '/resources/telegram' : '/telegram/user'" class="bot-button bot-primary-button" @click="close()">{{ state?.hasSession ? '配置资源 Bot' : '配置并登录 Telegram' }}</RouterLink>
+          <p v-if="checking" role="status" class="notice">读取 Telegram 登录状态…</p>
+          <div v-else-if="state && (!state.botConfigured || !state.hasSession)" class="empty">
+            <p>{{ state.hasSession ? '先配置资源 Bot' : '登录 Telegram 后搜索资源' }}</p>
+            <RouterLink :to="state.hasSession ? '/resources/telegram' : '/telegram/user'" class="bot-button bot-primary-button" @click="close()">{{ state.hasSession ? '配置资源 Bot' : '配置并登录 Telegram' }}</RouterLink>
           </div>
-
-          <div v-if="searchBusy" role="status" class="bot-notice bot-info">
-            <template v-if="loadingMore"><strong>正在加载更多资源…</strong><span>已展示的结果仍可查看，等待 Bot 返回后续资源。</span></template>
-            <template v-else-if="searchStage === 'queued'"><strong>搜索排队中<span v-if="queuePosition">，第 {{ queuePosition }} 位</span></strong><span>尚未发送查询，关闭窗口可取消排队。</span></template>
-            <template v-else-if="searchStage === 'collecting'"><strong>已收到首批结果，继续收集回复…</strong><span>关闭窗口后继续收尾并缓存，重新打开可查看。</span></template>
-            <template v-else><strong>正在等待 Bot 回复…</strong><span>单次查询最多等待 45 秒，已开始的查询会在后台收尾。</span></template>
-          </div>
-          <p v-if="error" role="alert" class="bot-notice bot-error">{{ error }}</p>
-          <p v-if="retryAt" role="status" class="bot-notice bot-warning">{{ retrySeconds > 0 ? '正在隔离迟到回复，' + retrySeconds + ' 秒后可重试。' : '等待时间已结束，可以重新搜索。' }}</p>
-
+          <p v-if="searchBusy && !loadingMore" role="status" class="notice">
+            <template v-if="searchStage === 'queued'">搜索排队中<span v-if="queuePosition">，第 {{ queuePosition }} 位</span></template>
+            <template v-else-if="searchStage === 'collecting'">正在收集后续回复，关闭窗口后仍会缓存结果</template>
+            <template v-else>正在等待 Bot 回复…</template>
+          </p>
+          <p v-if="error" role="alert" class="notice error">{{ error }}</p>
+          <p v-if="retrySeconds" role="status" class="notice warning">正在隔离迟到回复，{{ retrySeconds }} 秒后可重试。</p>
           <template v-if="result">
-            <p v-if="result.partial" role="status" class="bot-notice bot-warning">{{ result.warning || '当前为部分结果，稍后可刷新补充。' }}</p>
-            <div class="bot-results-heading">
-              <div class="bot-results-title">
-                <h3>115 资源</h3>
-                <span role="status">{{ query.trim() ? '显示 ' + filteredResources.length + ' / ' + resources.length + ' 个资源' : resources.length + ' 个资源' }}</span>
-              </div>
-              <div v-if="resources.length" class="bot-results-directory">
+            <p v-if="result.partial" role="status" class="notice warning">{{ result.warning || '当前为部分结果，稍后可刷新补充。' }}</p>
+            <div v-if="hasED2K" class="bot-tabs">
+              <SegmentedControl :model-value="tab" :options="tabs" label="资源类型" appearance="underline" density="compact" @update:model-value="tabChoice = $event" />
+            </div>
+            <label v-if="tab === '115' ? resources.length : files.length" class="bot-search-field">
+              <IconSearch :size="17" aria-hidden="true" />
+              <input v-model="queries[tab]" type="search" aria-label="筛选当前结果" :placeholder="tab === '115' ? '作品、规格、画质、大小或 TMDB ID' : '筛选文件名、季集或规格'" />
+            </label>
+
+            <section v-show="tab === '115'" aria-label="115 资源">
+              <div v-if="resources.length" class="bot-tools">
+                <span role="status">{{ queries['115'].trim() ? visibleCards.length + ' / ' : '' }}{{ resources.length }} 个版本</span>
+                <button v-if="activeRunID" type="button" title="停止本窗口已提交的 STRM 批次" :disabled="stopping" @click="runs.stop()">{{ stopping ? '停止中…' : '停止批次' }}</button>
                 <ShareTransferDirectory :transfer="transfers" @settings="close()" />
               </div>
-            </div>
-            <div v-if="result.remaining !== undefined || (result.cached && !searchBusy)" class="bot-search-meta">
-              <span v-if="result.remaining !== undefined">本月剩余 {{ result.remaining }} 次{{ result.cached ? '（查询时）' : '' }}</span>
-              <span v-if="result.cached && !searchBusy" class="bot-cache-status">
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7v5h-5M4 17v-5h5M6.2 6.2A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.8 5.8" /></svg>
-                已复用缓存，未发送 Bot 查询
-              </span>
-            </div>
-            <div v-if="!resources.length && result.empty && !searchBusy" role="status" class="bot-empty">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4M8 10.5h5" /></svg>
-              <p>Bot 暂未找到该影视的资源</p>
-              <span>可以稍后刷新搜索</span>
-            </div>
-            <div v-else-if="resources.length && !filteredResources.length" role="status" class="bot-empty">
-              <p>没有符合筛选条件的资源</p>
-              <button type="button" class="bot-text-button" @click="clearQuery">清除筛选</button>
-            </div>
-
-            <ul v-if="filteredResources.length" aria-label="Bot 资源列表" class="bot-resource-list" @pointerenter="lockResourceOrder" @focusin="lockResourceOrder">
-              <li v-for="item in filteredResources" :key="item.id" :data-resource-id="item.id" class="bot-resource">
-                <div class="bot-resource-main">
-                  <div class="bot-resource-info">
-                    <h3>{{ item.title }}</h3>
-                    <div class="bot-resource-meta">
-                      <span v-if="matchesCurrent(item)" class="bot-badge bot-info" data-current-match>
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6" /></svg>
-                        匹配当前条目
-                      </span>
-                      <span v-else-if="item.tmdbId" class="bot-badge bot-neutral">相关资源</span>
-                      <span v-else class="bot-badge bot-neutral">未标注 TMDB</span>
-                      <span v-if="item.size">大小 {{ item.size }}</span>
-                      <span v-if="item.tmdbId">TMDB {{ item.tmdbId }}</span>
-                      <a v-if="(resolvedLinks[item.id]?.length || 0) === 1 || item.direct" :href="resolvedLinks[item.id]?.[0] || normalize115Share(item.direct)" target="_blank" rel="noopener noreferrer" data-bot-action="open" class="bot-open-link">打开分享<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 4h6v6M20 4 10 14M10 4H4v16h16v-6" /></svg></a>
-                      <button v-else type="button" data-bot-action="open" :disabled="!!linkPending[item.id] || retrySeconds > 0" class="bot-open-link" @click="openResource(item)">{{ linkPending[item.id] ? '获取链接…' : (resolvedLinks[item.id]?.length || 0) > 1 ? '选择分享' : '打开分享' }}<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 4h6v6M20 4 10 14M10 4H4v16h16v-6" /></svg></button>
+              <div v-if="!visibleCards.length && !searchBusy" role="status" class="empty">
+                <p>{{ resources.length ? '没有符合筛选条件的资源' : '暂未找到 115 资源' }}</p>
+                <button v-if="resources.length" type="button" @click="queries['115'] = ''">清除筛选</button>
+              </div>
+              <ul v-if="visibleCards.length" aria-label="Bot 资源列表" class="bot-resource-list" @pointerenter="lockOrder" @focusin="lockOrder" @pointerdown="lockOrder">
+                <li v-for="{ version, choices, active, single, all, heading, quality, details, size } in visibleCards" :key="version.id" :data-resource-id="version.id" class="bot-resource">
+                  <div class="bot-info">
+                    <div class="bot-title">
+                      <h3>{{ heading }}</h3>
+                      <span v-if="version.tmdbId === tmdbId" data-current-match class="match" :title="'TMDB ' + tmdbId"><IconCheck :size="13" aria-hidden="true" />当前影视</span>
+                      <span v-else-if="version.tmdbId">TMDB {{ version.tmdbId }}</span>
+                    </div>
+                    <div v-if="quality || details.length || size" class="bot-meta">
+                      <strong v-if="quality">{{ quality }}</strong>
+                      <span v-for="detail in details" :key="detail">{{ detail }}</span>
+                      <span v-if="size" class="bot-size">{{ size }}</span>
                     </div>
                   </div>
-                  <div class="bot-actions">
-                    <ShareTransferButton :transfer="transfers" :resource="{ load: shareResource(item).load }" :disabled="retrySeconds > 0" />
-                    <button type="button" data-bot-action="strm" :disabled="shareRuns.pending.value[item.id] || generationStatus[item.id]?.success || retrySeconds > 0" :aria-busy="!!shareRuns.pending.value[item.id]" :title="generationStatus[item.id]?.message" class="bot-button bot-primary-button" @click="shareSTRM(item)">
-                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h6" /><path d="m10 12 5 3-5 3Z" /></svg>
-                      <span class="resource-strm-label">{{ shareRuns.pending.value[item.id] ? '处理中…' : generationStatus[item.id]?.success ? '已生成' : '分享 STRM' }}</span>
+                  <div v-if="all" class="bot-choices">
+                    <SegmentedControl :model-value="active.id" :options="choices" label="选择分享链接" appearance="choices" @update:model-value="selected.set(version.id, $event)" />
+                    <button type="button" class="all-links" :disabled="generating[all.id] || statuses[all.id]?.success || !!exporting || retrySeconds > 0" :title="statuses[all.id]?.message" @click="runs.submit(all)">
+                      <IconLoader2 v-if="generating[all.id]" class="spinning" :size="15" aria-hidden="true" />
+                      {{ generating[all.id] ? '处理中…' : statuses[all.id]?.success ? '全部已生成' : '全部 ' + choices.length + ' 个链接生成 STRM' }}
                     </button>
                   </div>
-                </div>
-                <p v-if="linkErrors[item.id]" role="status" class="bot-notice bot-warning">{{ linkErrors[item.id] }}</p>
-                <div v-if="(resolvedLinks[item.id]?.length || 0) > 1" class="bot-share-links">
-                  <p>该资源包含 {{ resolvedLinks[item.id]?.length }} 个分享，请选择打开。</p>
-                  <div>
-                    <a v-for="(link, index) in resolvedLinks[item.id]" :key="link" :href="link" target="_blank" rel="noopener noreferrer" class="bot-button bot-outlined-button">
-                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4 10 14M10 4H4v16h16v-6" /></svg>
-                      打开分享 {{ index + 1 }}
-                    </a>
+                  <div class="bot-actions">
+                    <button type="button" class="bot-icon" title="复制 115 分享链接" aria-label="复制 115 分享链接" :disabled="!active.url && (pending.has(active.id) || !!exporting || retrySeconds > 0)" @click="shares.copy(active)">
+                      <IconCopy :size="17" aria-hidden="true" />
+                    </button>
+                    <a v-if="active.url" :href="active.url" class="bot-icon" target="_blank" rel="noopener noreferrer" title="打开 115 分享" aria-label="打开 115 分享"><IconExternalLink :size="17" aria-hidden="true" /></a>
+                    <button v-else type="button" class="bot-icon" title="打开 115 分享" aria-label="打开 115 分享" :disabled="pending.has(active.id) || !!exporting || retrySeconds > 0" @click="shares.open(active)">
+                      <IconLoader2 v-if="pending.has(active.id)" class="spinning" :size="17" aria-hidden="true" />
+                      <IconExternalLink v-else :size="17" aria-hidden="true" />
+                    </button>
+                    <ShareTransferButton :key="single.id" :transfer="transfers" :resource="single" :disabled="!active.url && (!!exporting || retrySeconds > 0)" />
+                    <button type="button" class="bot-button bot-primary-button" data-bot-action="strm" :class="{ 'is-done': statuses[single.id]?.success }"
+                      :disabled="generating[single.id] || statuses[single.id]?.success || (!active.url && (!!exporting || retrySeconds > 0))" :title="statuses[single.id]?.message" @click="runs.submit(single)">
+                      <component :is="generating[single.id] ? IconLoader2 : statuses[single.id]?.success ? IconCheck : IconFile" :class="{ spinning: generating[single.id] }" aria-hidden="true" />
+                      {{ generating[single.id] ? '处理中…' : statuses[single.id]?.success ? '已生成' : '分享 STRM' }}
+                    </button>
                   </div>
-                </div>
-              </li>
-            </ul>
+                </li>
+              </ul>
+            </section>
 
-            <div v-if="nextPage" class="bot-list-end">
-              <button type="button" :disabled="busy || retrySeconds > 0" class="bot-button bot-outlined-button" @click="request(nextPage.id)">{{ loadingMore ? '正在加载更多…' : '加载更多资源' }}</button>
+            <section v-if="hasED2K" v-show="tab === 'ed2k'" aria-label="ED2K 资源">
+              <div class="bot-export">
+                <button v-if="exportAction" type="button" class="bot-button bot-primary-button" :disabled="!canRequest || exportAction.expired || obtained.has(exportAction.id)" :aria-busy="exporting === exportAction.id" @click="resolveED2K(exportAction)">
+                  <component :is="exporting === exportAction.id ? IconLoader2 : obtained.has(exportAction.id) ? IconCheck : IconDownload" :class="{ spinning: exporting === exportAction.id }" aria-hidden="true" />
+                  {{ obtained.has(exportAction.id) ? '已导出全部 ED2K' : '导出全部 ED2K' }}{{ exportAction.count ? '（' + exportAction.count + ' 项）' : '' }}
+                </button>
+                <details v-if="actions.length" :open="!exportAction">
+                  <summary><IconChevronRight :size="15" aria-hidden="true" />按需获取（{{ actions.length }} 项）</summary>
+                  <div class="bot-items">
+                    <button v-for="(item, index) in actions" :key="item.id" type="button" class="bot-button bot-outlined-button" :disabled="!canRequest || item.expired || obtained.has(item.id)" @click="resolveED2K(item)">
+                      <IconLoader2 v-if="exporting === item.id" class="spinning" aria-hidden="true" />
+                      <IconCheck v-else-if="obtained.has(item.id)" aria-hidden="true" />
+                      {{ index + 1 }}. {{ item.label }}
+                    </button>
+                  </div>
+                </details>
+              </div>
+              <p v-if="expired" role="status" class="notice warning">翻页后旧页按钮已失效，可刷新或使用已获取文件</p>
+              <ED2KFileList v-if="files.length" :key="String(canFill)" ref="ed2kList" :files="files" :missing-episodes="canFill ? missingEpisodes : undefined"
+                :query="queries.ed2k" :token="token" :signal="lifecycle.signal" :share="ed2kShare" :kind="canFill ? kind : undefined"
+                :tmdb-id="tmdbId" :search-incomplete="searchIncomplete" @settings="close()" @navigate="navigateTo" />
+            </section>
+            <div v-if="nextPage" class="list-end">
+              <button type="button" class="bot-button bot-outlined-button" :disabled="!canRequest" @click="request(nextPage.id)">{{ loadingMore ? '正在加载…' : '下一页' }}</button>
             </div>
-            <p v-else-if="result.allLoaded && resources.length && !searchBusy" role="status" class="bot-all-loaded">已加载全部资源</p>
-            <details v-if="result.text" :open="!resources.length" class="bot-raw-reply">
-              <summary><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7" /></svg>Bot 原始回复</summary>
+            <details v-if="result.text" class="bot-raw-reply" :open="!resources.length && !hasED2K && !result.empty">
+              <summary><IconChevronRight :size="15" aria-hidden="true" />Bot 原始回复</summary>
               <p>{{ result.text }}</p>
             </details>
           </template>
+          <footer class="bot-footer">
+            <span v-if="result?.remaining !== undefined">本月剩余 {{ result.remaining }} 次{{ result.cached ? '（查询时）' : '' }}</span>
+            <span v-if="result?.cached && !searchBusy">已复用缓存</span>
+            <RouterLink to="/resources/telegram" @click="close()"><IconSettings :size="15" aria-hidden="true" />搜索配置</RouterLink>
+            <RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="close()">查看日志<IconExternalLink :size="14" aria-hidden="true" /></RouterLink>
+          </footer>
         </div>
-        <footer class="search-log-footer"><span v-if="state?.botConfigured && state.hasSession">结果缓存 24 小时；刷新会重新查询 Bot 并追加结果。</span><RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="close()">查看日志</RouterLink></footer>
+        <div v-if="tab === 'ed2k' && (batch?.visible || ed2kShare.footerStatus.value)" class="bot-batch">
+          <ED2KBatchFooter :ed2k-batch="batch" :ed2k-share="ed2kShare" @close="emit('close')" />
+        </div>
       </div>
     </BottomSheetDialog>
   </Teleport>
 </template>
 
 <style scoped>
-.bot-open-link { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; color: var(--bot-muted); font-size: var(--search-dialog-font-meta, 11px); }.bot-open-link svg { width: 13px; height: 13px; }.bot-open-link:hover { color: var(--bot-primary); text-decoration: underline; }.bot-open-link:disabled { opacity: .45; }.bot-open-link:focus-visible { outline: 2px solid var(--bot-primary); outline-offset: 2px; }
-.bot-dialog {
-  --bot-max-height: 90dvh;
-  --bot-container: var(--search-dialog-container);
-  --bot-card: var(--search-dialog-card);
-  --bot-text: var(--search-dialog-text);
-  --bot-muted: var(--search-dialog-muted);
-  --bot-outline: var(--search-dialog-outline);
-  --bot-primary: var(--search-dialog-primary);
-  --bot-tonal: var(--search-dialog-tonal);
-  --bot-on-tonal: var(--search-dialog-on-tonal);
-  --bot-warning: #765500;
-  --bot-warning-bg: #fff1cd;
-  --bot-error: #a12b2b;
-  --bot-error-bg: #ffe9e7;
-  margin: auto;
-  padding: 0;
-  width: min(960px, calc(100% - 48px));
-  max-width: none;
-  max-height: var(--bot-max-height);
-  border-radius: 24px;
-  color: var(--bot-text);
-  color-scheme: light;
-  overflow: hidden;
+.bot-dialog { --muted: var(--search-dialog-muted); --link: var(--search-dialog-link); color: var(--search-dialog-text); }
+@media (min-width: 640px) {
+  .bot-dialog { margin: auto; padding: 0; width: min(960px, calc(100vw - 48px)); max-width: none; height: min(820px, 90dvh); max-height: 90dvh; border-radius: 24px; overflow: hidden; }
 }
-.dark .bot-dialog {
-  --bot-container: var(--search-dialog-container);
-  --bot-card: var(--search-dialog-card);
-  --bot-text: var(--search-dialog-text);
-  --bot-muted: var(--search-dialog-muted);
-  --bot-outline: var(--search-dialog-outline);
-  --bot-primary: var(--search-dialog-primary);
-  --bot-tonal: var(--search-dialog-tonal);
-  --bot-on-tonal: var(--search-dialog-on-tonal);
-  --bot-warning: #eed085;
-  --bot-warning-bg: #42371e;
-  --bot-error: #ffb4ab;
-  --bot-error-bg: #502c2b;
-  color-scheme: dark;
-}
-.bot-layout { display: flex; flex-direction: column; max-height: var(--bot-max-height); }
-/* 对齐 TG 频道搜索的紧凑头部、轻胶囊搜索输入与同高工具按钮。 */
-.bot-header { display: flex; flex-shrink: 0; align-items: center; gap: 12px; padding: 16px 24px 10px; }
-.bot-brand { display: grid; place-items: center; flex-shrink: 0; width: 40px; height: 40px; border-radius: 12px; background: var(--bot-card); }
-.bot-brand img { width: 26px; height: 26px; object-fit: contain; }
+.bot-layout { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.bot-header, .bot-heading p, .bot-tools, .bot-title, .bot-meta, .bot-actions, .bot-choices, .bot-export, .bot-items, .bot-footer { display: flex; align-items: center; gap: 8px; }
+.bot-header { flex: none; padding: 14px 24px 10px; }
 .bot-heading { flex: 1; min-width: 0; }
-.bot-heading h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 650; }
-.bot-heading p { margin: 2px 0 0; color: var(--bot-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
-.bot-identity { display: inline-block; margin-left: 8px; font-size: 12px; }
-.bot-icon-button { display: grid; place-items: center; flex-shrink: 0; width: 36px; height: 36px; border: 0; border-radius: 50%; background: transparent; color: var(--bot-muted); }
-.bot-icon-button svg { width: 20px; height: 20px; }
-.bot-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: 8px; padding: 0 24px 12px; }
-.bot-search-field { display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; min-height: 38px; padding: 0 14px; border: 0; border-radius: 999px; color: var(--bot-muted); transition: background-color .15s ease; }
-.bot-search-field:focus-within { outline: 2px solid var(--bot-primary); outline-offset: 1px; }
-.bot-search-field svg { width: 15px; height: 15px; flex-shrink: 0; }
-.bot-search-field input { width: 100%; min-width: 0; padding: 8px 0; border: 0; outline: none; background: transparent; color: var(--bot-text); font-size: 13px; line-height: 20px; }
-.bot-search-field input::placeholder { color: var(--bot-muted); opacity: 1; }
-.bot-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.bot-tool-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; padding: 0 13px; border: 0; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--bot-text); font-size: 12px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: background-color .15s ease; }
-.bot-tool-button svg { width: 15px; height: 15px; }
-.bot-body { min-height: 0; padding: 0 24px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.bot-results-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 6px; }
-.bot-results-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
-.bot-results-heading h3 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
-.bot-results-title span { color: var(--bot-muted); font-size: 12px; }
-.bot-results-directory { margin-left: auto; min-width: 0; }
-.bot-search-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 10px; color: var(--bot-muted); font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; }
-.bot-cache-status { display: inline-flex; align-items: center; gap: 5px; }
-.bot-cache-status svg { width: 14px; height: 14px; }
-.bot-resource-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
-.bot-resource { min-width: 0; padding: 15px 18px; border: 1px solid var(--search-dialog-card-border); border-radius: 16px; background: var(--bot-card); box-shadow: var(--search-dialog-card-shadow); transition: box-shadow .16s ease; }
-@media (hover: hover) { .bot-resource:hover { box-shadow: var(--search-dialog-card-shadow-hover); } }
-.bot-resource-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; }
-.bot-resource-info { min-width: 0; }
-.bot-resource-info h3 { margin: 0; font-size: 14px; line-height: 22px; font-weight: 600; overflow-wrap: anywhere; }
-.bot-resource-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; color: var(--bot-muted); font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; overflow-wrap: anywhere; }
-.bot-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 0; border-radius: 7px; font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; font-weight: 600; }
-.bot-badge svg { width: 13px; height: 13px; flex-shrink: 0; }
-.bot-neutral { background: var(--search-badge-neu-bg); color: var(--search-badge-neu-fg); }
-.bot-actions { display: flex; align-items: center; gap: 8px; }
-.bot-info { color: var(--search-badge-res-fg); background: var(--search-badge-res-bg); }
-.bot-warning { color: var(--search-badge-warn-fg); background: var(--search-badge-warn-bg); }
-.bot-error { color: var(--search-badge-err-fg); background: var(--search-badge-err-bg); }
-.bot-notice { margin: 0 0 14px; padding: 12px 14px; border-radius: 12px; font-size: 12px; line-height: 22px; overflow-wrap: anywhere; }
-.bot-notice.bot-info { border: 1px solid color-mix(in srgb, var(--bot-outline) 45%, transparent); background: var(--bot-card); color: var(--bot-text); }
-.bot-notice strong { font-weight: 600; }
-.bot-notice > span { display: block; font-size: var(--search-dialog-font-meta, 11px); }
-.bot-resource .bot-notice { margin: 12px 0 0; }
-.bot-text-button { min-height: 48px; padding: 10px 12px; border: 0; border-radius: 24px; background: transparent; color: var(--bot-primary); font-size: 12px; line-height: 20px; font-weight: 600; }
-.bot-share-links { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--bot-outline); }
-.bot-share-links p { margin: 0 0 8px; color: var(--bot-muted); font-size: 12px; line-height: 20px; }
-.bot-share-links > div { display: flex; flex-wrap: wrap; gap: 8px; }
-.bot-list-end { display: flex; justify-content: center; margin-top: 16px; }
-.bot-all-loaded { margin: 18px 0 0; color: var(--bot-muted); text-align: center; font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; }
-.bot-raw-reply { margin-top: 16px; border-radius: 14px; background: color-mix(in srgb, var(--bot-card) 65%, transparent); color: var(--bot-muted); font-size: 12px; }
-.bot-raw-reply summary { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 12px 14px; border-radius: inherit; list-style: none; cursor: pointer; }
-.bot-raw-reply summary::-webkit-details-marker { display: none; }
-.bot-raw-reply summary svg { width: 14px; height: 14px; flex-shrink: 0; }
-.bot-raw-reply[open] summary svg { transform: rotate(90deg); }
-.bot-raw-reply p { margin: 0; padding: 0 14px 14px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 22px; }
-.bot-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 32px 16px; color: var(--bot-muted); text-align: center; }
-.bot-empty svg { width: 36px; height: 36px; margin-bottom: 8px; }
-.bot-empty p { margin: 0; font-size: 14px; line-height: 22px; }
-.bot-empty span { font-size: 12px; }
-.bot-setup { padding: 20px; border-radius: 14px; background: var(--bot-card); }
-.bot-setup h3 { margin: 0; font-size: 15px; font-weight: 600; }
-.bot-setup p { margin: 10px 0 16px; color: var(--bot-muted); font-size: 13px; line-height: 22px; }
-.bot-dialog button { cursor: pointer; }
-.bot-dialog button:disabled { cursor: default; opacity: .45; }
-.bot-dialog input:disabled { opacity: .6; }
-.bot-dialog button:focus-visible, .bot-dialog a:focus-visible, .bot-dialog summary:focus-visible { outline: 2px solid var(--bot-primary); outline-offset: 3px; }
-.bot-spinning { animation: bot-spin 1s linear infinite; }
+.bot-heading h2 { font-size: 17px; line-height: 22px; font-weight: 650; }
+.bot-heading p { margin-top: 2px; font-size: 12px; line-height: 17px; color: var(--muted); }
+.bot-heading span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bot-heading span + span { flex: none; max-width: 50%; }
+.bot-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--muted); }
+.bot-body { flex: 1; min-height: 0; padding: 0 24px 18px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.bot-tabs { margin-bottom: 12px; border-bottom: 1px solid var(--search-dialog-card-border); }
+.bot-tabs :deep(.segmented-control) { margin-bottom: -1px; }
+.bot-search-field { display: flex; align-items: center; gap: 8px; min-height: 40px; margin: 2px 0 10px; padding: 0 13px; border-radius: 13px; color: var(--muted); }
+.bot-search-field input { flex: 1; min-width: 0; height: 38px; background: transparent; border: 0; outline: none; color: var(--search-dialog-text); font-size: 13px; }
+.bot-search-field input::placeholder { color: var(--muted); opacity: .85; }
+.bot-tools, .bot-footer { flex-wrap: wrap; gap: 4px 12px; min-height: 32px; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
+.bot-tools > :last-child, .bot-footer a:first-of-type { margin-left: auto; }
+.bot-footer { margin: 8px 0 0; }
+.bot-footer a, .all-links, .match, summary { display: inline-flex; align-items: center; gap: 4px; }
+.bot-footer a, .bot-tools button, .all-links, .empty button { color: var(--link); min-height: 32px; }
+.bot-resource-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.bot-resource { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px; padding: 14px 16px; border-radius: 16px; background: var(--search-dialog-card); border: 1px solid var(--search-dialog-card-border); box-shadow: var(--search-dialog-card-shadow); }
+.bot-info { overflow-wrap: anywhere; }
+.bot-title, .bot-meta { flex-wrap: wrap; gap: 5px 10px; color: var(--muted); font-size: 12px; line-height: 18px; }
+.bot-title h3 { color: var(--search-dialog-text); font-size: 14px; line-height: 22px; font-weight: 600; }
+.match { color: var(--link); font-weight: 500; }
+.bot-meta { margin-top: 6px; }
+.bot-meta strong { padding: 2px 7px; border-radius: 6px; background: var(--search-badge-res-bg); color: var(--search-badge-res-fg); font-weight: 600; }
+.bot-size { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bot-actions { grid-column: 2; grid-row: 1; gap: 5px; }
+.bot-actions .bot-button { width: 112px; white-space: nowrap; }
+.bot-choices { grid-column: 1 / -1; flex-wrap: wrap; gap: 4px 12px; }
+.all-links { margin-left: auto; font-size: 12px; font-weight: 600; }
+.bot-export { flex-wrap: wrap; margin-bottom: 8px; }
+.bot-export details[open] { flex: 1 0 100%; }
+.bot-items { flex-wrap: wrap; gap: 2px 6px; max-height: 200px; overflow-y: auto; }
+.list-end { margin: 14px auto; text-align: center; }
+summary { cursor: pointer; list-style: none; min-height: 40px; color: var(--muted); font-size: 12px; }
+summary::-webkit-details-marker { display: none; }
+details[open] > summary svg { transform: rotate(90deg); }
+.bot-raw-reply { margin-top: 12px; }
+.bot-raw-reply p, .notice, .empty { color: var(--muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.bot-raw-reply p { white-space: pre-wrap; }
+.empty { text-align: center; padding: 40px 8px; }
+.notice { margin: 8px 0; }
+.warning { color: var(--search-badge-warn-fg); }
+.error { color: var(--search-badge-err-fg); }
+.bot-batch { display: grid; gap: 8px; flex: none; padding: 10px 24px; border-top: 1px solid var(--search-dialog-card-border); background: var(--search-dialog-container); }
+button:disabled { opacity: .5; cursor: default; }
+.bot-button.is-done:disabled { opacity: 1; color: var(--search-badge-ok-fg); --search-dialog-button-background: var(--search-badge-ok-bg); }
+:is(button, a, summary):focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 2px; }
+.spinning { animation: bot-spin 1s linear infinite; }
 @keyframes bot-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinning { animation: none; } }
 @media (hover: hover) {
-  .bot-icon-button:hover, .bot-tool-button:hover:not(:disabled), .bot-text-button:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); }
+  .bot-icon:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); color: var(--link); }
+  .bot-resource:hover { box-shadow: var(--search-dialog-card-shadow-hover); }
+  .all-links:hover:not(:disabled), .bot-footer a:hover { text-decoration: underline; }
 }
 @media (max-width: 799px) {
-  .bot-resource-main { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .bot-resource { grid-template-columns: minmax(0, 1fr); }
+  .bot-actions { grid-column: 1; grid-row: auto; }
+  .bot-actions .bot-button, .bot-actions :deep(.transfer-action) { flex: 1; max-width: none; min-width: 0; }
+  .bot-actions :deep(.resource-action-button), .bot-actions .bot-button { padding-inline: 5px; font-size: 13px; }
 }
 @media (max-width: 639px) {
-  .bot-layout { flex: 1; min-height: 0; max-height: none; }
-  .bot-header { gap: 10px; padding: 4px var(--sheet-content-inset) 8px; }
-  .bot-heading h2 { font-size: var(--sheet-font-title); line-height: 24px; }
-  .bot-heading p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .bot-icon-button { width: var(--sheet-touch-size); height: var(--sheet-touch-size); }
-  .bot-toolbar { flex-wrap: wrap; gap: 6px; padding: 0 var(--sheet-content-inset) 10px; }
-  .bot-search-field { flex-basis: 100%; min-height: var(--sheet-touch-size); }
-  .bot-search-field input { padding: 10px 0; font-size: var(--sheet-font-input); }
-  .bot-tools { justify-content: flex-end; flex-wrap: wrap; width: 100%; gap: 4px; }
-  .bot-tool-button { padding-inline: 10px; }
-  .bot-tool-button, .bot-text-button, .bot-open-link, .bot-raw-reply summary { min-height: var(--sheet-touch-size); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
-  .bot-body { padding: 0 var(--sheet-content-inset) var(--sheet-content-inset); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); scrollbar-gutter: auto; }
-  .bot-results-heading h3, .bot-resource-info h3, .bot-notice, .bot-raw-reply, .bot-setup h3, .bot-setup p, .search-log-footer a { font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
-  .bot-results-directory { display: flex; justify-content: flex-end; width: 100%; margin-left: 0; }
-  .bot-results-heading :deep(.transfer-directory > :is(button, a)) { display: inline-flex; align-items: center; min-height: var(--sheet-touch-size); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
-  .bot-resource, .bot-setup { padding: var(--sheet-content-inset); }
-  .bot-resource-main { gap: 12px; }
-  .bot-notice { padding: var(--sheet-content-inset); }
-  .bot-share-links { margin-top: 12px; padding-top: 12px; }
-  .bot-raw-reply { border-radius: 12px; }
-  .bot-raw-reply summary { padding: 12px var(--sheet-content-inset); }
-  .bot-raw-reply p { padding: 0 var(--sheet-content-inset) 12px; }
-  .bot-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bot-dialog.bottom-sheet-dialog[open] { width: 100%; }
+  .bot-layout { flex: 1; height: auto; }
+  .bot-header { gap: 5px; padding: 4px var(--sheet-content-inset) 8px; }
+  .bot-header img { width: 26px; }
+  .bot-heading h2 { font-size: 15px; line-height: 20px; }
+  .bot-heading p { font-size: 11.5px; line-height: 16px; }
+  .bot-body { padding: 0 var(--sheet-content-inset) var(--sheet-content-inset); scrollbar-gutter: auto; }
+  .bot-search-field input { font-size: var(--sheet-font-input); }
+  .bot-icon { width: 44px; height: 44px; }
+  .bot-resource { padding: 12px; gap: 8px; }
+  .bot-footer a, summary, .all-links { min-height: 44px; }
+  .bot-batch { padding: 8px var(--sheet-content-inset); }
 }
 @media (max-width: 359px) {
-  .bot-actions { grid-template-columns: minmax(0, 1fr); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .bot-search-field, .bot-tool-button { transition: none; }
-  .bot-spinning { animation: none; }
+  .bot-actions { gap: 2px; }
+  .bot-actions .bot-icon { width: 36px; }
+  .bot-actions :deep(.resource-action-button), .bot-actions .bot-button { gap: 2px; font-size: 12px; }
 }
 </style>
