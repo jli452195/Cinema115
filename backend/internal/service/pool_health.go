@@ -158,7 +158,7 @@ func (s *MemberPlaybackService) refreshPoolHealth(ctx context.Context) {
 	s.Pool.mu.Lock()
 	d := s.Pool.clone()
 	live := map[string]bool{}
-	for _, v := range s.accounts.ManagedList() {
+	for _, v := range s.accounts.managedAccounts() {
 		live[v.ID] = true
 	}
 	changed := false

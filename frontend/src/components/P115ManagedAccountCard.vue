@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import P115PrimarySection from './P115PrimarySection.vue'
-import { spaceText, checkTime } from '../utils/p115Overview'
+import { spaceText, checkTime, recycleCleanIssue } from '../utils/p115Overview'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { copyText } from '../utils/clipboard'
 import type { P115Account } from '../types/p115Accounts'
@@ -9,6 +9,7 @@ import { p115Request } from '../lib/p115-api'
 import P115QRDialog from './P115QRDialog.vue'
 import P115DirectoryDialog from './P115DirectoryDialog.vue'
 import P115ActionDialog from './P115ActionDialog.vue'
+import P115RecycleCleanDialog from './P115RecycleCleanDialog.vue'
 import P115Icon from './P115Icon.vue'
 import SettingSwitch from './SettingSwitch.vue'
 import { poolHealthLabel } from '../types/dynamicPool'
@@ -20,6 +21,9 @@ const needsDirectory = computed(() => !props.account.primary && !props.account.p
 const primaryCheck = ref<{ state: 'checking' | 'ready' | 'invalid' | 'unavailable'; at?: Date }>()
 const mode = computed(() => props.account.pool?.mode || 'enabled')
 const needsLogin = computed(() => !props.account.configured || props.account.pool?.state === 'invalid_credentials')
+const recycleOpen = ref(false)
+const recycleIssue = computed(() => recycleCleanIssue(props.account.recycleClean))
+const recycleLoggedIn = computed(() => !needsLogin.value && (primaryCheck.value?.state ?? props.account.summary?.loginState) !== 'invalid')
 const directoryIssue = computed(() => !needsLogin.value && (needsDirectory.value || props.account.pool?.state === 'invalid_directory'))
 const poolHealth = computed(() => {
   const a = props.account
@@ -55,14 +59,19 @@ const relayDisabled = computed(() => busy.value || (!props.account.ed2kRelayElig
 watch(relayDisabled, locked => {
   if (locked && relayControl.value?.contains(document.activeElement)) menuTrigger.value?.focus({ preventScroll: true })
 })
-const error = ref(''), notice = ref('')
+const error = ref(''), notice = ref(''), noticeWarning = ref(false)
 const directorySnapshot = ref<{ id: string; revision: number }>()
 const lifecycle = new AbortController()
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let loginRevision = 0
 let directoryAfterLogin = false
-function notify(value: string) { notice.value = value; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => notice.value = '', 3500) }
+function notify(value: string, warning = false) {
+  notice.value = value
+  noticeWarning.value = warning
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { notice.value = '' }, 3500)
+}
 function request<T>(suffix: string, method = 'GET', body?: object) {
   return p115Request<T>(props.token, 'accounts/' + props.account.id + suffix, { method, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(35000)]) })
 }
@@ -162,6 +171,11 @@ function applyMutation() {
   })
 }
 function openLogin() { error.value = ''; login.value = true }
+function finishRecycle(message?: string) {
+  recycleOpen.value = false
+  notify(message || '回收站定时清理设置已保存', !!message)
+  emit('changed')
+}
 function loggedIn() {
   login.value = false; loginRevision = props.account.revision + 1
   directoryAfterLogin = needsDirectory.value
@@ -171,13 +185,16 @@ function loggedIn() {
 watch([selecting, rename, confirmation], () => {
   if (!selecting.value && rename.value === undefined && !confirmation.value) error.value = ''
 })
-watch([login, selecting, rename, confirmation, poolDisable], () => emit('interaction', login.value || selecting.value || rename.value !== undefined || !!confirmation.value || poolDisable.value !== undefined), { flush: 'sync' })
+watch([login, selecting, rename, confirmation, poolDisable, recycleOpen], () => {
+  emit('interaction', login.value || selecting.value || rename.value !== undefined || !!confirmation.value || poolDisable.value !== undefined || recycleOpen.value)
+}, { flush: 'sync' })
 watch(() => props.startLogin, (start) => {
   if (start) { openLogin(); emit('loginStarted') }
 }, { immediate: true })
 watch(() => props.account, async (next, previous) => {
   if (next.summary?.loginCheckedAt && next.summary.loginCheckedAt !== previous.summary?.loginCheckedAt && primaryCheck.value?.at) primaryCheck.value = undefined
   if (next.revision !== previous.revision) {
+    recycleOpen.value = false
     error.value = ''; uidCopied.value = false
     login.value = false; selecting.value = false; confirmation.value = ''; rename.value = undefined; poolDisable.value = undefined; primaryCheck.value = undefined
     const continueSetup = directoryAfterLogin && next.revision === loginRevision && next.configured && !next.playbackParentCid
@@ -199,7 +216,7 @@ onBeforeUnmount(() => {
       <template #menu>
         <button ref="menuTrigger" type="button" class="drive-more" aria-label="主账号更多操作" :popovertarget="menuID"><P115Icon name="more" /></button>
       </template>
-      <p v-if="notice" role="status" class="drive-note">{{ notice }}</p>
+      <p v-if="notice" role="status" class="drive-note" :class="{ 'drive-caution': noticeWarning }">{{ notice }}</p>
       <p v-if="error && !confirmation" role="alert" class="drive-alert">{{ error }}</p>
       <p v-else-if="account.summary?.loginState === 'unavailable' && !primaryCheck" class="drive-note">请稍后重试，当前显示上次保存的资料。</p>
     </P115PrimarySection>
@@ -244,33 +261,42 @@ onBeforeUnmount(() => {
         <button ref="menuTrigger" type="button" class="drive-more" aria-label="更多操作" :popovertarget="menuID"><P115Icon name="more" /></button>
       </div>
     </div>
+    <div v-if="account.recycleClean?.enabled && recycleIssue" class="cleanup-warning">
+      <span class="flex min-w-0 items-start gap-1.5"><P115Icon name="warning" />回收站清理：{{ recycleIssue }}</span>
+      <button type="button" class="drive-link" :disabled="disabled" @click="recycleOpen = true">查看设置</button>
+    </div>
     <div v-if="cleanupCount > 0" class="cleanup-warning">
       <span class="flex min-w-0 items-start gap-1.5"><P115Icon name="warning" />有 {{ cleanupCount }} 个中转临时目录待清理</span>
       <button ref="cleanupButton" type="button" class="drive-link" :disabled="disabled" @click="emit('poolCleanupRetry')">重试清理</button>
     </div>
     <p v-if="overCapacity" class="drive-alert mt-2">超过当前上限，已有会话保留</p>
-    <p v-if="notice || poolNotice" role="status" class="drive-note mt-2">{{ notice || poolNotice }}</p>
+    <p v-if="notice || poolNotice" role="status" class="drive-note mt-2" :class="{ 'drive-caution': notice && noticeWarning }">{{ notice || poolNotice }}</p>
     <p v-if="(error && !confirmation && rename === undefined && !selecting) || poolError" role="alert" class="drive-alert mt-2">{{ poolError || error }}</p>
   </article>
   <div :id="menuID" ref="menu" popover="auto" role="group" aria-label="账号操作" class="account-menu" @toggle="menuChanged" @keydown.esc.prevent="closeMenu" @click.capture="e => { if ((e.target as HTMLElement).closest('button')) closeMenu() }">
     <template v-if="!account.primary">
-      <div v-if="account.configured" class="drive-note px-3 py-2">
-        <p>{{ [account.summary?.vip === 'vip' ? 'VIP' : account.summary?.vip === 'normal' ? '普通用户' : '', loginClientLabel(account.loginClient || '')].filter(Boolean).join(' · ') }}</p>
+      <div v-if="account.configured || account.recycleClean?.enabled" class="drive-note px-3 py-2">
+        <p v-if="account.configured">{{ [account.summary?.vip === 'vip' ? 'VIP' : account.summary?.vip === 'normal' ? '普通用户' : '', loginClientLabel(account.loginClient || '')].filter(Boolean).join(' · ') }}</p>
         <p v-if="account.playbackParentCid">秒传目录：{{ account.playbackParentCid === '0' ? '根目录' : `CID ${account.playbackParentCid}` }}</p>
+        <p v-if="account.recycleClean?.enabled">回收站清理：{{ account.recycleClean.cron }} <span v-if="recycleIssue" class="drive-caution">{{ recycleIssue }}</span></p>
       </div>
       <button v-if="account.configured && !needsDirectory" :disabled="disabled" @click="check">检测账号</button>
       <button v-if="!needsLogin || mode !== 'enabled'" :disabled="disabled" @click="openLogin">{{ account.configured ? '重新登录' : '扫码登录' }}</button>
       <button :disabled="disabled" @click="error = ''; rename = account.name">修改名称</button>
       <button v-if="!needsLogin && (!directoryIssue || mode !== 'enabled')" :disabled="disabled" @click="selectDirectory">{{ needsDirectory ? '设置秒传目录' : '修改秒传目录' }}</button>
+      <button :disabled="disabled" @click="recycleOpen = true">回收站定时清理</button>
       <hr />
       <button v-if="mode === 'enabled'" :disabled="disabled" @click="changeMode('draining')">暂停新分配</button>
       <button v-else :disabled="disabled" @click="changeMode('enabled')">{{ mode === 'disabled' ? '启用账号' : '恢复分配' }}</button>
       <button v-if="mode !== 'disabled'" :disabled="disabled" @click="changeMode('disabled')">禁用账号</button>
-      <hr />
     </template>
+    <button v-else :disabled="disabled" @click="recycleOpen = true">回收站定时清理</button>
+    <hr />
     <button v-if="account.configured" :disabled="disabled" class="drive-alert" @click="confirmMutation('clear')">清除登录信息</button>
     <button :disabled="disabled" class="drive-alert" @click="confirmMutation('delete')">{{ account.primary ? '删除主账号配置' : '删除账号' }}</button>
   </div>
+  <P115RecycleCleanDialog v-if="recycleOpen" :token="token" :account="account" :account-name="accountName" :logged-in="recycleLoggedIn"
+    @close="recycleOpen = false" @changed="emit('changed')" @saved="finishRecycle()" @stale="finishRecycle" />
   <P115ActionDialog v-if="rename !== undefined" title="修改名称" :busy="busy" @close="rename = undefined">
     <form class="space-y-4" @submit.prevent="rename?.trim() && saveName(rename.trim())">
       <label class="block">名称<input v-model="rename" autofocus required maxlength="50" :disabled="busy" class="mt-2 block w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 dark:border-slate-700" /></label>

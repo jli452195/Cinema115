@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { loginClientLabel } from '../lib/p115-login-clients'
 import type { P115Account } from '../types/p115Accounts'
-import { checkTime, spaceText } from '../utils/p115Overview'
+import { checkTime, recycleCleanIssue, spaceText } from '../utils/p115Overview'
 import P115Icon from './P115Icon.vue'
 
 const props = defineProps<{ account: P115Account; disabled: boolean; copied: boolean; check?: { state: 'checking' | 'ready' | 'invalid' | 'unavailable'; at?: Date } }>()
@@ -19,6 +19,8 @@ const labels = { offline:'未登录', checking:'正在检测…', ready:'最近�
 const loginNeeded = computed(() => ['offline', 'invalid'].includes(health.value))
 const showLastRecord = computed(() => health.value === 'invalid' || health.value === 'unavailable')
 const quotaHint = '离线提交后自动扣减，检测登录状态可手动校准'
+const recycle = computed(() => props.account.recycleClean)
+const recycleIssue = computed(() => recycleCleanIssue(recycle.value))
 const usage = computed(() => {
   const data = profile.value
   if (!data?.spaceKnown || !data.totalBytes || data.totalBytes < data.remainingBytes) return
@@ -64,6 +66,14 @@ const usage = computed(() => {
         <span v-if="profile.offlineQuotaTotal && profile.offlineQuotaTotal > 0" class="drive-note tabular-nums"> / {{ profile.offlineQuotaTotal.toLocaleString('zh-CN') }}</span>
       </p>
       <span v-else class="drive-note">暂未获取</span>
+    </div>
+    <div v-if="recycle?.enabled || recycleIssue" class="storage drive-line">
+      <h3 class="font-semibold">回收站定时清理</h3>
+      <p v-if="recycleIssue" class="drive-caution">{{ recycleIssue }}</p>
+      <p v-else-if="recycle" class="drive-note break-words tabular-nums">
+        {{ recycle.cron }}<template v-if="recycle.nextRunAt"> · 下次 {{ checkTime(recycle.nextRunAt) }}</template>
+        <template v-else-if="recycle.lastRunAt && recycle.lastStatus === 'ok'"> · 上次 {{ checkTime(recycle.lastRunAt) }} 已清空</template>
+      </p>
     </div>
     <div class="primary-actions">
       <button v-if="account.configured" :disabled="disabled" :aria-busy="health === 'checking'" class="drive-btn" :class="{ 'primary-button-accent':health === 'unavailable' }" @click="$emit('detect')">{{ health === 'checking' ? '检测中…' : '检测登录状态' }}</button>

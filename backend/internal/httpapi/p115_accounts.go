@@ -31,7 +31,7 @@ type accountQR struct {
 	busy     bool
 }
 type p115AccountsAPI struct {
-	quota    service.OfflineQuotaReader
+	P115AccountServices
 	store    *service.P115Accounts
 	checker  CookieChecker
 	qr       accountQRClient
@@ -40,10 +40,15 @@ type p115AccountsAPI struct {
 	sessions map[string]*accountQR
 }
 
-func RegisterP115Accounts(admin *gin.RouterGroup, store *service.P115Accounts, checker CookieChecker, qr accountQRClient, drive service.AccountDirectoryChecker, quota ...service.OfflineQuotaReader) {
+type P115AccountServices struct {
+	Quota   service.OfflineQuotaReader
+	Recycle *service.P115RecycleService
+}
+
+func RegisterP115Accounts(admin *gin.RouterGroup, store *service.P115Accounts, checker CookieChecker, qr accountQRClient, drive service.AccountDirectoryChecker, services ...P115AccountServices) {
 	a := &p115AccountsAPI{store: store, checker: checker, qr: qr, sessions: make(map[string]*accountQR)}
-	if len(quota) > 0 {
-		a.quota = quota[0]
+	if len(services) > 0 {
+		a.P115AccountServices = services[0]
 	}
 	a.drive = drive
 	group := admin.Group("/p115")
@@ -78,6 +83,8 @@ func RegisterP115Accounts(admin *gin.RouterGroup, store *service.P115Accounts, c
 		c.JSON(200, gin.H{"id": id, "accounts": store.ManagedList()})
 	})
 	group.PUT("/accounts/:accountID", a.save)
+	group.PUT("/accounts/:accountID/recycle-clean", a.saveRecycleClean)
+	group.POST("/accounts/:accountID/recycle-clean/run", a.runRecycleClean)
 	group.PUT("/accounts/:accountID/playback-directory", func(c *gin.Context) {
 		var in struct {
 			Revision  uint64 `json:"revision"`
@@ -119,6 +126,8 @@ func (a *p115AccountsAPI) fail(c *gin.Context, err error) {
 		code, message = 502, err.Error()
 	case errors.Is(err, service.ErrAccountMissing):
 		code, message = 404, err.Error()
+	case errors.Is(err, service.ErrRecyclePersonal):
+		code, message = 403, err.Error()
 	case errors.Is(err, service.ErrAccountChanged):
 		code, message = 409, err.Error()
 	case errors.Is(err, service.ErrAccountInput):
@@ -164,9 +173,9 @@ func (a *p115AccountsAPI) status(c *gin.Context) {
 	}
 	// 失败时由 SaveSummary 在写锁内合并最新余额，避免用检测前的快照覆盖并发扣减。
 	summary.OfflineQuotaKnown = false
-	if v.Primary && err == nil && valid && a.quota != nil && c.Request.Context().Err() == nil {
+	if v.Primary && err == nil && valid && a.Quota != nil && c.Request.Context().Err() == nil {
 		qctx, stop := context.WithTimeout(c.Request.Context(), 4*time.Second)
-		q, qErr := a.quota.OfflineQuota(qctx, v.Cookie)
+		q, qErr := a.Quota.OfflineQuota(qctx, v.Cookie)
 		stop()
 		if qErr == nil && q.Known {
 			summary.OfflineQuotaKnown = true

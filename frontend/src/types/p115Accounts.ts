@@ -1,4 +1,27 @@
+export type P115RecycleCleanStatus = '' | 'ok' | 'password_required' | 'invalid_login' | 'error'
+
+export interface P115RecycleCleanView {
+  revision?: number
+  timezone?: string
+  enabled: boolean
+  cron?: string
+  passwordSet: boolean
+  nextRunAt?: string
+  lastRunAt?: string
+  lastStatus?: P115RecycleCleanStatus
+  lastMessage?: string
+  paused?: boolean
+}
+
+export type P115RecycleCleanSettings = {
+  revision: number
+  recycleRevision: number
+  enabled: boolean
+  cron: string
+} & ({ password?: string; clearPassword?: never } | { password?: never; clearPassword: true })
+
 export interface P115Account {
+  recycleClean?: P115RecycleCleanView
   ed2kRelayEnabled?: boolean
   ed2kRelayCleanupAttention?: number
   ed2kRelayEligible?: boolean

@@ -39,7 +39,7 @@ func TestP115PrimaryStatusCalibratesOfflineQuota(t *testing.T) {
 		}
 		return p115.CloudOfflineQuota{Known: true, Surplus: 7, Total: 10}, nil
 	})
-	RegisterP115Accounts(r.Group("/api/admin"), accounts, &summaryChecker{}, nil, nil, reader)
+	RegisterP115Accounts(r.Group("/api/admin"), accounts, &summaryChecker{}, nil, nil, P115AccountServices{Quota: reader})
 	accountRequest(t, r, "GET", "/accounts/default/status", "", 200)
 	accountRequest(t, r, "GET", "/accounts", "", 200)
 	if calls != 0 {

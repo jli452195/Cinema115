@@ -184,6 +184,7 @@ func TestPersonalOwnershipGuardsGenericAccountAPI(t *testing.T) {
 		{"GET", "/cookie"}, {"GET", "/status"}, {"PUT", ""}, {"DELETE", ""},
 		{"POST", "/login"}, {"DELETE", "/login"}, {"POST", "/qrcode"},
 		{"GET", "/qrcode/status"}, {"PUT", "/playback-directory"}, {"POST", "/cookie/test"},
+		{"PUT", "/recycle-clean"}, {"POST", "/recycle-clean/run"},
 	} {
 		accountRequest(t, r, tc.method, "/accounts/"+id+tc.suffix, `{}`, 403)
 	}

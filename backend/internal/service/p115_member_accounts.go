@@ -13,6 +13,18 @@ import (
 // Reserved IDs remain a defensive guard; persisted ownership is authoritative.
 func IsMemberAccount(id string) bool { return strings.HasPrefix(id, "member_") }
 func (s *P115Accounts) ManagedList() []P115AccountView {
+	out := s.managedAccounts()
+	for i := range out {
+		a := &out[i]
+		if a.Configured && a.RecycleClean.Enabled && !s.recycleDisabled(a.ID, a.Primary) {
+			a.RecycleClean.setNextRun()
+		}
+	}
+	return out
+}
+
+// 播放池内部可能已持有池锁，仅读取账号快照，不再次查询池模式。
+func (s *P115Accounts) managedAccounts() []P115AccountView {
 	all := s.List()
 	out := make([]P115AccountView, 0, len(all))
 	for _, a := range all {
@@ -21,6 +33,10 @@ func (s *P115Accounts) ManagedList() []P115AccountView {
 		}
 	}
 	return out
+}
+
+func (a P115Account) personal() bool {
+	return IsMemberAccount(a.ID) || a.OwnerUserID != "" || a.Ownership == "member"
 }
 
 func (s *P115Accounts) IsPersonal(id string) bool {

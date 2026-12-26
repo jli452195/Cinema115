@@ -19,7 +19,13 @@ import (
 // 授权代次与账号在同一事务保存，不进入公开的账号摘要。
 type storedAccountSummary struct {
 	model.P115Summary
-	RelayEpoch uint64 `json:"relayEpoch,omitempty"`
+	RelayEpoch       uint64 `json:"relayEpoch,omitempty"`
+	RecycleEncrypted []byte `json:"recycleEncrypted,omitempty"`
+}
+
+// 使用独立的附加认证数据隔离 Cookie 与回收站密文，同时绑定账号编号和网盘身份。
+func recycleAAD(id, uid string) []byte {
+	return []byte("recycle-clean\x00" + id + "\x00" + uid)
 }
 
 type sqliteAccountStore struct {
@@ -61,7 +67,17 @@ func OpenP115AccountsSQLite(ctx context.Context, db *storage.Store, dir, secret 
 			if err := json.Unmarshal([]byte(row.Summary), &summary); err != nil {
 				return nil, fmt.Errorf("decode account summary: %w", err)
 			}
-			doc.Accounts = append(doc.Accounts, P115Account{Summary: summary.P115Summary, RelayEpoch: summary.RelayEpoch, LoginClient: row.LoginClient, Ownership: row.Ownership, OwnerUserID: row.OwnerUserID, Primary: row.Primary, UID: row.UID, ID: row.ID, Name: row.Name, Cookie: string(cookie), Revision: row.Revision, PlaybackParentCID: row.PlaybackParentCID})
+			var recycle P115RecycleClean
+			if sealed := summary.RecycleEncrypted; len(sealed) > 0 {
+				if len(sealed) < n {
+					return nil, errors.New("115 回收站配置密文损坏")
+				}
+				raw, err := aead.Open(nil, sealed[:n], sealed[n:], recycleAAD(row.ID, row.UID))
+				if err != nil || json.Unmarshal(raw, &recycle) != nil {
+					return nil, errors.New("115 回收站配置无法解密")
+				}
+			}
+			doc.Accounts = append(doc.Accounts, P115Account{RecycleClean: recycle, Summary: summary.P115Summary, RelayEpoch: summary.RelayEpoch, LoginClient: row.LoginClient, Ownership: row.Ownership, OwnerUserID: row.OwnerUserID, Primary: row.Primary, UID: row.UID, ID: row.ID, Name: row.Name, Cookie: string(cookie), Revision: row.Revision, PlaybackParentCID: row.PlaybackParentCID})
 		}
 		raw, err := json.Marshal(doc)
 		if err != nil {
@@ -132,7 +148,19 @@ func (s *sqliteAccountStore) save(ctx context.Context, value string, member ...m
 		}
 		// 将密文绑定配置编号，防止两行密文被交换后仍能解密。
 		sealed := s.aead.Seal(nonce, nonce, []byte(account.Cookie), []byte(account.ID))
-		summary, err := json.Marshal(storedAccountSummary{P115Summary: account.Summary, RelayEpoch: account.RelayEpoch})
+		stored := storedAccountSummary{P115Summary: account.Summary, RelayEpoch: account.RelayEpoch}
+		if account.RecycleClean != (P115RecycleClean{}) {
+			raw, err := json.Marshal(account.RecycleClean)
+			if err != nil {
+				return err
+			}
+			iv := make([]byte, s.aead.NonceSize())
+			if _, err := rand.Read(iv); err != nil {
+				return err
+			}
+			stored.RecycleEncrypted = s.aead.Seal(iv, iv, raw, recycleAAD(account.ID, account.UID))
+		}
+		summary, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}

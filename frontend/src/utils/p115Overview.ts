@@ -1,4 +1,11 @@
-import type { P115Account, PersonalDriveStatus } from '../types/p115Accounts'
+import type { P115Account, P115RecycleCleanView, PersonalDriveStatus } from '../types/p115Accounts'
+
+export function recycleCleanIssue(view?: P115RecycleCleanView) {
+  if (view?.lastStatus === 'password_required') return '需核对安全密码'
+  if (view?.lastStatus === 'invalid_login') return '登录已失效'
+  if (view?.lastStatus === 'error') return '上次清空失败'
+  return view?.paused ? '已暂停自动执行' : ''
+}
 
 export function spaceText(bytes: number) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']

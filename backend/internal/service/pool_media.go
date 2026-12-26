@@ -134,7 +134,7 @@ func WithPoolRequest(ctx context.Context, r PoolRequest) context.Context {
 }
 
 func (s *MemberPlaybackService) poolAccounts() []P115Account {
-	views := s.accounts.ManagedList()
+	views := s.accounts.managedAccounts()
 	out := make([]P115Account, 0, len(views))
 	for _, v := range views {
 		a, err := s.accounts.Get(v.ID)

@@ -105,6 +105,9 @@ func (s *MemberPlaybackService) AccountOptions() []PoolAccountView {
 				status = s.Pool.AccountStatus(account)
 			}
 			view := PoolAccountView{P115AccountView: a, Pool: status}
+			if a.Configured && status.Mode != "disabled" {
+				view.RecycleClean.setNextRun()
+			}
 			if s.Pool != nil && account.Revision == a.Revision {
 				s.relayView(&view, account, primary)
 			}

@@ -305,7 +305,6 @@ func main() {
 	httpapi.RegisterFollows(member, follows)
 	httpapi.RegisterWebsiteNotifications(member, database)
 	httpapi.RegisterFollowAdmin(admin, follows)
-	httpapi.RegisterP115Accounts(admin, accounts, p115.NewAccountClient(), p115.NewClient(), p115.NewShareClient(), cloudClient)
 	cloudDownloadStore, err := service.NewSessionStore(filepath.Join(dataDir, "cloud-download-config.enc"), secret)
 	if err != nil {
 		log.Fatal(err)
@@ -472,6 +471,9 @@ func main() {
 		log.Fatal(err)
 	}
 	memberPlayback.PoolSummaryClient = memberAccountClient
+	adminAccountClient := p115.NewAccountClient()
+	recycle := service.NewP115RecycleService(accounts, adminAccountClient, memberPlayback, generationLogs)
+	httpapi.RegisterP115Accounts(admin, accounts, adminAccountClient, p115.NewClient(), p115.NewShareClient(), httpapi.P115AccountServices{Quota: cloudClient, Recycle: recycle})
 	playbackCache.Members = memberPlayback
 	ed2kRelay, err := service.NewED2KRelayService(ctx, database, memberPlayback, playbackCache, shareAPI.Client, cloudClient, downloadCoordinator)
 	if err != nil {
@@ -625,6 +627,8 @@ func main() {
 	go func() { defer workers.Done(); runDatabaseMaintenance(ctx, database, log.Printf) }()
 	workers.Add(1)
 	go func() { defer workers.Done(); memberPlayback.Run(ctx) }()
+	workers.Add(1)
+	go func() { defer workers.Done(); recycle.Run(ctx) }()
 	workers.Add(1)
 	go func() {
 		defer workers.Done()

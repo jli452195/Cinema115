@@ -19,6 +19,7 @@ var ErrAccountChanged = errors.New("账号配置已发生变化，请刷新后�
 var ErrAccountInput = errors.New("账号配置无效")
 
 type P115Account struct {
+	RecycleClean P115RecycleClean `json:"recycleClean,omitempty"`
 	// 清除凭据或更换身份时推进，防止重新登录同一 UID 后恢复旧中转授权。
 	RelayEpoch        uint64            `json:"relayEpoch,omitempty"`
 	Summary           model.P115Summary `json:"summary"`
@@ -34,17 +35,18 @@ type P115Account struct {
 	Revision          uint64            `json:"revision"`
 }
 type P115AccountView struct {
-	Summary           model.P115Summary `json:"summary"`
-	LoginClient       string            `json:"loginClient,omitempty"`
-	OwnerUserID       string            `json:"ownerUserId"`
-	Ownership         string            `json:"ownership"`
-	Primary           bool              `json:"primary"`
-	PlaybackParentCID string            `json:"playbackParentCid"`
-	ID                string            `json:"id"`
-	Name              string            `json:"name"`
-	UID               string            `json:"uid"`
-	Configured        bool              `json:"configured"`
-	Revision          uint64            `json:"revision"`
+	RecycleClean      *P115RecycleCleanView `json:"recycleClean,omitempty"`
+	Summary           model.P115Summary     `json:"summary"`
+	LoginClient       string                `json:"loginClient,omitempty"`
+	OwnerUserID       string                `json:"ownerUserId"`
+	Ownership         string                `json:"ownership"`
+	Primary           bool                  `json:"primary"`
+	PlaybackParentCID string                `json:"playbackParentCid"`
+	ID                string                `json:"id"`
+	Name              string                `json:"name"`
+	UID               string                `json:"uid"`
+	Configured        bool                  `json:"configured"`
+	Revision          uint64                `json:"revision"`
 }
 type accountDocument struct {
 	Version int `json:"version"`
@@ -62,6 +64,8 @@ type P115Accounts struct {
 	store        accountSecretStore
 	value        accountDocument
 	playbackWake chan<- struct{}
+	recycleWake  chan<- struct{}
+	recyclePool  *DynamicPool
 }
 
 // Signals only; never call back into member/account code while holding mu.
@@ -88,6 +92,10 @@ func newP115Accounts(store accountSecretStore, legacy string) (*P115Accounts, er
 				return nil, fmt.Errorf("115 多账号配置损坏")
 			}
 			seen[a.ID] = true
+			// 旧版仅保存暂停标志，首次加载时从上次执行状态恢复原因。
+			if a.RecycleClean.Paused && a.RecycleClean.PausedReason == "" {
+				s.value.Accounts[i].RecycleClean.PausedReason = a.RecycleClean.LastStatus
+			}
 			if a.Ownership != "" && a.Ownership != "admin" && a.Ownership != "member" {
 				return nil, fmt.Errorf("115 账号归属无效")
 			}
@@ -146,6 +154,7 @@ func (s *P115Accounts) commit(value accountDocument) error {
 	}
 	s.value = value
 	s.notifyPlayback()
+	signalRecycle(s.recycleWake)
 	return nil
 }
 func (s *P115Accounts) copy() accountDocument {
@@ -158,7 +167,12 @@ func (s *P115Accounts) List() []P115AccountView {
 	defer s.mu.RUnlock()
 	result := make([]P115AccountView, 0, len(s.value.Accounts))
 	for _, a := range s.value.Accounts {
-		result = append(result, P115AccountView{Summary: a.Summary, LoginClient: a.LoginClient, OwnerUserID: a.OwnerUserID, Ownership: a.Ownership, Primary: a.Primary, ID: a.ID, Name: a.Name, UID: a.UID, Configured: a.Cookie != "", Revision: a.Revision, PlaybackParentCID: a.PlaybackParentCID})
+		view := P115AccountView{Summary: a.Summary, LoginClient: a.LoginClient, OwnerUserID: a.OwnerUserID, Ownership: a.Ownership, Primary: a.Primary, ID: a.ID, Name: a.Name, UID: a.UID, Configured: a.Cookie != "", Revision: a.Revision, PlaybackParentCID: a.PlaybackParentCID}
+		if !a.personal() {
+			v := a.RecycleClean.view()
+			view.RecycleClean = &v
+		}
+		result = append(result, view)
 	}
 	return result
 }
@@ -285,6 +299,13 @@ func (s *P115Accounts) updateWithSummary(id string, revision uint64, name string
 			if *cookie == "" || changed {
 				a.PlaybackParentCID = ""
 				a.RelayEpoch = a.Revision
+				a.RecycleClean = P115RecycleClean{}
+			} else if uid != "" && uid == a.UID {
+				a.RecycleClean.resolve("invalid_login")
+				if a.RecycleClean.LastStatus == "invalid_login" {
+					a.RecycleClean.LastStatus = ""
+					a.RecycleClean.LastMessage = ""
+				}
 			}
 			if changed && !a.Primary {
 				a.PlaybackParentCID = preparedCID

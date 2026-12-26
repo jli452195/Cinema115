@@ -27,6 +27,7 @@ type poolStore interface {
 // DynamicPool coordinates a single active backend. Every change is persisted
 // before publishing. Remote probes always execute outside mu.
 type DynamicPool struct {
+	recycleWake         chan<- struct{}
 	relayQuota          map[string]ED2KRelayQuota
 	mu                  sync.Mutex
 	store               poolStore
@@ -155,7 +156,11 @@ func (p *DynamicPool) SetMode(ctx context.Context, id, mode string) error {
 		delete(d.Accounts, id)
 	}
 	d.Modes[id] = mode
-	return p.save(ctx, d)
+	if err := p.save(ctx, d); err != nil {
+		return err
+	}
+	signalRecycle(p.recycleWake)
+	return nil
 }
 
 type PoolAccountStatus struct {
