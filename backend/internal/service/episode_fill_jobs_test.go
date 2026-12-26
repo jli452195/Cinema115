@@ -67,7 +67,7 @@ func TestEpisodeFillReceiptsAndLibrary(t *testing.T) {
 
 func TestEpisodeFillPartialPublication(t *testing.T) {
 	ctx := context.Background()
-	s, _, _ := fillFixture(t, 2)
+	s, _, library := fillFixture(t, 2)
 	p := fillPreview(t, s, fillCandidate(1, "Show.S01E01.mkv", ""), fillCandidate(2, "Show.S01E02.mkv", ""))
 	job, err := s.Apply(ctx, 72505, EpisodeFillSelection{PlanID: p.PlanID, RequestID: "partial-1"})
 	if err != nil {
@@ -91,12 +91,78 @@ func TestEpisodeFillPartialPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	job, err = s.Get(ctx, job.ID)
-	if err != nil || job.Status != "partial" || job.WrittenCount != 1 || job.FailedCount != 1 || job.Items[0].Status != "excluded" || job.Items[1].WrittenPath != "/strm/tv/Show.S01E02.strm" {
+	if err != nil || job.Status != "written" || job.WrittenCount != 1 || job.FailedCount != 0 || job.ExcludedCount != 1 || job.Items[0].Status != "excluded" || job.Items[1].WrittenPath != "/strm/tv/Show.S01E02.strm" {
 		t.Fatal(job, err)
 	}
 	active, err := s.store.EpisodeFillActive(ctx, 72505)
 	if err != nil || len(active) != 1 || !active[job.Items[1].EpisodeKey] {
 		t.Fatal(active, err)
+	}
+	if _, err := s.Dismiss(ctx, job.ID); err == nil {
+		t.Fatal("等待入库时不能关闭横幅")
+	}
+	library.match.Items = []model.EmbyItem{{Type: "Episode", Season: 1, Episode: 2}}
+	job, err = s.Get(ctx, job.ID)
+	if err != nil || job.Status != "partial" || job.Stage != "completed" || job.FailedCount != 0 || job.ExcludedCount != 1 || job.Message != "已入库其余剧集，已跳过手动排除项" {
+		t.Fatal(job, err)
+	}
+	r, err := s.store.EpisodeFill(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Job.Stage, r.Job.ExcludedCount, r.Job.FailedCount = "attention", 0, 1
+	if err := s.store.SaveEpisodeFill(ctx, r, job.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if job, err = s.Get(ctx, job.ID); err != nil || job.Stage != "completed" || job.ExcludedCount != 1 {
+		t.Fatal(job, err)
+	}
+	if job, err = s.Dismiss(ctx, job.ID); err != nil || !job.Dismissed {
+		t.Fatal(job, err)
+	}
+	if saved, err := s.store.EpisodeFill(ctx, job.ID); err != nil || !saved.Job.Dismissed || saved.Job.FailedCount != 0 || saved.Job.Stage != "completed" {
+		t.Fatal(saved.Job, err)
+	}
+}
+
+func TestEpisodeFillDeletedShareReleasesMissingEpisodes(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := fillFixture(t, 2)
+	p := fillPreview(t, s, fillCandidate(1, "Show.S01E01.mkv", ""), fillCandidate(2, "Show.S01E02.mkv", ""))
+	j, err := s.Apply(ctx, 72505, EpisodeFillSelection{PlanID: p.PlanID, RequestID: "delete-share"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.store.GetED2KShareBatch(ctx, j.Batches[0].TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Status = "attention"
+	if _, err = s.store.SaveED2KShareBatch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.store.EpisodeFill(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Job.Items[0].WrittenPath, r.Job.Items[0].Status = "first.strm", "written"
+	if err = s.store.SaveEpisodeFill(ctx, r, j.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.shares.Delete(ctx, b.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List(ctx, 72505, 5)
+	if err != nil || len(list) != 1 || list[0].Items[0].Status != "written" || list[0].Items[1].Status != "excluded" || list[0].Items[1].Message != "关联分享批次已删除" || !allBatchesDone(list[0]) {
+		t.Fatal(list, err)
+	}
+	active, err := s.store.EpisodeFillActive(ctx, 72505)
+	if err != nil || len(active) != 1 || !active[j.Items[0].EpisodeKey] {
+		t.Fatal(active, err)
+	}
+	runFillWorker(t, s, j.ID)
+	if batches, err := s.store.ListED2KShareBatches(ctx, 5, 0); err != nil || len(batches) > 0 {
+		t.Fatal("已删除的分享被重新创建", err)
 	}
 }
 

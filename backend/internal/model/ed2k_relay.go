@@ -1,7 +1,21 @@
 package model
 
 // 只持久化身份及凭据指纹，绝不保存凭据、取链地址或上游原始响应。
+type ED2KRelayBlocker struct {
+	JobID               string `json:"jobId"`
+	SourceModule        string `json:"sourceModule"`
+	Name                string `json:"name"`
+	PrimaryTargetPath   string `json:"primaryTargetPath"`
+	ExecutorAccountName string `json:"executorAccountName,omitempty"`
+	Message             string `json:"message"`
+	CanDismiss          bool   `json:"canDismiss"`
+}
+
 type ED2KRelayAttempt struct {
+	NoPrimaryFallback       bool     `json:"noPrimaryFallback,omitempty"`
+	MissingTaskChecks       int      `json:"missingTaskChecks,omitempty"`
+	AbandonRequested        bool     `json:"abandonRequested,omitempty"`
+	AbandonCleanup          bool     `json:"abandonCleanup,omitempty"`
 	VerifyChecks            int      `json:"verifyChecks,omitempty"`
 	WaitPolls               int      `json:"waitPolls,omitempty"`
 	AttemptSeq              int      `json:"attemptSeq"`
@@ -85,6 +99,19 @@ type ED2KRelayDir struct {
 	Version         int64
 	CreatedAt       int64
 	UpdatedAt       int64
+}
+
+// 历史记录即便没有排入清理队列，也可能仍持有小号专属目录。
+func (j ED2KRelayJob) HasRelayCleanup() bool {
+	if j.CleanupState != "done" && j.Attempt.ExecutorKind == "pool" && j.Attempt.TempDirCID != "" {
+		return true
+	}
+	for _, a := range j.Cleanup {
+		if a.ExecutorKind == "pool" && a.TempDirCID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // 已知未发出或明确拒绝的尝试不占用资源锁。写入结果未知时只能核对原任务。

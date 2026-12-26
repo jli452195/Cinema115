@@ -44,15 +44,28 @@ func RegisterED2KRelay(admin *gin.RouterGroup, s *service.ED2KRelayService) {
 			c.JSON(200, gin.H{"job": s.View(j)})
 		}
 	})
+	g.DELETE("/:id", func(c *gin.Context) {
+		err := s.Delete(c.Request.Context(), c.Param("id"))
+		switch {
+		case errors.Is(err, storage.ErrNotFound):
+			c.JSON(404, gin.H{"error": "中转任务不存在"})
+		case errors.Is(err, storage.ErrED2KRelayConflict):
+			c.JSON(409, gin.H{"error": "请等待任务结束、临时目录清理完成并关闭，且补集、分享或 STRM 任务已处理回执后再删除"})
+		case err != nil:
+			c.JSON(500, gin.H{"error": "删除中转任务失败"})
+		default:
+			c.Status(204)
+		}
+	})
 	g.POST("/:id/dismiss", func(c *gin.Context) {
 		j, err := s.Dismiss(c.Request.Context(), c.Param("id"))
 		switch {
 		case errors.Is(err, storage.ErrNotFound):
 			c.JSON(404, gin.H{"error": "中转任务不存在"})
 		case errors.Is(err, storage.ErrED2KRelayConflict):
-			c.JSON(409, gin.H{"error": "仅待核对状态的中转任务支持忽略"})
+			c.JSON(409, gin.H{"error": "仅待核对状态的中转任务支持放弃并清理"})
 		case err != nil:
-			c.JSON(500, gin.H{"error": "忽略中转任务失败"})
+			c.JSON(500, gin.H{"error": "放弃中转任务失败"})
 		default:
 			c.JSON(200, gin.H{"job": s.View(j)})
 		}

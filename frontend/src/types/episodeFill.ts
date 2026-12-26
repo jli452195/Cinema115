@@ -198,6 +198,7 @@ export type EpisodeFillJobStatus =
   | 'failed'
 
 export type EpisodeFillJobStage =
+  | 'completed'
   | 'queued'
   | 'preparing'
   | 'publishing'
@@ -262,6 +263,8 @@ export interface EpisodeFillJob {
   writtenCount: number
   inLibraryCount: number
   failedCount: number
+  excludedCount?: number
+  dismissed?: boolean
   cleanupWarning: string
   batches: EpisodeFillJobBatch[]
   items: EpisodeFillJobItem[]

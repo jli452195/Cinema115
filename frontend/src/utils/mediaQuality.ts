@@ -1,7 +1,6 @@
 import type {
   MediaQualityCandidateResult,
   MediaQualityComparisonKind,
-  MediaQualityDynamicRange,
   MediaQualityGroupDefinition,
   MediaQualityPolicy,
   MediaQualityPreserveTrait,

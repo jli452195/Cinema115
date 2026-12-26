@@ -41,6 +41,27 @@ func (s *EpisodeFillService) List(ctx context.Context, id, limit int) ([]model.E
 	return jobs, nil
 }
 
+func (s *EpisodeFillService) Dismiss(ctx context.Context, id string) (model.EpisodeFillJob, error) {
+	r, err := s.store.EpisodeFill(ctx, id)
+	if err != nil {
+		return r.Job, err
+	}
+	switch r.Job.Status {
+	case "in_library", "partial", "attention", "failed":
+		if !r.Job.Dismissed {
+			if err := s.store.DismissEpisodeFill(ctx, r); err != nil {
+				if errors.Is(err, storage.ErrEpisodeFillRevision) {
+					return r.Job, fillError("job_active", "任务进度已变化，请刷新后重试")
+				}
+				return r.Job, err
+			}
+		}
+		return s.Get(ctx, id)
+	default:
+		return r.Job, fillError("job_active", "任务仍在进行中，请等待当前步骤结束")
+	}
+}
+
 func (s *EpisodeFillService) wakeFill() {
 	select {
 	case s.wake <- struct{}{}:
@@ -204,6 +225,22 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 		if err != nil {
 			var changed *EpisodeFillError
 			switch {
+			case errors.Is(err, sql.ErrNoRows) && b.TaskID != "":
+				// 已受理的分享被管理员删除，保留写盘回执，不再用原请求号重新提交。
+				b.Status, b.Message = "completed", "关联分享批次已删除"
+				for n := range items {
+					item := &items[n]
+					switch item.Status {
+					case "in_library", "written", "excluded":
+					default:
+						if item.WrittenPath != "" {
+							item.Status = "written"
+						} else {
+							item.Status, item.Message = "excluded", b.Message
+						}
+					}
+				}
+				continue
 			case errors.Is(err, sql.ErrNoRows) && b.TaskID == "" && !dispatch:
 				continue
 			case errors.Is(err, ErrED2KShareNotReady), errors.Is(err, ErrGenerationInput), errors.As(err, &changed):
@@ -290,10 +327,11 @@ func (s *EpisodeFillService) reconcile(ctx context.Context, r model.EpisodeFillR
 	if (j.Delivery == fillCloud || j.Source == fillSourceShare) && slices.ContainsFunc(j.Batches, func(b model.EpisodeFillBatch) bool { return b.Status == "queued" }) {
 		next = time.Now()
 	}
-	if allBatchesDone(*j) && j.InLibraryCount+j.FailedCount == j.Total {
+	if allBatchesDone(*j) && j.InLibraryCount+j.FailedCount+j.ExcludedCount == j.Total {
 		next = time.Time{}
 	}
-	if before.Status == j.Status && before.Message == j.Message && before.Stage == j.Stage && before.CleanupWarning == j.CleanupWarning && slices.Equal(before.Items, j.Items) && slices.Equal(before.Batches, j.Batches) {
+	if before.ExcludedCount == j.ExcludedCount && before.FailedCount == j.FailedCount && before.WrittenCount == j.WrittenCount && before.InLibraryCount == j.InLibraryCount &&
+		before.Status == j.Status && before.Message == j.Message && before.Stage == j.Stage && before.CleanupWarning == j.CleanupWarning && slices.Equal(before.Items, j.Items) && slices.Equal(before.Batches, j.Batches) {
 		if dispatch && !next.IsZero() {
 			return *j, s.store.DeferEpisodeFill(ctx, r, next)
 		}
@@ -322,7 +360,7 @@ func allBatchesDone(j model.EpisodeFillJob) bool {
 }
 
 func summarizeEpisodeFill(j *model.EpisodeFillJob) {
-	j.WrittenCount, j.FailedCount, j.InLibraryCount = 0, 0, 0
+	j.WrittenCount, j.FailedCount, j.InLibraryCount, j.ExcludedCount = 0, 0, 0, 0
 	attention, running, publishing := false, false, false
 	for _, b := range j.Batches {
 		running = running || b.Status != "queued"
@@ -339,7 +377,9 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 		switch item.Status {
 		case "in_library":
 			j.InLibraryCount++
-		case "failed", "excluded":
+		case "excluded":
+			j.ExcludedCount++
+		case "failed":
 			j.FailedCount++
 		case "attention":
 			attention = true
@@ -351,7 +391,9 @@ func summarizeEpisodeFill(j *model.EpisodeFillJob) {
 		j.Status, j.Stage, j.Message = "running", "relay_wait", fmt.Sprintf("等待中转交付，已写入 %d/%d 集", j.WrittenCount, j.Total)
 	case j.InLibraryCount == j.Total:
 		j.Status, j.Stage, j.Message = "in_library", "in_library", "所选剧集已在 Emby 入库"
-	case j.WrittenCount == j.Total:
+	case allBatchesDone(*j) && j.ExcludedCount > 0 && j.FailedCount == 0 && j.InLibraryCount+j.ExcludedCount == j.Total:
+		j.Status, j.Stage, j.Message = "partial", "completed", "已入库其余剧集，已跳过手动排除项"
+	case j.WrittenCount == j.Total || allBatchesDone(*j) && j.ExcludedCount > 0 && j.WrittenCount+j.ExcludedCount == j.Total:
 		j.Status, j.Stage, j.Message = "written", "written", name+" 已写入，等待 Emby 入库"
 		if j.Delivery == fillCloud {
 			j.Message = cloudFillWritten

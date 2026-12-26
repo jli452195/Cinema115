@@ -14,6 +14,7 @@ import {
 
 const props = defineProps<{
   job: EpisodeFillJob
+  dismissing?: boolean
   source?: EpisodeFillSource
 }>()
 
@@ -24,12 +25,13 @@ const emit = defineEmits<{
 }>()
 
 const resolvedSource = computed<EpisodeFillSource>(() => props.source || props.job.source || 'ed2k')
-const tone = computed(() => episodeFillStatusTone(props.job.status))
+const tone = computed(() => episodeFillStatusTone(props.job.status, props.job.stage, props.job.failedCount))
 const stage = computed(() => episodeFillStageLabel(props.job.stage, props.job.status, props.job.delivery))
 const delivery = computed(() => episodeFillDeliveryLabel(props.job.delivery))
 const route = computed(() => episodeFillDeliveryRoute(props.job.delivery, resolvedSource.value))
 const linkLabel = computed(() => episodeFillDeliveryLinkLabel(props.job.delivery, resolvedSource.value))
 const running = computed(() => isEpisodeFillJobActive(props.job))
+const dismissLabel = computed(() => running.value ? '收起补缺进度条' : '关闭此条补缺提示')
 </script>
 
 <template>
@@ -40,21 +42,22 @@ const running = computed(() => isEpisodeFillJobActive(props.job))
         <span>{{ stage }}</span>
       </span>
       <span class="ef-job-text">
-        补缺 · {{ delivery }}（共 {{ job.total }} 集，已处理 {{ job.writtenCount }} 集，已入库 {{ job.inLibraryCount }} 集<template v-if="job.failedCount">，失败 {{ job.failedCount }} 集</template>）
-        <template v-if="job.message">· {{ job.message }}</template>
+        补缺 {{ delivery }}（共 {{ job.total }} 集，已处理 {{ job.writtenCount }} 集，已入库 {{ job.inLibraryCount }} 集<template v-if="job.excludedCount">，已排除 {{ job.excludedCount }} 集</template><template v-if="job.failedCount">，失败 {{ job.failedCount }} 集</template>）
+        <template v-if="job.message">{{ job.message }}</template>
       </span>
       <p v-if="job.cleanupWarning" class="ef-job-warning">临时目录清理提示：{{ job.cleanupWarning }}</p>
     </div>
     <div class="ef-job-actions">
-      <button type="button" class="ef-job-btn" aria-label="刷新补缺进度" @click="emit('refresh')">
+      <button type="button" class="ef-job-btn" aria-label="刷新补缺进度" :disabled="dismissing" @click="emit('refresh')">
         <IconRefresh :size="14" aria-hidden="true" />
       </button>
       <RouterLink :to="route" class="ef-job-link" @click="emit('navigate')">
         <span>{{ linkLabel }}</span>
         <IconExternalLink :size="12" aria-hidden="true" />
       </RouterLink>
-      <button type="button" class="ef-job-btn" aria-label="收起补缺进度条" @click="emit('dismiss')">
-        <IconX :size="14" aria-hidden="true" />
+      <button type="button" class="ef-job-btn" :aria-label="dismissLabel" :title="dismissLabel" :disabled="dismissing" :aria-busy="dismissing" @click="emit('dismiss')">
+        <IconLoader2 v-if="dismissing" :size="14" class="ef-job-spin" aria-hidden="true" />
+        <IconX v-else :size="14" aria-hidden="true" />
       </button>
     </div>
   </div>
@@ -94,7 +97,7 @@ const running = computed(() => isEpisodeFillJobActive(props.job))
 }
 .dark .ef-job-badge { background: rgb(255 255 255 / 12%); }
 .ef-job-text { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.ef-job-warning { width: 100%; font-size: 11px; opacity: .9; }
+.ef-job-warning { width: 100%; font-size: 11px; color: rgb(var(--status-warning)); }
 .ef-job-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .ef-job-link {
   display: inline-flex;

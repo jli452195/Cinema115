@@ -97,6 +97,11 @@ export function publishReadyED2KShareTask(
   )
 }
 
+export function deleteED2KShareTask(token: string, taskId: string, revision: number, signal?: AbortSignal) {
+  const query = new URLSearchParams({ revision: String(revision) })
+  return ed2kShareRequest<void>(token, `/tasks/${encodeURIComponent(taskId)}?${query}`, { method: 'DELETE', signal })
+}
+
 export function getED2KShareErrorStatus(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const status = (error as P115RequestError).status

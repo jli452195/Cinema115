@@ -167,6 +167,81 @@ func (s *Store) GetED2KRelayJob(ctx context.Context, id string) (model.ED2KRelay
 	return scanRelay(s.db.QueryRowContext(ctx, relaySelect+"WHERE id=?", id))
 }
 
+// 与启动时恢复排除集共用同一判定。已完成清理的共享目录仍可保留尝试快照。
+const relayUncleanedPoolDir = `(
+	(cleanup_state!='done' AND json_extract(attempt_json,'$.executorKind')='pool' AND json_extract(attempt_json,'$.tempDirCid')!='')
+	OR (cleanup_json NOT IN ('[]','null') AND EXISTS(SELECT 1 FROM json_each(cleanup_json) c
+		WHERE json_extract(c.value,'$.executorKind')='pool' AND json_extract(c.value,'$.tempDirCid')!=''))
+)`
+
+// 列表与删除共用条件。一次汇总仍需消费的回执，缺失的编号不能让整页都不可删除。
+const relayDeletable = `status IN ('completed','failed','cancelled') AND cleanup_state IN ('none','done')
+	AND NOT COALESCE(` + relayUncleanedPoolDir + `,0)
+	AND (temp_dir_group_id='' OR EXISTS(SELECT 1 FROM ed2k_relay_dirs WHERE id=ed2k_relay_jobs.temp_dir_group_id AND state='closed'))
+	AND id NOT IN (
+		SELECT COALESCE(json_extract(i.value,'$.relayJobId'),'') FROM episode_fill_jobs f, json_each(f.record,'$.Job.items') i
+		WHERE instr(f.record,'"relayJobId"')>0
+		AND json_extract(i.value,'$.status') IN ('relay_wait','attention'))
+	AND id NOT IN (
+		SELECT COALESCE(json_extract(i.value,'$.private.file.relayJobId'),'') FROM ed2k_share_batches b, json_each(b.items_json) i
+		WHERE (b.finished=0 OR b.status IN ('queued','preparing','publishing','attention'))
+		AND instr(b.items_json,'"relayJobId"')>0)
+	AND id NOT IN (
+		SELECT COALESCE(json_extract(r.record,'$.relayJobId'),'') FROM ed2k_strm_resources r WHERE instr(r.record,'"relayJobId"')>0
+		AND (r.status!='ready' OR json_extract(r.record,'$.stage') IN ('relay_submit','relay_wait')))`
+
+func (s *Store) DeletableED2KRelayJobs(ctx context.Context, ids []string) (map[string]bool, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM ed2k_relay_jobs WHERE id IN (SELECT value FROM json_each(?)) AND `+relayDeletable, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// 删除时在同一条写语句内重新检查，避免展示按钮后父任务又绑定了回执。
+func (s *Store) DeleteED2KRelayJob(ctx context.Context, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM ed2k_relay_jobs WHERE id=? AND `+relayDeletable, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n != 0 {
+		return err
+	}
+	if _, err = s.GetED2KRelayJob(ctx, id); err != nil {
+		return err
+	}
+	return ErrED2KRelayConflict
+}
+
+func (s *Store) RelayResourceAttention(ctx context.Context, key, except string) ([]model.ED2KRelayJob, error) {
+	return s.listRelay(ctx, `WHERE resource_key=? AND id!=? AND status='attention' ORDER BY rowid`, key, except)
+}
+
+// 同时检查历史单任务目录、清理队列以及共享目录，不能只查同一个哈希。
+func (s *Store) RelayDirectoryJobs(ctx context.Context, uid, cid string) ([]model.ED2KRelayJob, error) {
+	return s.listRelay(ctx, `WHERE (json_extract(attempt_json,'$.executorUid')=? AND json_extract(attempt_json,'$.tempDirCid')=?)
+	OR temp_dir_group_id IN (SELECT id FROM ed2k_relay_dirs WHERE uid=? AND dir_cid=?)
+	OR (cleanup_json NOT IN ('[]','null') AND EXISTS(SELECT 1 FROM json_each(cleanup_json)
+	WHERE json_extract(value,'$.executorUid')=? AND json_extract(value,'$.tempDirCid')=?))`, uid, cid, uid, cid, uid, cid)
+}
+
 func (s *Store) ED2KRelayByRequest(ctx context.Context, key string) (model.ED2KRelayJob, error) {
 	return scanRelay(s.db.QueryRowContext(ctx, relaySelect+"WHERE request_key=?", key))
 }
@@ -287,7 +362,7 @@ func (s *Store) DueED2KRelayCleanups(ctx context.Context, now time.Time, limit i
 }
 func (s *Store) ListActiveRelayExclusions(ctx context.Context) ([]model.ED2KRelayJob, error) {
 	return s.listRelay(ctx, `WHERE status IN ('running','attention') OR cleanup_state IN ('pending','attention')
-		OR (status='cancelled' AND cleanup_state!='done' AND json_extract(attempt_json,'$.tempDirCid')!='')`)
+		OR `+relayUncleanedPoolDir)
 }
 
 // 只复用经落盘核验的资源映射；同一内容键出现不同 SHA1 时不猜测。
@@ -302,7 +377,7 @@ func (s *Store) RelayVerifiedSHA1(ctx context.Context, key string) (string, erro
 }
 
 func (s *Store) SaveED2KRelayJob(ctx context.Context, j model.ED2KRelayJob) (int64, error) {
-	if wakeRelayDir(j) {
+	if wakeRelayDir(j) || j.Status == "cancelled" {
 		if err := s.SaveED2KRelayBatch(ctx, []*model.ED2KRelayJob{&j}); err != nil {
 			return 0, err
 		}
@@ -324,9 +399,28 @@ func (s *Store) SaveED2KRelayBatch(ctx context.Context, jobs []*model.ED2KRelayJ
 		return err
 	}
 	defer tx.Rollback()
+	if err := saveRelayJobs(ctx, tx, jobs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveRelayJobs(ctx context.Context, tx *sql.Tx, jobs []*model.ED2KRelayJob) error {
 	for _, j := range jobs {
 		if _, err := saveRelayJob(ctx, tx, *j); err != nil {
 			return err
+		}
+		if j.Status == "cancelled" {
+			if _, err := tx.ExecContext(ctx, `UPDATE ed2k_relay_jobs SET next_run_at=0 WHERE resource_key=? AND status='queued'`, j.ResourceKey); err != nil {
+				return err
+			}
+		}
+		// 显式补清理和放弃标记一起落盘，离线记录已移除时也要唤醒仍待回收的目录。
+		if j.Status == "cancelled" && j.Attempt.AbandonCleanup && j.TempDirGroupID != "" && j.CleanupState == "pending" {
+			if _, err := tx.ExecContext(ctx, `UPDATE ed2k_relay_dirs SET cleanup_state='pending',cleanup_next_at=0,cleanup_message=?
+				WHERE id=? AND state!='closed' AND cleanup_state='attention'`, j.CleanupMessage, j.TempDirGroupID); err != nil {
+				return err
+			}
 		}
 		if wakeRelayDir(*j) {
 			if _, err := tx.ExecContext(ctx, `UPDATE ed2k_relay_dirs SET cleanup_next_at=0 WHERE id=? AND state!='closed' AND cleanup_next_at!=0`, j.TempDirGroupID); err != nil {
@@ -334,7 +428,7 @@ func (s *Store) SaveED2KRelayBatch(ctx context.Context, jobs []*model.ED2KRelayJ
 			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func saveRelayJob(ctx context.Context, db interface {

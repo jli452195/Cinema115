@@ -66,6 +66,192 @@ func TestED2KRelayStorage(t *testing.T) {
 	}
 }
 
+func TestED2KRelayDeleteProtectsParentReceipts(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, source := range []string{"cloud_download", "ed2k_share", "ed2k_strm", "legacy"} {
+		t.Run(source, func(t *testing.T) {
+			j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: source, SourceModule: source, RequestKey: source, ResourceKey: source, PrimaryAccountID: "main", PrimaryUID: "1", PrimaryCredentialScope: "scope", PrimaryTargetCID: "55", Size: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j.Status = "completed"
+			j.Revision, err = db.SaveED2KRelayJob(ctx, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkBlocked := func() {
+				t.Helper()
+				if ids, err := db.DeletableED2KRelayJobs(ctx, []string{j.ID}); err != nil || ids[j.ID] {
+					t.Fatal("未消费的回执不应展示删除入口", ids, err)
+				}
+				if err := db.DeleteED2KRelayJob(ctx, j.ID); !errors.Is(err, ErrED2KRelayConflict) {
+					t.Fatal("未消费的回执可被删除", err)
+				}
+				if _, err := db.GetED2KRelayJob(ctx, j.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch source {
+			case "cloud_download":
+				item := model.EpisodeFillItem{EpisodeKey: model.EpisodeKey{Season: 1, Episode: 1}, Status: "relay_wait", RelayJobID: j.ID}
+				job := model.EpisodeFillJob{ID: "fill", TMDBID: 5, Status: "running", Total: 1, Items: []model.EpisodeFillItem{item}, Batches: []model.EpisodeFillBatch{{Total: 1, Status: "relay_wait"}}}
+				r, err := db.CreateEpisodeFill(ctx, "fill-request", model.EpisodeFillRecord{Job: job, Dispatches: []model.EpisodeFillDispatch{{RequestID: "cloud", Links: []string{"link"}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				r.Job.Items[0].Status = "attention"
+				if err = db.SaveEpisodeFill(ctx, r, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				r.Revision++
+				r.Job.Items[0].Status = "written"
+				if err = db.SaveEpisodeFill(ctx, r, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			case "ed2k_share":
+				b := newED2KShareStoreBatch("share", time.Now())
+				b.Items[0].Private = []byte(`{"file":{"deliveryPath":"relay","relayJobId":"ed2k_share"}}`)
+				b, _, err = db.CreateED2KShareBatch(ctx, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				b.Status = "attention"
+				b.Revision, err = db.SaveED2KShareBatch(ctx, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				b.Status, b.Finished = "completed", true
+				if _, err = db.SaveED2KShareBatch(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			case "ed2k_strm":
+				v := model.ED2KSTRMResource{Hash: "h", Size: 1, RelayJobID: j.ID, Status: "downloading", Stage: "relay_wait"}
+				if err := db.SaveED2KSTRMResource(ctx, v); err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				v.Status = "ready"
+				if err := db.SaveED2KSTRMResource(ctx, v); err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				v.Stage = "ready"
+				if err := db.SaveED2KSTRMResource(ctx, v); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy":
+				j.Status = "cancelled"
+				j.Cleanup = []model.ED2KRelayAttempt{{ExecutorKind: "pool", ExecutorUID: "2", TempDirCID: "7"}}
+				j.Revision, err = db.SaveED2KRelayJob(ctx, j)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked()
+				if active, err := db.ListActiveRelayExclusions(ctx); err != nil || len(active) != 1 || active[0].ID != j.ID {
+					t.Fatal("清理队列丢失播放排除", active, err)
+				}
+				j.Cleanup, j.CleanupState = nil, "done"
+				if _, err = db.SaveED2KRelayJob(ctx, j); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if ids, err := db.DeletableED2KRelayJobs(ctx, []string{j.ID}); err != nil || !ids[j.ID] {
+				t.Fatal("消费完毕后应展示删除入口", ids, err)
+			}
+			if err := db.DeleteED2KRelayJob(ctx, j.ID); err != nil {
+				t.Fatal("消费完毕后无法删除", err)
+			}
+		})
+	}
+}
+
+func TestED2KRelayDeleteRequiresClosedDirectory(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	d, err := db.CreateED2KRelayDir(ctx, model.ED2KRelayDir{ID: "group", UID: "2", AccountID: "pool", Revision: 1, CredentialScope: "pool-scope", DirCID: "8", DirName: "Cinema115-r-11223344"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: "j", RequestKey: "k", ResourceKey: "h", PrimaryAccountID: "main", PrimaryUID: "1", PrimaryCredentialScope: "scope", PrimaryTargetCID: "55", Size: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Status, j.TempDirGroupID = "completed", d.ID
+	for _, state := range []string{"pending", "attention", "done"} {
+		j.CleanupState = state
+		j.Revision, err = db.SaveED2KRelayJob(ctx, j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := db.DeletableED2KRelayJobs(ctx, []string{j.ID}); err != nil || ids[j.ID] {
+			t.Fatal("共享目录关闭前不应展示删除入口", state, ids, err)
+		}
+		if err = db.DeleteED2KRelayJob(ctx, j.ID); !errors.Is(err, ErrED2KRelayConflict) {
+			t.Fatal("共享目录关闭前允许删除", state, err)
+		}
+	}
+	d.State, d.CleanupState = "closed", "done"
+	if _, err = db.SaveED2KRelayDir(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.DeleteED2KRelayJob(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.DeleteED2KRelayJob(ctx, j.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestED2KShareRelayCancellationRollback(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b := newED2KShareStoreBatch("batch", time.Now())
+	b.Status = "attention"
+	b, _, err = db.CreateED2KShareBatch(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs []*model.ED2KRelayJob
+	for _, id := range []string{"first", "second"} {
+		j, _, err := db.SubmitOrGetED2KRelayJob(ctx, model.ED2KRelayJob{ID: id, RequestKey: id, ResourceKey: id, SourceModule: "ed2k_share", PrimaryAccountID: "main", PrimaryUID: "1000", PrimaryCredentialScope: "scope", PrimaryTargetCID: "55", Size: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.Status = "cancelled"
+		jobs = append(jobs, &j)
+	}
+	jobs[1].Revision++
+	for _, remove := range []bool{true, false} {
+		b.Status = "publishing"
+		if _, err = db.ResolveED2KShareBatch(ctx, b, jobs, remove); !errors.Is(err, ErrED2KRelayConflict) {
+			t.Fatal(err)
+		}
+		if got, err := db.GetED2KShareBatch(ctx, b.ID); err != nil || got.Status != "attention" || got.Revision != b.Revision {
+			t.Fatal("批次未回滚", got, err)
+		}
+		if got, err := db.GetED2KRelayJob(ctx, "first"); err != nil || got.Status != "queued" {
+			t.Fatal("首项未回滚", got, err)
+		}
+	}
+}
+
 func TestED2KRelayCleanupHead(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, filepath.Join(t.TempDir(), "relay.db"))

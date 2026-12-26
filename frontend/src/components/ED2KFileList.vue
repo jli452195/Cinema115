@@ -288,6 +288,7 @@ defineExpose({ batchBar })
     <EpisodeFillJobBanner
       v-if="activeFillJob"
       :job="activeFillJob"
+      :dismissing="episodeFill.dismissingJob.value"
       source="ed2k"
       @refresh="episodeFill.refreshActiveJob()"
       @dismiss="episodeFill.dismissJob()"

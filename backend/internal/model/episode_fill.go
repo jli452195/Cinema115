@@ -4,6 +4,8 @@ import "time"
 
 // EpisodeFillJob 仅用于展示，投递参数和凭据摘要保存在内部记录中。
 type EpisodeFillJob struct {
+	ExcludedCount  int                `json:"excludedCount,omitempty"`
+	Dismissed      bool               `json:"dismissed,omitempty"`
 	ID             string             `json:"id"`
 	TMDBID         int                `json:"tmdbId"`
 	Source         string             `json:"source"`

@@ -12,7 +12,7 @@ import (
 	"strm115/backend/internal/model"
 )
 
-// 只替换网盘请求。首项由小号交付，第二项小号额度耗尽，第三项在部分发布后才完成。
+// 只替换网盘请求。首项由小号交付，第二项小号额度耗尽，第三项在部分发布时取消。
 type mixedRelayDrive struct{ *relayStub }
 
 func (r *mixedRelayDrive) SubmitURLWithCheck(_ context.Context, cookie, raw, cid string, check func() error) error {
@@ -208,7 +208,7 @@ func TestED2KShareRelayMixedPublishAndRecycle(t *testing.T) {
 				if p115.CookieUserID(cookie) != "123" || cid != "12" && cid != "13" {
 					t.Fatal("错误回收")
 				}
-				if cid == "12" && len(r.files[cid]) != n-2 {
+				if cid == "12" && len(r.files[cid]) != 0 {
 					t.Fatal("排除项未对账")
 				}
 				recycled = append(recycled, cid)
@@ -260,13 +260,11 @@ func TestED2KShareRelayMixedPublishAndRecycle(t *testing.T) {
 				t.Fatal("发布错误", b.Stage, b.Message, owner.requested)
 			}
 			if n == 3 {
-				if b.Stage != "cleanup" || !slices.Equal(recycled, []string{"13"}) {
-					t.Fatal("提前回收暂存目录", b.Stage, b.Message, recycled)
+				if child, err := s.Get(ctx, children[2].ID); err != nil || child.Status != "cancelled" {
+					t.Fatal("排除项仍可投递", child, err)
 				}
-				relayUntil(t, s, &children[2], "completed")
-				b = step()
 			}
-			if b.Status != "completed" || !b.Finished || owner.sent != 1 || !slices.Equal(recycled, []string{"13", "12"}) || r.deleted != 1 || r.removed != 1 || r.posts != 1 || !slices.Equal(r.sent, []string{"2", "2", "123", "123"}[:n+1]) {
+			if b.Status != "completed" || !b.Finished || owner.sent != 1 || !slices.Equal(recycled, []string{"13", "12"}) || r.deleted != 1 || r.removed != 1 || r.posts != 1 || !slices.Equal(r.sent, []string{"2", "2", "123"}) {
 				t.Fatal(b.Status, b.Message, recycled, r.sent, r.deleted, r.removed)
 			}
 			files, err := filepath.Glob(filepath.Join(root, "tv", "*.strm"))

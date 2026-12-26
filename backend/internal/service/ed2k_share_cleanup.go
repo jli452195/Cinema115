@@ -9,6 +9,7 @@ import (
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
+	"strm115/backend/internal/storage"
 )
 
 func (s *ED2KShareService) cleanupED2KShare(parent, ctx context.Context, batch *model.ED2KShareBatch, state *ed2kShareBatchState, account P115Account, beforeWrite func() error) error {
@@ -254,13 +255,16 @@ func (s *ED2KShareService) cleanupFlatED2KShareStaging(parent, ctx context.Conte
 				return finish("attention", "排除项中转身份未确认，保留暂存目录")
 			}
 			j, err := s.Relay.Get(ctx, file.RelayJobID)
+			if errors.Is(err, storage.ErrNotFound) {
+				return finish("attention", "排除项中转记录已删除，保留暂存目录")
+			}
 			if err != nil || j.Status == "queued" || j.Status == "running" {
 				next = earlierED2KShareCleanupCheck(next, time.Now().Add(3*time.Second))
 				continue
 			}
 			if verifiedRelayDelivery(j, "ed2k_share", item.ID, item.Size, account.ID, account.UID, staging.CID) && j.Name == item.Name {
 				file.File = relayShareFile(j)
-			} else if !relayCanRestart(j) {
+			} else if !relayCanRestart(j) && !cancelledBeforeShareWrite(j) {
 				return finish("attention", "排除项中转结果未确认，保留暂存目录")
 			}
 			value.CleanupSafe = true
@@ -354,6 +358,18 @@ func (s *ED2KShareService) inspectFlatED2KShareCleanup(ctx context.Context, acco
 		}
 	}
 	return false, "", nil
+}
+
+// 仅确认尚未向主账号发起写入时，才继续按原规则核对暂存目录的全部内容。
+func cancelledBeforeShareWrite(j model.ED2KRelayJob) bool {
+	if j.Status != "cancelled" || j.SourceModule != "ed2k_share" {
+		return false
+	}
+	switch j.Stage {
+	case "instant_check", "select_account", "relay_mkdir", "relay_ready", "relay_submit", "relay_wait", "relay_verify", "relay_failed", "primary_ready":
+		return true
+	}
+	return false
 }
 
 func verifyED2KShareStagingFiles(entries []p115.ShareFile, expected []ed2kShareStagingFile, moved map[string]bool) (matches, pending bool) {

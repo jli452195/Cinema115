@@ -41,13 +41,15 @@ type ED2KShareBatch struct {
 
 // ED2KShareItem 的输入链接和内部动作只用于恢复批次。
 type ED2KShareItem struct {
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Link     string          `json:"-"`
-	Size     int64           `json:"size"`
-	Progress int             `json:"progress"`
-	Status   string          `json:"status"`
-	Stage    string          `json:"stage,omitempty"`
-	Message  string          `json:"message,omitempty"`
-	Private  json.RawMessage `json:"-"`
+	RelayJobID string            `json:"relayJobId,omitempty"`
+	Blocker    *ED2KRelayBlocker `json:"blocker,omitempty"`
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Link       string            `json:"-"`
+	Size       int64             `json:"size"`
+	Progress   int               `json:"progress"`
+	Status     string            `json:"status"`
+	Stage      string            `json:"stage,omitempty"`
+	Message    string            `json:"message,omitempty"`
+	Private    json.RawMessage   `json:"-"`
 }

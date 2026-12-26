@@ -3,6 +3,8 @@
  * 独立于旧 ED2K STRM 模块，与后端 /api/admin/p115/ed2k-share 接口契约保持一致。
  */
 
+import type { ED2KRelayBlocker } from './ed2kRelay'
+
 export type ED2KShareBatchStatus =
   | 'queued'
   | 'preparing'
@@ -34,6 +36,7 @@ export interface ED2KShareBatchSummary {
   excludedCount: number
   written: number
   canRetry: boolean
+  canDelete: boolean
   canPublishReady: boolean
 }
 
@@ -42,6 +45,8 @@ export interface ED2KShareBatchItem {
   name: string
   size: number
   status: ED2KShareItemStatus
+  relayJobId?: string
+  blocker?: ED2KRelayBlocker
   message?: string
 }
 
@@ -88,4 +93,9 @@ export interface ED2KSharePendingSubmission {
   errorMessage: string
 }
 
-export type ED2KShareTaskBusyAction = 'retry' | 'publish-ready'
+export type ED2KShareTaskBusyAction = 'retry' | 'publish-ready' | 'delete' | 'unlock'
+
+export interface ED2KShareCleanup {
+  task: ED2KShareBatchSummary
+  blocker?: ED2KRelayBlocker
+}

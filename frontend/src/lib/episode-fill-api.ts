@@ -134,6 +134,14 @@ export function fetchTVEpisodeFillJobs(
   )
 }
 
+export function dismissEpisodeFillJob(token: string, jobId: string, signal?: AbortSignal) {
+  return adminJSONRequest<EpisodeFillJobResponse>(
+    token,
+    `/api/admin/episode-fill/jobs/${encodeURIComponent(jobId)}/dismiss`,
+    { method: 'POST', signal },
+  )
+}
+
 export function getEpisodeFillErrorStatus(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined
   const status = (error as AdminRequestError).status

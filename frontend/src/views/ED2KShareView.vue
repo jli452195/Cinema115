@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, toRef } from 'vue'
+import { computed, ref, toRef } from 'vue'
 import { RouterLink } from 'vue-router'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import P115ActionDialog from '../components/P115ActionDialog.vue'
+import ED2KCleanupDialog from '../components/ED2KCleanupDialog.vue'
+import ED2KRelayJobsPanel from '../components/ED2KRelayJobsPanel.vue'
 import ED2KShareHistorySection from '../components/ed2k-share/ED2KShareHistorySection.vue'
 import ED2KShareSubmitCard from '../components/ed2k-share/ED2KShareSubmitCard.vue'
 import { useED2KShare } from '../composables/useED2KShare'
+import { relaySourceLabel } from '../utils/ed2kRelay'
 import { ed2kShareExcludedOnPublishReady, ed2kShareOutputDirectoryLabel } from '../utils/ed2kShare'
 
 const props = defineProps<{
@@ -16,6 +19,7 @@ const emit = defineEmits<{
   (e: 'logout'): void
 }>()
 
+const relayPanel = ref<InstanceType<typeof ED2KRelayJobsPanel>>()
 const {
   loading,
   refreshing,
@@ -42,6 +46,10 @@ const {
   detailLoadingById,
   detailErrorById,
   taskBusyById,
+  cleanupDialog,
+  cleanupBusy,
+  openCleanupDialog,
+  confirmCleanup,
   publishDialogTask,
   loadInitial,
   refresh,
@@ -55,7 +63,12 @@ const {
   openPublishReadyDialog,
   closePublishReadyDialog,
   confirmPublishReady,
-} = useED2KShare(toRef(props, 'token'), () => emit('logout'))
+} = useED2KShare(toRef(props, 'token'), () => emit('logout'), () => relayPanel.value?.refresh())
+
+const cleanupAction = computed(() => {
+  if (cleanupDialog.value?.blocker) return '清理旧阻塞并重试'
+  return cleanupDialog.value?.task.status === 'attention' ? '放弃并清理' : '删除记录'
+})
 
 const publishDialogExcludedCount = computed(() =>
   publishDialogTask.value ? ed2kShareExcludedOnPublishReady(publishDialogTask.value) : 0,
@@ -192,10 +205,27 @@ const publishDialogSubmitting = computed(() =>
           @toggle-expand="toggleExpand"
           @reload-detail="refreshTaskDetail($event)"
           @retry="retryTask"
+          @cleanup="openCleanupDialog"
           @publish-ready="openPublishReadyDialog"
         />
       </template>
+      <ED2KRelayJobsPanel ref="relayPanel" :token="token" @changed="refresh" />
     </div>
+
+    <ED2KCleanupDialog v-if="cleanupDialog" :action="cleanupAction" :busy="cleanupBusy"
+      @close="cleanupDialog = undefined" @confirm="confirmCleanup">
+      <template v-if="cleanupDialog.blocker">
+        <p class="font-medium">{{ relaySourceLabel(cleanupDialog.blocker.sourceModule) }}，{{ cleanupDialog.blocker.name }}</p>
+        <p class="text-xs text-content-secondary">目标目录：{{ cleanupDialog.blocker.primaryTargetPath || '未记录' }}</p>
+        <p>将放弃阻塞当前文件的旧中转任务，自动清理小号里本系统自建的残留临时目录与离线记录，不会删除主账号文件。</p>
+        <p>{{ cleanupDialog.task.canRetry ? '解除阻塞后会自动重试当前分享批次。' : '当前批次暂不可重试，解除阻塞后会刷新批次明细。' }}</p>
+      </template>
+      <template v-else>
+        <p class="font-medium">批次 {{ cleanupDialog.task.id.slice(0, 8) }}，共 {{ cleanupDialog.task.total }} 个文件</p>
+        <p v-if="cleanupDialog.task.status === 'attention'">将删除本地批次记录，解除关联中转阻塞，并自动清理小号里本系统自建的残留临时目录与离线记录。不会删除主账号文件、已生成的 115 分享或本地 STRM。</p>
+        <p v-else>仅删除本条本地历史记录，不会删除已生成的 115 分享链接或本地 STRM 文件。</p>
+      </template>
+    </ED2KCleanupDialog>
 
     <!-- 部分提交确认弹窗：复用现有 P115ActionDialog（title / @close / 默认与 footer 插槽） -->
     <P115ActionDialog
@@ -205,11 +235,12 @@ const publishDialogSubmitting = computed(() =>
     >
       <div class="space-y-2.5 text-xs leading-5 text-slate-600 dark:text-slate-300">
         <p>
-          当前批次共 <strong class="text-slate-900 dark:text-slate-100">{{ publishDialogTask.total }}</strong> 条，将仅把已就绪的
-          <strong class="text-emerald-700 dark:text-emerald-400">{{ publishDialogTask.readyCount }}</strong> 条合并发布为单个 115 分享并生成对应 <code>.strm</code>。
+          当前批次共 <strong class="text-content-primary">{{ publishDialogTask.total }}</strong> 个文件，只为已就绪的
+          <strong class="text-status-success">{{ publishDialogTask.readyCount }}</strong> 个文件创建一个 115 分享，并为每个文件生成 STRM。
+          发布成功并写入 STRM 后，系统会按原规则将主账号下本批次创建的分享工作目录移入回收站。
         </p>
         <p class="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-          其余 <strong>{{ publishDialogExcludedCount }}</strong> 条未就绪条目将被排除。STRM 写入成功后回收分享目录；离线暂存目录会等剩余任务结束后回收。
+          其余 <strong>{{ publishDialogExcludedCount }}</strong> 个文件将被排除。系统会自动取消被排除项的未完成中转任务，并清理小号里本系统自建的临时目录与离线记录。清理小号临时残留不会影响主账号的其他文件。
         </p>
         <p class="break-all text-[11px] text-slate-500 dark:text-slate-400">
           输出目录：{{ ed2kShareOutputDirectoryLabel(publishDialogTask.outputDir) }}

@@ -252,6 +252,7 @@ onBeforeUnmount(() => { lifecycle.abort(); clearInterval(retryTimer) })
         <EpisodeFillJobBanner
           v-if="activeShareFillJob"
           :job="activeShareFillJob"
+          :dismissing="shareFill.dismissingJob.value"
           source="share115"
           @refresh="shareFill.refreshActiveJob()"
           @dismiss="shareFill.dismissJob()"

@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
+	"strm115/backend/internal/storage"
 	"strm115/backend/internal/strm"
 )
 
@@ -69,6 +72,9 @@ func (s *ED2KShareService) advanceShareRelay(ctx context.Context, batch *model.E
 	}
 	j, err := s.Relay.Get(ctx, file.RelayJobID)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return generationInputError("关联中转记录已删除，请核对原批次")
+		}
 		file.RelayMessage = "等待核对原中转任务"
 		return errED2KShareFilePending
 	}
@@ -117,6 +123,114 @@ func (s *ED2KRelayService) exclusiveShareTarget(ctx context.Context, j *model.ED
 	var state ed2kShareBatchState
 	return readED2KSharePrivate(batch.Private, &state) == nil && state.CredentialScope == ed2kShareCredentialScope(a) &&
 		state.Layout == ed2kShareFlatLayout && state.StagingParentCID == "" && state.Root.Attempted && state.Root.CID == dir.CID && state.Root.Name == dir.Name
+}
+
+func (s *ED2KShareService) taskDetail(ctx context.Context, batch model.ED2KShareBatch) ED2KShareTask {
+	view := ed2kShareTaskView(batch, true)
+	view.Items = slices.Clone(batch.Items)
+	for i := range view.Items {
+		item := &view.Items[i]
+		var state ed2kShareItemState
+		if readED2KSharePrivate(item.Private, &state) != nil || state.File.DeliveryPath != "relay" {
+			continue
+		}
+		item.RelayJobID = state.File.RelayJobID
+		if s.Relay == nil || item.RelayJobID == "" {
+			continue
+		}
+		j, err := s.Relay.Get(ctx, item.RelayJobID)
+		if err != nil || j.SourceModule != "ed2k_share" {
+			continue
+		}
+		// 条目自身的待核对任务只能按原尝试核对，不能当作外部阻塞源。
+		item.Blocker = s.Relay.Blocker(ctx, j)
+	}
+	return view
+}
+
+var ErrED2KShareActive = fmt.Errorf("%w，任务正在执行中，请等待当前步骤结束后再删除", ErrED2KShareConflict)
+
+func (s *ED2KShareService) Delete(ctx context.Context, id string, revision *int64) error {
+	if !s.claim(id) {
+		return ErrED2KShareActive
+	}
+	defer s.release(id)
+	batch, err := s.store.GetED2KShareBatch(ctx, id)
+	if err != nil {
+		return err
+	}
+	if revision != nil && *revision != batch.Revision {
+		return ErrED2KShareConflict
+	}
+	if !ed2kShareTaskView(batch, false).CanDelete {
+		return ErrED2KShareActive
+	}
+	return s.resolveShareRelays(ctx, &batch, true)
+}
+
+// 只处理批次私有检查点中绑定的中转任务。删除批次不执行任何分享、主账号目录或本地文件操作。
+func (s *ED2KShareService) resolveShareRelays(ctx context.Context, batch *model.ED2KShareBatch, remove bool) error {
+	var jobs []*model.ED2KRelayJob
+	for _, item := range batch.Items {
+		if !remove && item.Status != "excluded" {
+			continue
+		}
+		var state ed2kShareItemState
+		if err := readED2KSharePrivate(item.Private, &state); err != nil {
+			return err
+		}
+		if state.File.DeliveryPath != "relay" || state.File.RelayJobID == "" {
+			continue
+		}
+		if s.Relay == nil {
+			return ErrED2KShareNotReady
+		}
+		j, err := s.Relay.Get(ctx, state.File.RelayJobID)
+		if errors.Is(err, storage.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if j.SourceModule != "ed2k_share" || j.PrimaryUID != batch.UID || j.PrimaryAccountID != batch.AccountID || j.ED2KHash != item.ID {
+			return ErrED2KShareConflict
+		}
+		switch j.Status {
+		case "running":
+			if remove {
+				return ErrED2KShareActive
+			}
+			// 不打断在途请求，下个工作器检查点先收口，再考虑新的外部写入。
+			j.Attempt.AbandonRequested = true
+			j.NextRunAt = 0
+		case "queued", "attention", "failed":
+			abandonRelay(&j)
+		case "completed", "cancelled":
+			continue
+		default:
+			return ErrED2KShareConflict
+		}
+		jobs = append(jobs, &j)
+	}
+	next, err := s.store.ResolveED2KShareBatch(ctx, *batch, jobs, remove)
+	if errors.Is(err, storage.ErrED2KRelayConflict) {
+		return ErrED2KShareConflict
+	}
+	if err != nil {
+		return err
+	}
+	batch.Revision = next
+	for _, j := range jobs {
+		j.Revision++
+		s.Relay.track(*j)
+		if j.Status == "cancelled" {
+			s.Relay.notifyRelayDone(*j)
+		}
+	}
+	if len(jobs) > 0 {
+		s.Relay.notify()
+	}
+	return nil
 }
 
 func relayShareFile(j model.ED2KRelayJob) p115.ShareFile {

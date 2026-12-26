@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId } from 'vue'
-import { IconCheck, IconChevronDown, IconCopy, IconExternalLink, IconLoader2, IconRefresh } from '@tabler/icons-vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { IconCheck, IconChevronDown, IconCopy, IconExternalLink, IconLoader2, IconRefresh, IconTrash } from '@tabler/icons-vue'
 import { copyText } from '../../utils/clipboard'
 import { ed2kDate, ed2kShareBatchStatusLabel, ed2kShareBatchStatusTone, ed2kShareOutputDirectoryLabel } from '../../utils/ed2kShare'
 import type {
   ED2KShareBatchDetail,
   ED2KShareBatchSummary,
+  ED2KShareCleanup,
   ED2KShareTaskBusyAction,
 } from '../../types/ed2kShare'
 import P115SidePanel from '../P115SidePanel.vue'
@@ -24,12 +25,17 @@ const emit = defineEmits<{
   (e: 'toggle-expand', taskId: string): void
   (e: 'reload-detail', taskId: string): void
   (e: 'retry', batch: ED2KShareBatchSummary): void
+  (e: 'cleanup', request: ED2KShareCleanup): void
   (e: 'publish-ready', batch: ED2KShareBatchSummary): void
 }>()
 
 const previewLimit = 4
 const detailID = useId()
 const allFilesOpen = ref(false)
+// 确认后回到批次卡片，避免文件侧栏挡住重试结果。取消确认则保留原位置。
+watch(() => props.busyAction, action => {
+  if (action === 'unlock') allFilesOpen.value = false
+})
 const copyResult = ref<'success' | 'error'>()
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -47,10 +53,10 @@ const previewItems = computed(() => {
   const items = props.detail?.items ?? []
   if (items.length <= previewLimit) return items
 
-  // 预览优先展示失败和排除项，完整列表仍沿用原始条目顺序。
-  const needsAttention = items.filter(item => item.status === 'failed' || item.status === 'excluded')
-  const otherItems = items.filter(item => item.status !== 'failed' && item.status !== 'excluded')
-  return [...needsAttention, ...otherItems].slice(0, previewLimit)
+  // 预览优先展示阻塞项，再展示异常与排除项，完整列表保留原始顺序。
+  const priority = (item: typeof items[number]) =>
+    item.blocker ? 0 : ['attention', 'failed', 'excluded'].includes(item.status) ? 1 : 2
+  return [...items].sort((a, b) => priority(a) - priority(b)).slice(0, previewLimit)
 })
 
 async function copyShareUrl() {
@@ -144,7 +150,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
       </div>
     </div>
 
-    <div v-if="batch.canRetry || batch.canPublishReady" class="mt-2 flex flex-wrap items-center gap-2">
+    <div v-if="batch.canRetry || batch.canPublishReady || batch.canDelete" class="mt-2 flex flex-wrap items-center gap-2">
       <button
         v-if="batch.canRetry"
         type="button"
@@ -165,6 +171,11 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
       >
         {{ busyAction === 'publish-ready' ? '提交中…' : '只分享已就绪 ' + batch.readyCount + ' 条' }}
       </button>
+      <button v-if="batch.canDelete" type="button" class="batch-action border border-line-default text-status-danger"
+        :disabled="Boolean(busyAction)" aria-haspopup="dialog" @click="emit('cleanup', { task: batch })">
+        <IconTrash :size="14" aria-hidden="true" />
+        {{ batch.status === 'attention' ? '放弃并清理' : '删除记录' }}
+      </button>
     </div>
 
     <div v-if="expanded" :id="detailID" class="mt-3 border-t border-line-default pt-2.5" :aria-busy="detailLoading">
@@ -180,7 +191,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
       </div>
 
       <template v-if="detail">
-        <ED2KShareFileList v-if="previewItems.length" :items="previewItems" />
+        <ED2KShareFileList v-if="previewItems.length" :items="previewItems" :busy="Boolean(busyAction) || detailLoading"
+          @unlock="emit('cleanup', { task: batch, blocker: $event })" />
         <p v-else class="py-1 text-xs text-content-secondary">当前批次暂无文件条目记录。</p>
         <button
           v-if="detail.items.length > previewLimit"
@@ -224,7 +236,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           重试加载
         </button>
       </div>
-      <ED2KShareFileList :items="detail.items" />
+      <ED2KShareFileList :items="detail.items" :busy="Boolean(busyAction) || detailLoading"
+        @unlock="emit('cleanup', { task: batch, blocker: $event })" />
     </P115SidePanel>
   </article>
 </template>

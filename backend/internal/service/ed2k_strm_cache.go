@@ -461,7 +461,7 @@ func (s *ED2KSTRMService) requestSourceRestore(ctx context.Context, claim strm.E
 		}
 		// 播放最多安排一次新恢复，既有任务保持退避和执行阶段。
 		if v.Status == "ready" && s.active != key {
-			if _, err := s.requestResourceLocked(ctx, key, v, a, false); err != nil {
+			if _, err := s.requestResourceLocked(ctx, key, v, a, strmPlaybackRestore); err != nil {
 				return err
 			}
 		}

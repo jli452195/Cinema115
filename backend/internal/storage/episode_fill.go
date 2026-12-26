@@ -178,6 +178,19 @@ func (s *Store) CreateEpisodeFill(ctx context.Context, requestID string, r model
 	return r, tx.Commit()
 }
 
+// 关闭横幅仅修改展示标记，保留原来的调度时间和季集占位。
+func (s *Store) DismissEpisodeFill(ctx context.Context, r model.EpisodeFillRecord) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE episode_fill_jobs SET record=json_set(record,'$.Job.dismissed',json('true')),revision=revision+1 WHERE id=? AND revision=?`, r.Job.ID, r.Revision)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrEpisodeFillRevision
+	}
+	return err
+}
+
 // 按父任务版本保存对账结果，旧读者不得释放新一轮占位。
 func (s *Store) SaveEpisodeFill(ctx context.Context, r model.EpisodeFillRecord, next time.Time, history ...model.ShareTask) error {
 	if err := validateEpisodeFillRecord(r); err != nil {

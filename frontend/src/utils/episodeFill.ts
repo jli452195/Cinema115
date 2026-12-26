@@ -217,7 +217,12 @@ export function episodeFillStageLabel(
   }
 }
 
-export function episodeFillStatusTone(status: EpisodeFillJobStatus): 'info' | 'success' | 'warning' | 'error' {
+export function episodeFillStatusTone(
+  status: EpisodeFillJobStatus,
+  stage?: EpisodeFillJobStage,
+  failedCount?: number,
+): 'info' | 'success' | 'warning' | 'error' {
+  if (status === 'partial' && stage === 'completed' && !failedCount) return 'info'
   switch (status) {
     case 'in_library':
       return 'success'

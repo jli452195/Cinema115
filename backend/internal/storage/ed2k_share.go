@@ -241,6 +241,35 @@ func (s *Store) SaveED2KShareBatch(ctx context.Context, batch model.ED2KShareBat
 	return next, nil
 }
 
+// 发布可用项或删除批次与子任务的取消意图同事务提交，防止并发推进后残留一半变更。
+func (s *Store) ResolveED2KShareBatch(ctx context.Context, batch model.ED2KShareBatch, jobs []*model.ED2KRelayJob, remove bool) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var next int64
+	if remove {
+		err = tx.QueryRowContext(ctx, `DELETE FROM ed2k_share_batches WHERE id=? AND revision=? AND status IN ('completed','attention','failed') RETURNING revision`, batch.ID, batch.Revision).Scan(&next)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrED2KShareRevision
+		}
+	} else {
+		items, e := encodeED2KShareItems(batch.Items)
+		if e != nil {
+			return 0, e
+		}
+		next, err = saveED2KShareBatch(ctx, tx, batch, items)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err = saveRelayJobs(ctx, tx, jobs); err != nil {
+		return 0, err
+	}
+	return next, tx.Commit()
+}
+
 func saveED2KShareBatch(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, batch model.ED2KShareBatch, items string) (int64, error) {

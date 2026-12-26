@@ -31,6 +31,7 @@ func (e ed2kShareSetupError) Error() string { return string(e) }
 func (e ed2kShareSetupError) Unwrap() error { return ErrED2KShareNotReady }
 
 type ED2KShareStore interface {
+	ResolveED2KShareBatch(context.Context, model.ED2KShareBatch, []*model.ED2KRelayJob, bool) (int64, error)
 	CreateED2KShareBatch(context.Context, model.ED2KShareBatch) (model.ED2KShareBatch, bool, error)
 	SaveED2KShareBatch(context.Context, model.ED2KShareBatch) (int64, error)
 	GetED2KShareBatch(context.Context, string) (model.ED2KShareBatch, error)
@@ -56,6 +57,7 @@ type ED2KShareBotTarget struct {
 }
 
 type ED2KShareTask struct {
+	CanDelete       bool                  `json:"canDelete"`
 	ID              string                `json:"id"`
 	Revision        int64                 `json:"revision"`
 	Status          string                `json:"status"`
@@ -168,7 +170,7 @@ func (s *ED2KShareService) State(ctx context.Context, limit, offset int) (ED2KSh
 
 func (s *ED2KShareService) Task(ctx context.Context, id string) (ED2KShareTask, error) {
 	batch, err := s.store.GetED2KShareBatch(ctx, id)
-	return ed2kShareTaskView(batch, true), err
+	return s.taskDetail(ctx, batch), err
 }
 
 // BotTarget 读取提交确认所需的可见设置，未配置暂存目录仍可提交单文件。
@@ -276,7 +278,7 @@ func (s *ED2KShareService) submit(ctx context.Context, input ED2KShareInput, exp
 		if existing.Fingerprint != digest {
 			return ED2KShareTask{}, storage.ErrED2KShareRequestConflict
 		}
-		return ed2kShareTaskView(existing, true), nil
+		return s.taskDetail(ctx, existing), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return ED2KShareTask{}, err
@@ -339,7 +341,7 @@ func (s *ED2KShareService) submit(ctx context.Context, input ED2KShareInput, exp
 	if created {
 		s.notify()
 	}
-	return ed2kShareTaskView(batch, true), err
+	return s.taskDetail(ctx, batch), err
 }
 
 func ed2kShareStagingParent(stagingCID string, items []model.ED2KShareItem) (string, error) {
@@ -432,7 +434,7 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 				if err != nil {
 					return ED2KShareTask{}, err
 				}
-				if relayCanRestart(job) {
+				if job.Status == "cancelled" || relayCanReplaceJob(job) {
 					state.File = ed2kShareFileState{DeliveryPath: "relay", RelayAttempt: state.File.RelayAttempt + 1}
 				} else if job.Status == "attention" {
 					if _, err := s.Relay.Retry(ctx, job.ID); err != nil {
@@ -459,11 +461,20 @@ func (s *ED2KShareService) change(ctx context.Context, id string, revision int64
 	}
 	private.Deadline = time.Time{}
 	batch.NextRunAt, batch.Finished, batch.Message = time.Now().UTC(), false, ""
-	if err := s.saveED2KShareBatch(ctx, &batch, private); err != nil {
+	if publishReady {
+		if err := writeED2KSharePrivate(&batch.Private, private); err != nil {
+			return ED2KShareTask{}, err
+		}
+		batch.UpdatedAt = time.Now().UTC()
+		err = s.resolveShareRelays(ctx, &batch, false)
+	} else {
+		err = s.saveED2KShareBatch(ctx, &batch, private)
+	}
+	if err != nil {
 		return ED2KShareTask{}, err
 	}
 	s.notify()
-	return ed2kShareTaskView(batch, true), nil
+	return s.taskDetail(ctx, batch), nil
 }
 
 func ed2kShareTaskView(batch model.ED2KShareBatch, detail bool) ED2KShareTask {
@@ -479,6 +490,7 @@ func ed2kShareTaskView(batch model.ED2KShareBatch, detail bool) ED2KShareTask {
 			view.ExcludedCount++
 		}
 	}
+	view.CanDelete = batch.Status == "completed" || batch.Status == "attention" || batch.Status == "failed"
 	view.CanRetry = batch.Status == "attention" && batch.Stage != "share-uncertain" && batch.Stage != "cleanup-uncertain" && batch.Stage != "account-changed"
 	view.CanPublishReady = batch.Stage == "prepare" && (batch.Status == "attention" || batch.Status == "preparing") && view.ReadyCount > 0 && view.ReadyCount < view.Total
 	if detail {

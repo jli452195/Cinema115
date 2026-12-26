@@ -231,7 +231,8 @@ onBeforeUnmount(() => lifecycle.abort())
           <p v-if="notice" role="status" class="mt-4 break-words rounded-lg bg-status-success-surface p-3 text-sm leading-6 text-status-success">{{ notice }}</p>
           <div class="mt-4 flex justify-end"><button type="button" :disabled="!canSubmit" class="inline-flex min-h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40" @click="submit"><IconCloudDownload :size="17" aria-hidden="true" />{{ submitting ? '正在提交…' : '提交' }}</button></div>
         </section>
-        <ED2KRelayJobsPanel ref="relayPanel" :token="token" :latest-id="latestRelayJobId" :pending-check-count="pendingCheckCount"
+        <ED2KRelayJobsPanel ref="relayPanel" :token="token" default-source-module="cloud_download" :latest-id="latestRelayJobId" :pending-check-count="pendingCheckCount"
+          @deleted="id => { if (id === latestRelayJobId) latestRelayJobId = undefined }"
           @checked="pendingCheckCount = 0; warning = ''" @restore-focus="linkInput?.focus({ preventScroll: true })" />
         <P115TransferTargetSettings :token="token" endpoint="cloud-download/profiles" :account-id="configuredPrimary?.id || ''" :account-ready="!!configuredPrimary" :directory-list="directoryList" title="磁力/ED2K 转存目录" description="手动提交和网页资源搜索共用。可在 Telegram 配置中分配给 Bot。" empty-text="还没有磁力/ED2K 转存目录" @change="loadMagnetDirectories" />
       </section>

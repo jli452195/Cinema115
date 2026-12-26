@@ -152,7 +152,11 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 			return done()
 		}
 	}
-	if a.TempFileID == "" {
+	if a.AbandonCleanup {
+		if !s.removeAbandonedTask(ctx, j, a, account) {
+			return retry()
+		}
+	} else if a.TempFileID == "" {
 		// 只有明确未受理且本次新建的空目录才能免去文件核验。
 		if a.ResultID != "" || !a.FreshDirectory {
 			return retry()
@@ -164,7 +168,7 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 	} else if !validMaterialHash(a.ExpectedSHA1) {
 		return retry()
 	}
-	if a.TempFileID != "" && !a.TaskRemoved {
+	if !a.AbandonCleanup && a.TempFileID != "" && !a.TaskRemoved {
 		if _, ok, err := s.relayFile(ctx, j, *a, account.Cookie); err != nil || !ok {
 			return retry()
 		}
@@ -190,7 +194,11 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 		return err
 	}
 	// 本地锁不能阻止外部客户端在删除任务期间移动目录或新增文件。
-	if a.TempFileID != "" {
+	if a.AbandonCleanup {
+		if !s.ownsRelayDirectory(ctx, account, *a) {
+			return retry()
+		}
+	} else if a.TempFileID != "" {
 		if _, ok, err := s.relayFile(ctx, j, *a, account.Cookie); err != nil || !ok {
 			return retry()
 		}
@@ -202,6 +210,44 @@ func (s *ED2KRelayService) cleanup(parent context.Context, j *model.ED2KRelayJob
 		return retry()
 	}
 	return done()
+}
+
+func (s *ED2KRelayService) ownsRelayDirectory(ctx context.Context, account P115Account, a model.ED2KRelayAttempt) bool {
+	if !organizeID(a.TempDirCID) || a.TempDirCID == "0" {
+		return false
+	}
+	dir, err := s.drive.ReadDirectory(ctx, a.TempDirCID, account.Cookie)
+	return err == nil && relayDirectory(dir, a)
+}
+
+// 删除接口只有哈希参数。持有资源锁时重新精查，防止迟到的清理误删新目录的任务。
+func (s *ED2KRelayService) removeAbandonedTask(ctx context.Context, j *model.ED2KRelayJob, a *model.ED2KRelayAttempt, account P115Account) bool {
+	if j.Status != "cancelled" || !a.AbandonCleanup || a.ExecutorKind != "pool" || a.ExecutorUID == j.PrimaryUID ||
+		a.ExecutorAccountID != account.ID || a.ExecutorUID != account.UID || !s.ownsRelayDirectory(ctx, account, *a) {
+		return false
+	}
+	if a.TaskRemoved {
+		return true
+	}
+	task, err := s.cloud.InspectED2KTask(ctx, account.Cookie, j.ED2KHash)
+	if err != nil {
+		return false
+	}
+	// 目标目录缺失时必须有相同的非空结果编号，否则不能确认旧任务已经消失。
+	if task.Present && (task.Hash != j.ED2KHash || task.TargetCID == "" && (a.ResultID == "" || task.ResultID != a.ResultID)) {
+		return false
+	}
+	if task.Present && (task.TargetCID == a.TempDirCID || task.TargetCID == "") {
+		if _, ok := s.executor(*a); !ok {
+			return false
+		}
+		if err := s.deleteTasksBatch(ctx, account.Cookie, []string{j.ED2KHash}); err != nil {
+			return false
+		}
+		s.invalidateTaskCache(account.UID)
+	}
+	a.TaskRemoved = true
+	return true
 }
 
 func (s *ED2KRelayService) deleteTasksBatch(ctx context.Context, cookie string, hashes []string) error {
@@ -258,8 +304,12 @@ func (s *ED2KRelayService) planSharedCleanup(ctx context.Context, d *model.ED2KR
 	}
 	heldIDs, heldHashes := make(map[string]bool), make(map[string]bool)
 	attention := false
+	abandon := slices.ContainsFunc(jobs, func(j model.ED2KRelayJob) bool { return j.Attempt.AbandonCleanup })
+	if abandon {
+		d.State = "closing"
+	}
 	for _, j := range jobs {
-		if !holdsRelayDirectory(j, d.ID) {
+		if !holdsRelayDirectory(j, d.ID) && !(abandon && (j.Status == "queued" || j.Status == "running" || j.Status == "attention")) {
 			continue
 		}
 		attention = attention || j.Status == "attention"
@@ -283,6 +333,10 @@ func (s *ED2KRelayService) planSharedCleanup(ctx context.Context, d *model.ED2KR
 		var early []model.ED2KRelayJob
 		for _, j := range jobs {
 			a := j.Attempt
+			if a.AbandonCleanup && !a.TaskRemoved && !heldHashes[j.ED2KHash] {
+				early = append(early, j)
+				continue
+			}
 			if j.Status != "completed" || j.CleanupState != "pending" || len(j.Cleanup) != 0 ||
 				a.ExecutorKind != "pool" || a.ExecutorUID != d.UID || a.TempFileID == "" ||
 				heldIDs[a.TempFileID] || heldIDs[a.ResultID] || heldHashes[j.ED2KHash] {
@@ -411,7 +465,32 @@ func (s *ED2KRelayService) cleanupEarlyEntries(ctx context.Context, d model.ED2K
 	return s.saveRelayBatch(ctx, selected)
 }
 
-// 同组仍有慢任务时只回收已核验的完成项，全部结束后再统一删目录。
+func (s *ED2KRelayService) cleanupAbandonedEntry(ctx context.Context, d model.ED2KRelayDir, j *model.ED2KRelayJob) (bool, error) {
+	a := &j.Attempt
+	account, ok := s.sharedDirExecutor(d)
+	if !ok || a.TempDirGroupID != d.ID || a.TempDirCID != d.DirCID || a.TempDirName != d.DirName ||
+		a.ExecutorUID != d.UID || a.ExecutorAccountID != d.AccountID || a.ExecutorCredentialScope != d.CredentialScope ||
+		a.ExecutorRevision != d.Revision || j.PrimaryUID == d.UID || j.Status != "cancelled" {
+		return false, nil
+	}
+	if a.TaskRemoved {
+		return true, nil
+	}
+	release, err := s.coordinator.Acquire(ctx, d.UID, "ed2k", j.ED2KHash)
+	if err != nil {
+		return false, nil
+	}
+	defer release()
+	if !s.removeAbandonedTask(ctx, j, a, account) {
+		return false, nil
+	}
+	if len(j.Cleanup) == 0 {
+		j.CleanupState, j.CleanupMessage = "pending", "等待共享临时目录统一清理"
+	}
+	return true, s.save(ctx, j)
+}
+
+// 同组仍有慢任务时只回收已核验的完成项和明确放弃的离线记录，全部结束后再统一删目录。
 func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2KRelayDir) error {
 	ctx, cancel := context.WithTimeout(s.cloud.WithRequestGate(s.members.RelayBackground(parent)), 45*time.Second)
 	defer cancel()
@@ -425,7 +504,29 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 		if len(jobs) == 0 {
 			return nil
 		}
-		return s.cleanupEarlyEntries(ctx, *d, jobs)
+		early := jobs[:0]
+		for i := range jobs {
+			if jobs[i].Attempt.AbandonCleanup {
+				j := &jobs[i]
+				removed, err := s.cleanupAbandonedEntry(ctx, *d, j)
+				if err != nil {
+					return err
+				}
+				// 只标记本项，不能让同组在途任务一起进入清理异常。
+				if !removed && len(j.Cleanup) == 0 && j.CleanupState != "attention" {
+					j.CleanupState, j.CleanupMessage = "attention", "离线记录归属未确认，保留共享临时目录"
+					if err := s.saveCleanup(parent, j); err != nil {
+						return err
+					}
+				}
+			} else {
+				early = append(early, jobs[i])
+			}
+		}
+		if len(early) == 0 {
+			return nil
+		}
+		return s.cleanupEarlyEntries(ctx, *d, early)
 	}
 
 	markAttention := func(msg string) error {
@@ -510,7 +611,28 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 		return markAttention("共享临时目录归属已变化，未自动删除")
 	}
 
-	// 核验目录内每一个文件都属于本目录关联任务。
+	// 只有显式放弃且其余任务均已交付，才允许按整个专属目录回收。
+	abandoned, othersDelivered := false, true
+	for i := range jobs {
+		j := &jobs[i]
+		if j.Attempt.AbandonCleanup {
+			removed, err := s.cleanupAbandonedEntry(ctx, *d, j)
+			if err != nil {
+				return err
+			}
+			if !removed {
+				return markAttention("放弃清理未确认，请核对原小号和专属目录")
+			}
+			abandoned = true
+		} else if j.Status != "completed" || j.DeliveredFileID == "" {
+			othersDelivered = false
+		}
+	}
+	if abandoned && othersDelivered {
+		files = nil
+	}
+
+	// 常规清理必须核验目录内每一个文件都属于本目录关联任务。
 	expectedIDs := make(map[string]model.ED2KRelayJob, len(jobs))
 	expectedResultDirs := make(map[string]model.ED2KRelayJob)
 	expectedNames := make(map[string]int64, len(jobs)*2)
@@ -518,7 +640,10 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 	seenHash := make(map[string]struct{}, len(jobs))
 
 	for _, j := range jobs {
-		// 忽略只解除阻塞，不能据此认领未知文件或删除同哈希任务。
+		// 放弃项独立精查过离线记录，历史取消记录不能据此认领未知文件。
+		if j.Attempt.AbandonCleanup {
+			continue
+		}
 		if j.Status == "cancelled" && j.Attempt.TempFileID == "" && j.DeliveredFileID == "" {
 			continue
 		}
@@ -590,6 +715,9 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 	}
 	if _, ok := s.sharedDirExecutor(*d); !ok {
 		return markAttention("删除目录前小号凭据已变化")
+	}
+	if abandoned && !s.ownsRelayDirectory(ctx, account, model.ED2KRelayAttempt{TempDirCID: d.DirCID, TempDirName: d.DirName}) {
+		return markAttention("删除前共享临时目录归属已变化")
 	}
 	if err := s.drive.DeleteDirectory(ctx, d.DirCID, account.Cookie); err != nil {
 		return markAttention("删除共享临时目录未确认，将重新核对")

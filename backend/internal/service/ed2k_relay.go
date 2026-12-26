@@ -409,23 +409,28 @@ func (s *ED2KRelayService) Bind(share *ED2KShareService, strm *ED2KSTRMService, 
 	})
 }
 
+type ED2KRelayBlocker = model.ED2KRelayBlocker
+
 type ED2KRelayJobView struct {
-	ID                  string `json:"id"`
-	SourceModule        string `json:"sourceModule"`
-	Name                string `json:"name"`
-	Size                int64  `json:"size"`
-	PrimaryTargetPath   string `json:"primaryTargetPath"`
-	Status              string `json:"status"`
-	Stage               string `json:"stage"`
-	Message             string `json:"message"`
-	ExecutorKind        string `json:"executorKind"`
-	ExecutorAccountName string `json:"executorAccountName"`
-	Attempts            int    `json:"attempts"`
-	CleanupState        string `json:"cleanupState"`
-	CleanupMessage      string `json:"cleanupMessage"`
-	DeliveredFileID     string `json:"deliveredFileId"`
-	CreatedAt           int64  `json:"createdAt"`
-	UpdatedAt           int64  `json:"updatedAt"`
+	Blocker             *ED2KRelayBlocker `json:"blocker,omitempty"`
+	CanRetryCleanup     bool              `json:"canRetryCleanup,omitempty"`
+	CanDelete           bool              `json:"canDelete"`
+	ID                  string            `json:"id"`
+	SourceModule        string            `json:"sourceModule"`
+	Name                string            `json:"name"`
+	Size                int64             `json:"size"`
+	PrimaryTargetPath   string            `json:"primaryTargetPath"`
+	Status              string            `json:"status"`
+	Stage               string            `json:"stage"`
+	Message             string            `json:"message"`
+	ExecutorKind        string            `json:"executorKind"`
+	ExecutorAccountName string            `json:"executorAccountName"`
+	Attempts            int               `json:"attempts"`
+	CleanupState        string            `json:"cleanupState"`
+	CleanupMessage      string            `json:"cleanupMessage"`
+	DeliveredFileID     string            `json:"deliveredFileId"`
+	CreatedAt           int64             `json:"createdAt"`
+	UpdatedAt           int64             `json:"updatedAt"`
 }
 
 func relayPublic(v string) string {
@@ -435,11 +440,53 @@ func relayPublic(v string) string {
 	return v
 }
 func (s *ED2KRelayService) View(j model.ED2KRelayJob) ED2KRelayJobView {
+	ctx := context.Background()
+	deletable, _ := s.store.DeletableED2KRelayJobs(ctx, []string{j.ID})
+	return s.jobView(ctx, j, deletable[j.ID])
+}
+
+func blocksRelay(old, j model.ED2KRelayJob) bool {
+	return old.Status == "attention" && old.PendingWrite() && old.ID != j.ID && old.ResourceKey == j.ResourceKey &&
+		(old.Attempt.ExecutorKind == "pool" || old.PrimaryAccountID == j.PrimaryAccountID && old.PrimaryTargetCID == j.PrimaryTargetCID)
+}
+
+func (s *ED2KRelayService) Blocker(ctx context.Context, j model.ED2KRelayJob) *ED2KRelayBlocker {
+	if j.Status != "queued" {
+		return nil
+	}
+	jobs, err := s.store.RelayResourceAttention(ctx, j.ResourceKey, j.ID)
+	if err != nil {
+		return nil
+	}
+	for _, v := range jobs {
+		if blocksRelay(v, j) {
+			return s.blockerView(v)
+		}
+	}
+	return nil
+}
+
+func (s *ED2KRelayService) blockerView(j model.ED2KRelayJob) *ED2KRelayBlocker {
+	return &ED2KRelayBlocker{JobID: j.ID, SourceModule: j.SourceModule, Name: relayPublic(j.Name), PrimaryTargetPath: relayPublic(j.PrimaryTargetPath),
+		ExecutorAccountName: s.executorName(j), Message: relayPublic(j.Message), CanDismiss: j.Status == "attention"}
+}
+
+func (s *ED2KRelayService) executorName(j model.ED2KRelayJob) string {
 	var name string
 	if a, err := s.members.accounts.Get(j.Attempt.ExecutorAccountID); err == nil && a.UID == j.Attempt.ExecutorUID && (relayAdmin(a) || relayPrimary(a)) {
 		name = relayPublic(a.Name)
 	}
+	return name
+}
+
+func canRetryRelayCleanup(j model.ED2KRelayJob) bool {
+	return j.Status == "cancelled" && j.HasRelayCleanup()
+}
+
+func (s *ED2KRelayService) jobView(ctx context.Context, j model.ED2KRelayJob, canDelete bool) ED2KRelayJobView {
+	name := s.executorName(j)
 	return ED2KRelayJobView{
+		Blocker: s.Blocker(ctx, j), CanRetryCleanup: canRetryRelayCleanup(j), CanDelete: canDelete,
 		ID: j.ID, SourceModule: j.SourceModule, Name: relayPublic(j.Name), Size: j.Size, PrimaryTargetPath: relayPublic(j.PrimaryTargetPath),
 		Status: j.Status, Stage: j.Stage, Message: relayPublic(j.Message), ExecutorKind: j.Attempt.ExecutorKind, ExecutorAccountName: name, Attempts: j.Attempts,
 		CleanupState: j.CleanupState, CleanupMessage: relayPublic(j.CleanupMessage), DeliveredFileID: j.DeliveredFileID, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt,
@@ -464,9 +511,18 @@ func (s *ED2KRelayService) List(ctx context.Context, source, status string, limi
 	if err != nil {
 		return nil, false, err
 	}
-	out := make([]ED2KRelayJobView, 0, min(len(jobs), limit))
-	for _, j := range jobs[:min(len(jobs), limit)] {
-		out = append(out, s.View(j))
+	page := jobs[:min(len(jobs), limit)]
+	ids := make([]string, len(page))
+	for i := range page {
+		ids[i] = page[i].ID
+	}
+	deletable, err := s.store.DeletableED2KRelayJobs(ctx, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]ED2KRelayJobView, 0, len(page))
+	for _, j := range page {
+		out = append(out, s.jobView(ctx, j, deletable[j.ID]))
 	}
 	return out, len(jobs) > limit, nil
 }
@@ -475,6 +531,11 @@ func (s *ED2KRelayService) List(ctx context.Context, source, status string, limi
 func relayCanRestart(j model.ED2KRelayJob) bool {
 	return j.Status == "failed" && j.Stage == "instant_upload" && j.Attempt.TempDirCID == "" ||
 		j.Status == "attention" && (j.Stage == "instant_check" || j.Stage == "select_account" || j.Stage == "primary_ready" || j.Stage == "relay_ready")
+}
+
+// 异目录冲突后只能在原中转任务内重新选号，父任务换绑会丢失禁止回退主账号的约束。
+func relayCanReplaceJob(j model.ED2KRelayJob) bool {
+	return relayCanRestart(j) && !(j.Status == "attention" && j.Attempt.NoPrimaryFallback)
 }
 
 const missingRelayDirectoryMessage = "缺少原中转目录编号，无法核对提交结果，请人工核对原任务"
@@ -490,8 +551,15 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 		return j, err
 	}
 	switch {
+	case canRetryRelayCleanup(j):
+		if j.CleanupState == "pending" && j.Attempt.AbandonCleanup {
+			s.notify()
+			return j, nil
+		}
+		// 旧版忽略操作只解除了资源锁，显式重试只补排清理，不能重新投递。
+		abandonRelay(&j)
 	case j.CleanupState == "attention" && j.Status != "attention" && j.Status != "failed":
-		if j.TempDirGroupID != "" && len(j.Cleanup) == 0 {
+		if j.TempDirGroupID != "" && len(j.Cleanup) == 0 && !(j.Attempt.AbandonCleanup && !j.Attempt.TaskRemoved) {
 			if err := s.store.ScheduleRelayDirCleanupByID(ctx, j.TempDirGroupID, "等待重新核对清理"); err != nil {
 				return j, err
 			}
@@ -522,11 +590,12 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 		}
 		if relayCanRestart(j) {
 			detachRelayDirectory(&j)
-			j.Stage, j.Attempt = "instant_check", model.ED2KRelayAttempt{}
+			j.Stage, j.Attempt = "instant_check", model.ED2KRelayAttempt{NoPrimaryFallback: j.Attempt.NoPrimaryFallback}
 			j.Status = "queued"
 		} else {
 			// 保留原资源互斥和临时文件排除，重启也不能让新任务抢占。
 			j.Status = "running"
+			j.Attempt.MissingTaskChecks = 0
 			switch j.Stage {
 			case "relay_submit", "relay_wait", "relay_failed":
 				j.Stage = "relay_wait"
@@ -551,7 +620,31 @@ func (s *ED2KRelayService) Retry(ctx context.Context, id string) (model.ED2KRela
 	return s.Get(ctx, id)
 }
 
-// Dismiss 允许管理员显式忽略停滞的待核对任务以解除同资源阻塞，绝不自动删除未核验的网盘文件。
+func (s *ED2KRelayService) Delete(ctx context.Context, id string) error {
+	if err := s.store.DeleteED2KRelayJob(ctx, id); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.exclusions, id)
+	s.mu.Unlock()
+	return nil
+}
+
+// 仅管理员明确放弃的任务允许按专属目录清理，原账号与目录校验仍由清理器执行。
+func abandonRelay(j *model.ED2KRelayJob) {
+	j.Status, j.Message, j.NextRunAt = "cancelled", "已手动放弃中转任务", 0
+	j.Attempt.AbandonRequested = false
+	if j.Attempt.ExecutorKind == "pool" && j.Attempt.TempDirCID != "" && j.CleanupState != "done" {
+		j.Attempt.AbandonCleanup = true
+		queueRelayCleanup(j)
+	}
+	for i := range j.Cleanup {
+		if j.Cleanup[i].ExecutorKind == "pool" && j.Cleanup[i].TempDirCID != "" {
+			j.Cleanup[i].AbandonCleanup = true
+			scheduleRelayCleanup(j)
+		}
+	}
+}
 func (s *ED2KRelayService) Dismiss(ctx context.Context, id string) (model.ED2KRelayJob, error) {
 	j, err := s.Get(ctx, id)
 	if err != nil {
@@ -560,12 +653,8 @@ func (s *ED2KRelayService) Dismiss(ctx context.Context, id string) (model.ED2KRe
 	if j.Status != "attention" {
 		return j, storage.ErrED2KRelayConflict
 	}
-	j.Status = "cancelled"
-	if j.Attempt.TempDirGroupID == "" && j.Attempt.ExecutorKind == "pool" && j.Attempt.TempDirCID != "" &&
-		j.Attempt.TempFileID == "" && j.Attempt.FreshDirectory && j.Attempt.ResultID == "" {
-		queueRelayCleanup(&j)
-	}
-	if err := s.advance(ctx, &j, j.Stage, "已手动忽略待核对任务", 0); err != nil {
+	abandonRelay(&j)
+	if err := s.advance(ctx, &j, j.Stage, j.Message, 0); err != nil {
 		return j, err
 	}
 	return j, nil

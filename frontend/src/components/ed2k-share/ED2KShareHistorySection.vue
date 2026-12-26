@@ -4,6 +4,7 @@ import ED2KShareBatchCard from './ED2KShareBatchCard.vue'
 import type {
   ED2KShareBatchDetail,
   ED2KShareBatchSummary,
+  ED2KShareCleanup,
   ED2KShareTaskBusyAction,
 } from '../../types/ed2kShare'
 
@@ -26,6 +27,7 @@ const emit = defineEmits<{
   (e: 'toggle-expand', taskId: string): void
   (e: 'reload-detail', taskId: string): void
   (e: 'retry', batch: ED2KShareBatchSummary): void
+  (e: 'cleanup', request: ED2KShareCleanup): void
   (e: 'publish-ready', batch: ED2KShareBatchSummary): void
 }>()
 </script>
@@ -73,6 +75,7 @@ const emit = defineEmits<{
         @toggle-expand="emit('toggle-expand', $event)"
         @reload-detail="emit('reload-detail', $event)"
         @retry="emit('retry', $event)"
+        @cleanup="emit('cleanup', $event)"
         @publish-ready="emit('publish-ready', $event)"
       />
     </div>

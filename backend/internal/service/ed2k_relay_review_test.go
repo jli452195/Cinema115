@@ -349,6 +349,7 @@ func TestED2KRelaySafeRetry(t *testing.T) {
 					}
 				}
 				if tc == "目录冲突" {
+					oneRelayPool(t, s)
 					r.tasks["2"] = p115.ED2KTaskObservation{Present: true, Hash: relayHash, TargetCID: "999"}
 				}
 				if tc == "旧检查点" {

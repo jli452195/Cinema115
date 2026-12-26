@@ -271,10 +271,23 @@ func (s *ED2KSTRMService) requestLocked(ctx context.Context, hash string, size i
 	if a.ID != v.AccountID || a.UID != v.UID {
 		return v, generationInputError("主账号已变化，原资源不能自动转移到新账号")
 	}
-	return s.requestResourceLocked(ctx, key, v, a, check)
+	mode := strmManualRestore
+	if check {
+		mode = strmCheckOnly
+	}
+	return s.requestResourceLocked(ctx, key, v, a, mode)
 }
 
-func (s *ED2KSTRMService) requestResourceLocked(ctx context.Context, key string, v model.ED2KSTRMResource, a P115Account, check bool) (model.ED2KSTRMResource, error) {
+type strmRequestMode int
+
+const (
+	strmCheckOnly strmRequestMode = iota
+	strmManualRestore
+	strmPlaybackRestore
+)
+
+func (s *ED2KSTRMService) requestResourceLocked(ctx context.Context, key string, v model.ED2KSTRMResource, a P115Account, mode strmRequestMode) (model.ED2KSTRMResource, error) {
+	check := mode == strmCheckOnly
 	if err := s.reconcileRelayIntent(ctx, &v); err != nil {
 		return v, err
 	}
@@ -288,10 +301,14 @@ func (s *ED2KSTRMService) requestResourceLocked(ctx context.Context, key string,
 			return v, generationInputError("中转服务尚未就绪")
 		}
 		j, err := s.Relay.Get(ctx, v.RelayJobID)
-		if err != nil {
+		// 仅已消费的历史回执可在清理记录后解绑，仍在等回执的资源不能据此重投。
+		deleted := errors.Is(err, storage.ErrNotFound) && v.Status == "ready" && v.Stage != "relay_submit" && v.Stage != "relay_wait"
+		if err != nil && !deleted {
 			return v, err
 		}
-		if relayCanRestart(j) || j.Status == "completed" && v.Stage != "relay_wait" {
+		// 已放弃的回执只在显式恢复失败资源时解绑，播放触发的就绪资源恢复不重投该尝试。
+		abandoned := j.Status == "cancelled" && mode == strmManualRestore
+		if deleted || abandoned || relayCanReplaceJob(j) || j.Status == "completed" && v.Stage != "relay_wait" {
 			v.RelayAttempt++
 			v.RelayJobID, v.Stage = "", "locate"
 		} else if j.Status == "attention" {

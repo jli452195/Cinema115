@@ -252,7 +252,11 @@ func TestED2KRelayInstantCheck(t *testing.T) {
 	s.cache.doc.Entries = []PlaybackCacheEntry{{Key: "k", UID: "3", Status: "ready", File: p115.DrivePlaybackFile{ID: "77", SHA1: relaySHA, PickCode: "donor", Size: 100}}}
 	s.cache.rebuildPlaybackIndexLocked()
 	j := relayJob(t, s, "test")
+	j.Attempt.NoPrimaryFallback = true
 	relayUntil(t, s, &j, "completed")
+	if !j.Attempt.NoPrimaryFallback {
+		t.Fatal("重建秒传尝试丢失禁止回退标记")
+	}
 	if len(r.sent) != 0 || r.posts != 1 || r.creates != 0 || r.targets != 1 || r.light != 0 || r.details != 1 || j.Attempt.ExecutorKind != "instant" {
 		t.Fatal("未短路离线")
 	}

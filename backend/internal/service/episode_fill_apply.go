@@ -190,7 +190,13 @@ func (s *EpisodeFillService) replay(ctx context.Context, r model.EpisodeFillReco
 func (s *EpisodeFillService) resolveBatch(ctx context.Context, r *model.EpisodeFillRecord, i int, dispatch bool) (model.ED2KShareBatch, error) {
 	d := r.Dispatches[i]
 	b := &r.Job.Batches[i]
-	batch, err := s.shares.store.GetED2KShareBatchByRequest(ctx, d.RequestID)
+	var batch model.ED2KShareBatch
+	var err error
+	if b.TaskID != "" {
+		batch, err = s.shares.store.GetED2KShareBatch(ctx, b.TaskID)
+	} else {
+		batch, err = s.shares.store.GetED2KShareBatchByRequest(ctx, d.RequestID)
+	}
 	if errors.Is(err, sql.ErrNoRows) && b.TaskID == "" && dispatch {
 		if e := s.checkFillScope(ctx, r); e != nil {
 			return batch, e
@@ -204,7 +210,7 @@ func (s *EpisodeFillService) resolveBatch(ctx context.Context, r *model.EpisodeF
 	if err != nil {
 		return batch, err
 	}
-	if batch.AccountID != r.Target.AccountID || batch.UID != r.Target.UID || batch.OutputDir != r.Target.OutputDir ||
+	if batch.RequestID != d.RequestID || batch.AccountID != r.Target.AccountID || batch.UID != r.Target.UID || batch.OutputDir != r.Target.OutputDir ||
 		b.TaskID != "" && batch.ID != b.TaskID || len(batch.Items) != len(d.Links) {
 		return batch, storage.ErrED2KShareRequestConflict
 	}

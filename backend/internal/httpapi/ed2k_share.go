@@ -46,6 +46,22 @@ func RegisterED2KShare(admin *gin.RouterGroup, share *service.ED2KShareService) 
 		}
 		c.JSON(http.StatusAccepted, gin.H{"task": task})
 	})
+	group.DELETE("/tasks/:id", func(c *gin.Context) {
+		var revision *int64
+		if raw, ok := c.GetQuery("revision"); ok {
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "任务修订号无效，请刷新后再试"})
+				return
+			}
+			revision = &v
+		}
+		if err := share.Delete(c.Request.Context(), c.Param("id"), revision); err != nil {
+			ed2kShareError(c, err)
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
 	group.GET("/tasks/:id", func(c *gin.Context) {
 		task, err := share.Task(c.Request.Context(), c.Param("id"))
 		if err != nil {
@@ -85,6 +101,8 @@ func ed2kShareError(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "request_conflict"})
 	case errors.Is(err, service.ErrED2KShareNotReady):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "setup_not_ready"})
+	case errors.Is(err, service.ErrED2KShareActive):
+		c.JSON(http.StatusConflict, gin.H{"error": "任务正在执行中，请等待当前步骤结束后再删除", "code": "task_conflict"})
 	case errors.Is(err, service.ErrED2KShareConflict), errors.Is(err, storage.ErrED2KShareRevision):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "task_conflict"})
 	case errors.Is(err, service.ErrGenerationInput):

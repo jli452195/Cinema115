@@ -8,7 +8,7 @@ import TelegramAvatar from '../components/TelegramAvatar.vue'
 import { telegramRelayCache } from '../composables/useTelegramSettingsCache'
 import { telegramRelayRequest } from '../lib/telegram-relay-api'
 import { matchesRelayOwner } from '../utils/telegramRelay'
-import type { TelegramRelayInput, TelegramRelayPeer, TelegramRelayRule, TelegramRelaySettings } from '../types/telegramRelay'
+import type { TelegramRelayInput, TelegramRelayRule } from '../types/telegramRelay'
 
 const props = defineProps<{ token: string }>()
 const cached = telegramRelayCache.get(props.token)

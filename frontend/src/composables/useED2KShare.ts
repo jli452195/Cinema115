@@ -1,6 +1,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
+import { runRelayJobAction } from '../lib/ed2k-relay-api'
+import { matchesDismissibleBlocker } from '../utils/ed2kRelay'
 import {
   createED2KShareTask,
+  deleteED2KShareTask,
   fetchED2KShareState,
   fetchED2KShareTask,
   getED2KShareErrorMessage,
@@ -24,6 +27,7 @@ import {
 import type {
   ED2KShareBatchDetail,
   ED2KShareBatchSummary,
+  ED2KShareCleanup,
   ED2KShareCreateTaskPayload,
   ED2KSharePendingSubmission,
   ED2KShareStateResponse,
@@ -51,7 +55,7 @@ function mergeFirstPageTasks(
   return [...freshTasks, ...tail]
 }
 
-export function useED2KShare(token: Ref<string>, onLogout: () => void) {
+export function useED2KShare(token: Ref<string>, onLogout: () => void, onRelayChange?: () => void) {
   // 页面基础加载与反馈状态
   const loading = ref(true)
   const refreshing = ref(false)
@@ -81,6 +85,9 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
   const detailErrorById = ref<Record<string, string>>({})
   const taskBusyById = ref<Record<string, ED2KShareTaskBusyAction | undefined>>({})
   const publishDialogTask = ref<ED2KShareBatchSummary | null>(null)
+  const cleanupDialog = ref<ED2KShareCleanup>()
+  const cleanupBusy = computed(() => !!cleanupDialog.value && !!taskBusyById.value[cleanupDialog.value.task.id])
+  const lifecycle = new AbortController()
 
   const parsedLinks = computed(() => ed2kLinks(linksText.value))
   const normalizedDraftOutputDir = computed(() => normalizeED2KShareOutputDir(outputDirDraft.value))
@@ -184,11 +191,11 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
 
     try {
       const { task } = await fetchED2KShareTask(token.value, taskId, controller.signal)
-      if (unmounted) return null
+      if (unmounted || controller.signal.aborted) return null
       upsertTaskDetail(task)
       return task
     } catch (err) {
-      if (unmounted || isED2KShareAbortError(err)) return null
+      if (unmounted || controller.signal.aborted || isED2KShareAbortError(err)) return null
       if (isED2KShareUnauthorizedError(err)) {
         onLogout()
       }
@@ -200,9 +207,7 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
     } finally {
       if (detailControllers.get(taskId) === controller) {
         detailControllers.delete(taskId)
-      }
-      if (!unmounted && !options.silent) {
-        detailLoadingById.value = { ...detailLoadingById.value, [taskId]: false }
+        if (detailLoadingById.value[taskId]) detailLoadingById.value[taskId] = false
       }
     }
   }
@@ -254,11 +259,13 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
     }
   }
 
-  async function refresh() {
-    if (refreshing.value || loadingMore.value) return
+  async function refresh(force = false) {
+    if (!force && (refreshing.value || loadingMore.value)) return
+    if (force) listEpoch++
     pollController?.abort()
     listController?.abort()
-    listController = new AbortController()
+    const controller = new AbortController()
+    listController = controller
     refreshing.value = true
     error.value = ''
     const epoch = listEpoch
@@ -278,7 +285,7 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
       if (isED2KShareUnauthorizedError(err)) onLogout()
       error.value = getED2KShareErrorMessage(err, '刷新状态失败')
     } finally {
-      if (!unmounted) refreshing.value = false
+      if (!unmounted && listController === controller) refreshing.value = false
     }
   }
 
@@ -505,6 +512,98 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
     }
   }
 
+  function openCleanupDialog({ task, blocker }: ED2KShareCleanup) {
+    if (taskBusyById.value[task.id] || cleanupDialog.value) return
+    if (blocker ? !blocker.canDismiss || !blocker.jobId : !task.canDelete) return
+    cleanupDialog.value = { task: { ...task }, blocker: blocker && { ...blocker } }
+  }
+
+  function removeTask(id: string) {
+    // 取消删除前发出的读取，避免旧列表或条目详情在操作完成后重新出现。
+    listEpoch++
+    pollController?.abort()
+    listController?.abort()
+    detailControllers.get(id)?.abort()
+    detailControllers.delete(id)
+    tasks.value = tasks.value.filter(item => item.id !== id)
+    delete expandedIds.value[id]
+    delete detailsById.value[id]
+    delete detailLoadingById.value[id]
+    delete detailErrorById.value[id]
+    schedulePoll()
+    if (!tasks.value.length && hasMore.value) void refresh(true)
+  }
+
+  async function confirmCleanup() {
+    if (!cleanupDialog.value || cleanupBusy.value) return
+    const { task, blocker } = cleanupDialog.value
+    const { id, revision } = task
+    const session = token.value
+    taskBusyById.value[id] = blocker ? 'unlock' : 'delete'
+    error.value = ''
+    notice.value = ''
+    let unlocked = false
+    try {
+      if (blocker) {
+        const items = detailsById.value[id]?.items
+        if (!items?.some(item => matchesDismissibleBlocker(blocker, item.blocker, item.relayJobId))) {
+          error.value = '旧阻塞已变化，请核对当前批次明细后再操作。'
+          return
+        }
+        await runRelayJobAction(session, blocker.jobId, blocker.sourceModule, 'dismiss', lifecycle.signal)
+        if (unmounted || token.value !== session) return
+        unlocked = true
+        // 即使后续重试或刷新失败，也不再提供已解除阻塞的操作入口。
+        for (const item of detailsById.value[id]?.items ?? []) {
+          if (item.blocker?.jobId === blocker.jobId) delete item.blocker
+        }
+        onRelayChange?.()
+        // 解锁与重试分别提交，重试仍使用确认时的版本，不自动重放冲突请求。
+        if (task.canRetry) {
+          const { task: updated } = await retryED2KShareTask(session, id, { revision })
+          if (unmounted) return
+          upsertTaskDetail(updated)
+          notice.value = '已解除旧阻塞并安排清理，当前批次已提交重试。'
+        } else {
+          const latest = await refreshTaskDetail(id)
+          notice.value = latest
+            ? '已解除旧阻塞并安排清理，已刷新批次明细。'
+            : '已解除旧阻塞并安排清理，请重新加载批次明细。'
+        }
+      } else {
+        const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(30000)])
+        await deleteED2KShareTask(session, id, revision, signal)
+        if (unmounted) return
+        removeTask(id)
+        notice.value = task.status === 'attention'
+          ? '已放弃并删除本地批次，关联中转阻塞已解除，小号残留已安排清理。'
+          : '已删除本地批次记录，115 分享链接和本地 STRM 文件已保留。'
+        if (task.status === 'attention') onRelayChange?.()
+      }
+    } catch (err) {
+      if (unmounted || isED2KShareAbortError(err)) return
+      if (isED2KShareUnauthorizedError(err)) {
+        onLogout()
+        return
+      }
+      const conflict = isED2KShareConflictError(err)
+      if (conflict) {
+        await refresh(true)
+        // 首屏之外的已折叠批次不会随列表刷新，需另外核对当前版本。
+        if (!unmounted && !expandedIds.value[id] && tasks.value.findIndex(item => item.id === id) >= ED2K_SHARE_PAGE_SIZE) {
+          await refreshTaskDetail(id)
+        }
+      } else if (unlocked) {
+        await refreshTaskDetail(id)
+      }
+      const prefix = unlocked ? '旧阻塞已解除，批次重试失败。' : blocker ? '解除旧阻塞失败。' : '未能删除批次。'
+      error.value = prefix + getED2KShareErrorMessage(err) + (conflict ? ' 请核对最新列表。' : '')
+    } finally {
+      delete taskBusyById.value[id]
+      cleanupDialog.value = undefined
+    }
+  }
+
   function openPublishReadyDialog(task: ED2KShareBatchSummary) {
     if (!task.canPublishReady || taskBusyById.value[task.id]) return
     publishDialogTask.value = { ...task }
@@ -561,6 +660,7 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
 
   onBeforeUnmount(() => {
     unmounted = true
+    lifecycle.abort()
     clearPollTimer()
     pollController?.abort()
     listController?.abort()
@@ -596,6 +696,10 @@ export function useED2KShare(token: Ref<string>, onLogout: () => void) {
     detailLoadingById,
     detailErrorById,
     taskBusyById,
+    cleanupDialog,
+    cleanupBusy,
+    openCleanupDialog,
+    confirmCleanup,
     publishDialogTask,
     loadInitial,
     refresh,

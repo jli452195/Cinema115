@@ -197,6 +197,9 @@ func TestED2KRelaySameTargetAttentionBlocksAndDismissUnblocks(t *testing.T) {
 		t.Fatalf("同目标 attention 应明确提示阻塞来源：%+v", newJob)
 	}
 
+	if blocker := s.View(newJob).Blocker; blocker == nil || blocker.JobID != oldJob.ID || !blocker.CanDismiss || blocker.PrimaryTargetPath != oldJob.PrimaryTargetPath {
+		t.Fatal("阻塞源缺失", blocker)
+	}
 	dismissed, err := s.Dismiss(ctx, oldJob.ID)
 	if err != nil || dismissed.Status != "cancelled" {
 		t.Fatalf("Dismiss 应将 attention 置为 cancelled：%+v %v", dismissed, err)
@@ -299,10 +302,12 @@ func TestED2KRelaySharedDirRefusesCleanupWithAttentionOrExternalFile(t *testing.
 		t.Fatalf("存在未决 attention 任务时不得删除共享目录：deleted=%d dir=%+v", b.deleted, d)
 	}
 
-	// 忽略 j2 后，再向共享目录注入一个未知外部文件 -> 清理必须拒绝删除并计入小号池清理异常。
-	if _, err := s.Dismiss(ctx, j2.ID); err != nil {
+	// 正常交付后出现未知文件，后台清理仍须拒绝整目录删除。
+	j2, err = s.Retry(ctx, j2.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	relayUntil(t, s, &j2, "completed")
 	b.files[d.DirCID] = append(b.files[d.DirCID], p115.ShareFile{ID: "777", Name: "stranger.mkv", Size: 999})
 	d, _ = s.store.GetED2KRelayDir(ctx, j1.TempDirGroupID)
 	if err := s.cleanupSharedDir(ctx, &d); err != nil {
@@ -513,6 +518,12 @@ func TestED2KRelaySharedDirCleanupGuards(t *testing.T) {
 			}
 			if err := s.cleanupSharedDir(ctx, &d); err != nil {
 				t.Fatal(err)
+			}
+			if tc == "忽略未确认任务" {
+				if b.batchDel != 1 || b.deleted != 1 || d.State != "closed" || s.Excluded("2", "", d.DirCID) {
+					t.Fatal("放弃后未回收任务与目录", d)
+				}
+				return
 			}
 			if b.batchDel != 0 || b.deleted != 0 || d.State == "closed" || !s.Excluded("2", "", d.DirCID) {
 				t.Fatal("清理了未确认的目录或任务", d)
@@ -823,9 +834,9 @@ func TestED2KRelayEarlyCleanupIsolated(t *testing.T) {
 	if err != nil || len(due) != 1 {
 		t.Fatal("取消任务后目录未唤醒", err, due)
 	}
-	// 忽略后未核验的剩余文件仍阻止整目录删除。
-	if err := s.cleanupSharedDir(ctx, &due[0]); err != nil || due[0].CleanupState != "attention" || b.deleted != 0 {
-		t.Fatal("目录异常未隔离", err, due)
+	// 其余项已交付并提前清理，显式放弃慢任务后可回收目录。
+	if err := s.cleanupSharedDir(ctx, &due[0]); err != nil || due[0].CleanupState != "done" || b.deleted != 1 {
+		t.Fatal("放弃后未完成整目录清理", err, due)
 	}
 	if got, err := s.Get(ctx, jobs[0].ID); err != nil || got.Status != "completed" || got.CleanupState != "done" || got.CleanupMessage != "临时文件已提前清理" {
 		t.Fatal("目录异常覆盖了已清理任务", got, err)

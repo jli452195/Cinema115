@@ -29,7 +29,7 @@ func episodeFillError(c *gin.Context, err error) {
 	if errors.As(err, &input) {
 		status := http.StatusBadRequest
 		switch input.Code {
-		case "plan_expired", "config_changed", "missing_changed", "numbering_changed", "already_in_flight", "request_conflict":
+		case "plan_expired", "config_changed", "missing_changed", "numbering_changed", "already_in_flight", "request_conflict", "job_active":
 			status = http.StatusConflict
 		case "setup_not_ready", "empty_selection":
 			status = http.StatusUnprocessableEntity
@@ -120,6 +120,14 @@ func RegisterEpisodeFill(admin *gin.RouterGroup, s *service.EpisodeFillService) 
 			return
 		}
 		c.JSON(200, gin.H{"jobs": jobs})
+	})
+	g.POST("/episode-fill/jobs/:id/dismiss", func(c *gin.Context) {
+		job, err := s.Dismiss(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			episodeFillError(c, err)
+			return
+		}
+		c.JSON(200, gin.H{"job": job})
 	})
 	g.GET("/episode-fill/jobs/:id", func(c *gin.Context) {
 		job, err := s.Get(c.Request.Context(), c.Param("id"))

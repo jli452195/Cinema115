@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import {
   applyEpisodeFill,
+  dismissEpisodeFillJob,
   fetchEpisodeFillJob,
   fetchTVEpisodeFillJobs,
   getEpisodeFillErrorCode,
@@ -76,6 +77,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
   const pendingApply = shallowRef<EpisodeFillApplyRequest>()
   const activeJob = shallowRef<EpisodeFillJob>()
   const jobDismissed = ref(false)
+  const dismissingJob = ref(false)
   const loadingJobs = ref(false)
 
   let planRevision = 0
@@ -106,7 +108,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     if (!selectedEpisodes.value.length) return false
     return selectedEpisodes.value.every(item => item.transferSupported !== false)
   })
-  const visibleJob = computed(() => (jobDismissed.value ? undefined : activeJob.value))
+  const visibleJob = computed(() => (jobDismissed.value || activeJob.value?.dismissed ? undefined : activeJob.value))
 
   function buildPlanPayload(searchIncomplete: boolean, autoProbe = false): EpisodeFillPlanRequest {
     if (source === 'share115') {
@@ -176,7 +178,8 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
         signal: options.signal,
       })
       if (options.signal.aborted) return
-      const matching = jobs.filter(job => (job.source || 'ed2k') === source)
+      if (activeJob.value) return
+      const matching = jobs.filter(job => !job.dismissed && (job.source || 'ed2k') === source)
       const running = matching.find(job => isEpisodeFillJobActive(job))
       const latest = running || matching[0]
       if (latest && (running || latest.status === 'attention' || latest.status === 'partial')) {
@@ -354,6 +357,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
       const { job } = await applyEpisodeFill(options.token, options.tmdbId!, payload, signal)
       if (options.signal.aborted) return
       pendingApply.value = undefined
+      stopPolling()
       activeJob.value = job
       jobDismissed.value = false
       previewOpen.value = false
@@ -449,12 +453,33 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     void executeApply(pendingApply.value, true)
   }
 
-  function dismissJob() {
-    jobDismissed.value = true
+  async function dismissJob() {
+    const current = visibleJob.value
+    if (!current || dismissingJob.value || options.signal.aborted) return
+    if (isEpisodeFillJobActive(current)) {
+      jobDismissed.value = true
+      return
+    }
+    dismissingJob.value = true
+    stopPolling()
+    try {
+      const signal = AbortSignal.any([options.signal, AbortSignal.timeout(15000)])
+      const { job } = await dismissEpisodeFillJob(options.token, current.id, signal)
+      if (options.signal.aborted || activeJob.value?.id !== current.id) return
+      if (job?.id !== current.id) throw new Error('关闭回执与原任务不符')
+      activeJob.value = job
+      jobDismissed.value = true
+    } catch (error) {
+      if (options.signal.aborted || isEpisodeFillAbortError(error)) return
+      if (getEpisodeFillErrorStatus(error) === 401) clearPortalSession(options.token)
+      toast.error(getEpisodeFillErrorMessage(error), { title: '关闭补缺提示失败' })
+    } finally {
+      dismissingJob.value = false
+    }
   }
 
   function refreshActiveJob() {
-    if (activeJob.value?.id) void pollJob(activeJob.value.id)
+    if (!dismissingJob.value && activeJob.value?.id) void pollJob(activeJob.value.id)
   }
 
   onBeforeUnmount(() => {
@@ -486,6 +511,7 @@ export function useEpisodeFill(options: UseEpisodeFillOptions) {
     pendingApply,
     activeJob,
     visibleJob,
+    dismissingJob,
     loadRecentJobs,
     openPreview,
     refreshPlan,
