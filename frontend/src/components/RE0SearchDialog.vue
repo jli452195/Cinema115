@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import BottomSheetDialog from './BottomSheetDialog.vue'
-import BottomSheetExpandButton from './BottomSheetExpandButton.vue'
 import SelectMenu from './SelectMenu.vue'
 import SegmentedControl from './SegmentedControl.vue'
 import ShareTransferDirectory from './ShareTransferDirectory.vue'
-import { IconChevronDown, IconCopy, IconDownload, IconPlayerPlay, IconLink } from '@tabler/icons-vue'
+import { IconCheck, IconCopy, IconDownload, IconFolder, IconLink, IconLoader2, IconLock, IconLockOpen, IconPlayerPlay, IconRefresh, IconSearch, IconX } from '@tabler/icons-vue'
 import { useTgtoDriveResources, type DriveAction } from '../composables/useTgtoDriveResources'
 import type { RE0Provider } from '../types/tgtoDrive'
 import { useToast } from '../composables/useToast'
@@ -29,9 +28,9 @@ const isDrive = computed(() => provider.value === 'TgtoDrive')
 const drive = useTgtoDriveResources(props.token, props, lifecycle.signal)
 const { result: driveResult, transfer: driveTransfer, transferStatuses, strm } = drive
 const { statuses: strmStatuses, pending: strmPending } = strm
-const transferTones = { pending: 're0-info', success: 're0-success', failed: 're0-error', uncertain: 're0-warning' }
 const current = computed(() => isDrive.value ? driveResult.value : result.value)
 const confirmation = ref<{ slug: string; action: DriveAction }>()
+const activeDrive = ref<{ slug: string; action: DriveAction }>()
 const purposes = { copy: '仅复制链接', transfer: '转存到 115', share: '生成 STRM' }
 let searching: AbortController | undefined
 const error = ref('')
@@ -61,11 +60,31 @@ const needsSelection = computed(() => !!options.value && (options.value.modes.le
 function name(item: RE0Resource) { return item.remark || item.name || item.title || '未命名资源' }
 function points(item: RE0Resource) { return item.is_unlocked ? '已解锁' : item.unlock_points == null ? '积分未知' : item.unlock_points > 0 ? `${item.unlock_points} 积分` : '免费' }
 function subtitles(item: RE0Resource) { return [...(item.subtitle_language || []), ...(item.subtitle_type || [])].join(' / ') }
+function confirmSummary(item: RE0Resource, action: DriveAction) {
+  const target = action === 'transfer' && driveTransfer.target.value?.targetPath
+    ? `转存到 ${driveTransfer.target.value.targetPath}`
+    : purposes[action]
+  if (drive.unknownPrice(item)) return `所需 RE0 积分未知 · ${target}`
+  return `预计消耗 ${item.unlock_points} RE0 积分 · ${target}`
+}
+function copyActionLabel(item: RE0Resource) {
+  if (activeDrive.value?.slug === item.slug && activeDrive.value.action === 'copy') return '获取中…'
+  return drive.link(item) ? '复制 115 链接' : '获取 115 链接'
+}
 async function revealSelectionPanel() {
   await nextTick()
   const panel = dialog.value?.querySelector<HTMLElement>('.re0-selection')
   panel?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
   panel?.querySelector<HTMLElement>('[role="combobox"], input, button')?.focus({ preventScroll: true })
+}
+async function focusConfirmButton(slug: string) {
+  await nextTick()
+  const resource = Array.from(dialog.value?.querySelectorAll<HTMLElement>('[data-resource-slug]') || []).find(element => element.dataset.resourceSlug === slug)
+  resource?.querySelector<HTMLButtonElement>('[data-re0-confirm]')?.focus({ preventScroll: true })
+}
+function cancelConfirm(slug: string, action: DriveAction) {
+  confirmation.value = undefined
+  void focusResourceAction(slug, action)
 }
 async function focusResourceAction(slug: string, action: DriveAction) {
   await nextTick()
@@ -94,26 +113,37 @@ function label(item: RE0Resource) {
 async function driveAction(item: RE0Resource, action: DriveAction, confirmPaid = false) {
   if (phase.value || !isDrive.value) return
   if (confirmPaid && (confirmation.value?.slug !== item.slug || confirmation.value.action !== action)) return
-  error.value = ''; errorSlug.value = item.slug
+  error.value = ''; errorSlug.value = ''
   if ((drive.requiresPoints(item) || drive.unknownPrice(item)) && !confirmPaid) {
     confirmation.value = { slug: item.slug, action }
-    await revealSelectionPanel()
+    await focusConfirmButton(item.slug)
     return
   }
   confirmation.value = undefined
   phase.value = 'drive'
+  activeDrive.value = { slug: item.slug, action }
   try { await drive.execute(item, action, confirmPaid) }
-  catch (reason) { if (!lifecycle.signal.aborted) error.value = reason instanceof Error ? reason.message : '获取分享链接失败' }
-  finally { phase.value = ''; void focusResourceAction(item.slug, action) }
+  catch (reason) {
+    if (!lifecycle.signal.aborted) {
+      toast.error(reason instanceof Error ? reason.message : '获取分享链接失败', { title: '操作失败', key: 're0-drive-err:' + item.slug })
+    }
+  }
+  finally { phase.value = ''; activeDrive.value = undefined; void focusResourceAction(item.slug, action) }
 }
 function changeProvider(next: RE0Provider) {
   if (provider.value === next || (phase.value && !searching)) return
   searching?.abort()
+  searching = undefined
   phase.value = ''
+  confirmation.value = undefined
+  error.value = ''
+  errorSlug.value = ''
+  refreshNotice.value = ''
   provider.value = next
   try { localStorage.setItem(providerKey, next) } catch { /* 仅保留本次选择。 */ }
   query.value = ''
-  void search()
+  // 当前弹窗内已加载过的来源直接复用结果，避免切换来源时重复请求导致闪烁。
+  if (!current.value) void search()
 }
 async function search(refresh = false) {
   if (phase.value) return
@@ -255,135 +285,135 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <BottomSheetDialog ref="sheetDialog" :style="themeColors" aria-labelledby="re0-title" aria-describedby="re0-work-title" class="re0-dialog media-search-dialog" :close-disabled="writing" @close="emit('close')" v-slot="{ close, expanded, toggleExpanded }">
+    <BottomSheetDialog ref="sheetDialog" :style="themeColors" aria-labelledby="re0-title" aria-describedby="re0-work-title" class="re0-dialog media-search-dialog" :close-disabled="writing" @close="emit('close')" v-slot="{ close }">
       <div class="re0-layout">
         <header class="re0-header" data-sheet-drag>
-          <div class="re0-brand"><img :src="re0Logo" alt="" width="40" height="40" /></div>
+          <div class="re0-brand"><img :src="re0Logo" alt="" width="34" height="34" /></div>
           <div class="re0-heading">
             <h2 id="re0-title">RE0 资源搜索</h2>
             <p id="re0-work-title" :title="title">{{ title }}</p>
           </div>
-          <BottomSheetExpandButton :expanded="expanded" @click="toggleExpanded" />
+          <button type="button" aria-label="刷新搜索" title="刷新搜索" :disabled="!!phase" class="re0-refresh-button" @click="search(true)">
+            <IconRefresh :size="18" stroke="1.8" aria-hidden="true" :class="{ 're0-spinning': phase === 'search' }" />
+            <span class="re0-refresh-label">刷新搜索</span>
+          </button>
           <button autofocus type="button" aria-label="关闭 RE0 搜索" :disabled="writing" class="re0-icon-button" @click="close()">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg>
+            <IconX :size="18" stroke="1.8" aria-hidden="true" />
           </button>
         </header>
 
-        <div class="re0-providers">
-          <SegmentedControl v-if="providers.length > 1" label="RE0 资源来源" density="compact" :model-value="provider"
-            :options="[{ value: 'TgtoDrive', label: 'TgtoDrive' }, { value: 'NanShare', label: 'NanShare' }]"
-            :disabled="!!phase && phase !== 'search'" @update:model-value="changeProvider" />
-          <span v-else class="re0-badge re0-info">{{ provider }}</span>
-          <span v-if="isDrive && driveResult?.re0Points != null" class="tabular-nums">RE0 积分 {{ driveResult.re0Points }}（搜索时）</span>
-        </div>
-        <div class="re0-toolbar">
-          <label class="re0-search-field">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></svg>
-            <span class="sr-only">筛选当前结果</span>
-            <input v-model="query" type="search" placeholder="筛选版本、清晰度或发布者" :disabled="!current?.items.length || !!phase" @input="confirmation = undefined" />
-          </label>
-          <div class="re0-tools">
-            <button type="button" :disabled="!!phase" class="re0-tool-button" @click="search(true)">
-              <svg aria-hidden="true" :class="{ 're0-spinning': phase === 'search' }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7v5h-5M4 17v-5h5M6.2 6.2A8 8 0 0 1 20 12M4 12a8 8 0 0 0 13.8 5.8" /></svg>
-              刷新搜索
-            </button>
-            <RouterLink v-if="!writing" to="/nanshare" class="re0-tool-button" @click="close()">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 17h16" /><circle cx="9" cy="7" r="3" fill="var(--re0-container)" /><circle cx="15" cy="17" r="3" fill="var(--re0-container)" /></svg>
-              登录配置
-            </RouterLink>
-            <button v-else type="button" disabled class="re0-tool-button">登录配置</button>
-          </div>
-        </div>
-
         <div class="re0-body" data-auto-scrollbar :aria-busy="phase === 'search'">
-          <div class="re0-results-heading">
-            <h3>115 资源</h3>
-            <span v-if="current" role="status">{{ query.trim() ? '显示 ' + filtered.length + ' / ' + current.items.length + ' 个版本' : current.items.length + ' 个版本' }}</span>
+          <div class="re0-controls">
+            <div class="re0-tabs">
+              <SegmentedControl v-if="providers.length > 1" label="RE0 资源来源" appearance="underline" density="compact" :model-value="provider"
+                :options="[{ value: 'TgtoDrive', label: 'TgtoDrive' }, { value: 'NanShare', label: 'NanShare' }]"
+                :disabled="!!phase && phase !== 'search'" @update:model-value="changeProvider" />
+              <span v-else class="re0-badge re0-info">{{ provider }}</span>
+              <span v-if="isDrive && driveResult?.re0Points != null" class="re0-points-pill tabular-nums" title="搜索时积分快照">RE0 积分 {{ driveResult.re0Points }}</span>
+            </div>
+            <label class="re0-search-field">
+              <IconSearch :size="16" stroke="1.8" aria-hidden="true" />
+              <span class="sr-only">筛选当前结果</span>
+              <input v-model="query" type="search" placeholder="筛选版本、清晰度或发布者" :disabled="!current?.items.length || writing" @input="confirmation = undefined" />
+            </label>
           </div>
-          <ShareTransferDirectory v-if="isDrive && current?.items.length" :transfer="driveTransfer" class="mb-3" :inert="writing" @settings="close()" />
+          <div class="re0-results-heading">
+            <div class="re0-results-summary">
+              <h3>115 资源</h3>
+              <span v-if="phase === 'search'" role="status">{{ current ? '正在刷新…' : '正在搜索…' }}</span>
+              <span v-else-if="current" role="status">{{ query.trim() ? '显示 ' + filtered.length + ' / ' + current.items.length + ' 个版本' : current.items.length + ' 个版本' }}</span>
+            </div>
+            <ShareTransferDirectory v-if="isDrive && current?.items.length" :transfer="driveTransfer" class="re0-results-directory" :inert="writing" @settings="close()" />
+          </div>
           <p v-if="error && !filtered.some(item => item.slug === errorSlug)" role="alert" class="re0-notice re0-error">{{ error }}</p>
           <p v-if="refreshNotice" role="status" class="re0-notice re0-warning">{{ refreshNotice }}</p>
-          <p v-if="phase === 'search'" role="status" class="re0-notice re0-info">{{ current ? '正在刷新 RE0 资源…' : '正在搜索 RE0 资源…' }}</p>
           <div v-if="phase === 'search' && !current" aria-hidden="true" class="re0-skeleton">
             <div v-for="index in 2" :key="index"><span /><span /><span /></div>
           </div>
           <div v-if="current && !current.items.length && phase !== 'search'" role="status" class="re0-empty">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" /><path d="M9 13h6" /></svg>
+            <IconFolder :size="32" stroke="1.5" aria-hidden="true" />
             <p>RE0 暂未收录该影视的 115 资源</p>
             <span>可以稍后刷新搜索</span>
           </div>
           <div v-else-if="current?.items.length && !filtered.length" role="status" class="re0-empty">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4M8 10.5h5" /></svg>
+            <IconSearch :size="32" stroke="1.5" aria-hidden="true" />
             <p>没有符合筛选条件的资源</p>
             <button type="button" class="re0-text-button" @click="clearQuery">清除筛选</button>
           </div>
 
-          <ul v-if="filtered.length" :key="provider" aria-label="RE0 资源列表" class="re0-resource-list">
-            <li v-for="item in filtered" :key="item.slug" :data-resource-slug="item.slug" tabindex="-1" class="re0-resource" :class="{ 're0-resource-active': selected?.slug === item.slug || transferSelected?.slug === item.slug || confirmation?.slug === item.slug }">
+          <ul v-if="filtered.length" aria-label="RE0 资源列表" class="re0-resource-list">
+            <li v-for="item in filtered" :key="provider + ':' + item.slug" :data-resource-slug="item.slug" tabindex="-1" class="re0-resource" :class="{ 're0-resource-active': selected?.slug === item.slug || transferSelected?.slug === item.slug || confirmation?.slug === item.slug }">
               <div class="re0-resource-main">
                 <div class="re0-resource-info">
                   <div class="re0-version-heading">
                     <h3>{{ name(item) }}</h3>
                     <span data-unlock-status class="re0-badge" :class="item.is_unlocked ? 're0-info' : item.unlock_points === 0 ? 're0-success' : 're0-warning'">
-                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2" /><path v-if="item.is_unlocked || item.unlock_points === 0" d="M8 10V6a4 4 0 0 1 8 0" /><path v-else d="M8 10V6a4 4 0 0 1 8 0v4" /><path v-if="item.is_unlocked" d="m9 15 2 2 4-4" /><path v-else d="M12 14v3" /></svg>
+                      <IconCheck v-if="item.is_unlocked" :size="13" stroke="2.2" aria-hidden="true" />
+                      <IconLockOpen v-else-if="item.unlock_points === 0" :size="13" stroke="1.9" aria-hidden="true" />
+                      <IconLock v-else :size="13" stroke="1.9" aria-hidden="true" />
                       {{ points(item) }}
                     </span>
                     <span v-if="item.is_official" class="re0-badge re0-info">官组</span>
                     <span v-if="item.validate_status === 'invalid'" class="re0-badge re0-error">链接可能失效</span>
                   </div>
-                  <dl class="re0-metrics">
+                  <dl v-if="item.video_resolution?.length || item.share_size || item.resource_sources?.length || subtitles(item)" class="re0-metrics">
                     <div v-if="item.video_resolution?.length"><dt>清晰度</dt><dd>{{ item.video_resolution.join(' / ') }}</dd></div>
-                    <div v-if="item.share_size"><dt>大小</dt><dd>{{ item.share_size }}</dd></div>
+                    <div v-if="item.share_size"><dt>大小</dt><dd class="tabular-nums">{{ item.share_size }}</dd></div>
                     <div v-if="item.resource_sources?.length"><dt>来源</dt><dd>{{ item.resource_sources.join(' / ') }}</dd></div>
                     <div v-if="subtitles(item)"><dt>字幕</dt><dd>{{ subtitles(item) }}</dd></div>
                   </dl>
                   <div v-if="item.publisher || item.publish_time || item.unlocked_users_count" class="re0-resource-meta">
                     <span v-if="item.publisher">发布者 {{ item.publisher }}</span>
-                    <time v-if="item.publish_time">{{ item.publish_time }}</time>
-                    <span v-if="item.unlocked_users_count">{{ item.unlocked_users_count }} 人解锁</span>
+                    <time v-if="item.publish_time" class="tabular-nums">{{ item.publish_time }}</time>
+                    <span v-if="item.unlocked_users_count" class="tabular-nums">{{ item.unlocked_users_count }} 人解锁</span>
                   </div>
                 </div>
-                <div v-if="isDrive" class="re0-actions drive-actions">
-                  <button type="button" data-re0-action="copy" class="re0-button re0-outlined-button" :disabled="!!phase" @click="driveAction(item, 'copy')">
-                    <IconCopy v-if="drive.link(item)" aria-hidden="true" /><IconLink v-else aria-hidden="true" />
-                    {{ drive.link(item) ? '复制 115 链接' : '获取 115 链接' }}
+                <div v-if="isDrive && confirmation?.slug === item.slug" class="re0-confirm-box" role="group" aria-label="确认解锁">
+                  <span class="re0-confirm-hint" role="status">{{ confirmSummary(item, confirmation.action) }}</span>
+                  <div class="re0-actions re0-confirm-actions">
+                    <button type="button" data-re0-confirm class="re0-button re0-confirm-button" :disabled="!!phase" @click="driveAction(item, confirmation.action, true)">确认解锁</button>
+                    <button type="button" class="re0-button re0-outlined-button" :disabled="!!phase" @click="cancelConfirm(item.slug, confirmation.action)">取消</button>
+                  </div>
+                </div>
+                <div v-else-if="isDrive" class="re0-actions drive-actions">
+                  <button type="button" data-re0-action="copy" class="re0-button re0-outlined-button re0-icon-action"
+                    :aria-label="copyActionLabel(item)" :title="copyActionLabel(item)" :disabled="!!phase" @click="driveAction(item, 'copy')">
+                    <IconLoader2 v-if="activeDrive?.slug === item.slug && activeDrive.action === 'copy'" aria-hidden="true" class="re0-spinning" />
+                    <IconCopy v-else-if="drive.link(item)" aria-hidden="true" />
+                    <IconLink v-else aria-hidden="true" />
                   </button>
-                  <button type="button" data-re0-action="transfer" class="re0-button re0-primary-button" :disabled="!!phase || !drive.canTransfer(item)" @click="driveAction(item, 'transfer')">
-                    <IconDownload aria-hidden="true" />{{ drive.transferLabel(item) }}
+                  <button type="button" data-re0-action="transfer" class="re0-button"
+                    :class="transferStatuses[item.slug]?.state === 'success' ? 're0-done-button' : drive.canTransfer(item) ? 're0-primary-button' : 're0-outlined-button'"
+                    :disabled="!!phase || !drive.canTransfer(item)" @click="driveAction(item, 'transfer')">
+                    <IconLoader2 v-if="transferStatuses[item.slug]?.state === 'pending' || (activeDrive?.slug === item.slug && activeDrive.action === 'transfer')" aria-hidden="true" class="re0-spinning" />
+                    <IconCheck v-else-if="transferStatuses[item.slug]?.state === 'success'" aria-hidden="true" />
+                    <IconDownload v-else aria-hidden="true" />
+                    {{ drive.transferLabel(item) }}
                   </button>
-                  <button type="button" data-re0-action="share" class="re0-button re0-outlined-button" :disabled="!!phase || strmPending[item.slug] || strmStatuses[item.slug]?.success" @click="driveAction(item, 'share')">
-                    <IconPlayerPlay aria-hidden="true" />{{ strmPending[item.slug] ? '生成中…' : strmStatuses[item.slug]?.success ? '已生成 STRM' : '生成 STRM' }}
+                  <button type="button" data-re0-action="share" class="re0-button"
+                    :class="strmStatuses[item.slug]?.success ? 're0-done-button' : !drive.canTransfer(item) ? 're0-primary-button' : 're0-outlined-button'"
+                    :disabled="!!phase || strmPending[item.slug] || strmStatuses[item.slug]?.success" @click="driveAction(item, 'share')">
+                    <IconLoader2 v-if="strmPending[item.slug] || (activeDrive?.slug === item.slug && activeDrive.action === 'share')" aria-hidden="true" class="re0-spinning" />
+                    <IconCheck v-else-if="strmStatuses[item.slug]?.success" aria-hidden="true" />
+                    <IconPlayerPlay v-else aria-hidden="true" />
+                    {{ strmPending[item.slug] || (activeDrive?.slug === item.slug && activeDrive.action === 'share') ? '生成中…' : strmStatuses[item.slug]?.success ? '已生成 STRM' : '生成 STRM' }}
                   </button>
                 </div>
                 <div v-else class="re0-actions">
-                  <button type="button" data-re0-action="transfer" :disabled="transferBlocked(item)" class="re0-button re0-primary-button" @click="prepareTransfer(item)">
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" /><path d="M12 10v6m-3-3 3 3 3-3" /></svg>
+                  <button type="button" data-re0-action="transfer" :disabled="transferBlocked(item)" class="re0-button"
+                    :class="['accepted', 'already_saved'].includes(result?.transfers?.[item.slug]?.state || '') ? 're0-done-button' : 're0-primary-button'"
+                    @click="prepareTransfer(item)">
+                    <IconCheck v-if="['accepted', 'already_saved'].includes(result?.transfers?.[item.slug]?.state || '')" aria-hidden="true" />
+                    <IconDownload v-else aria-hidden="true" />
                     {{ transferLabel(item) }}
                   </button>
                   <button type="button" data-re0-action="share" :disabled="!!phase || result?.submissions[item.slug]?.state === 'submitting'" class="re0-button re0-outlined-button" @click="prepare(item)">
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h6" /><path d="m10 12 5 3-5 3Z" /></svg>
+                    <IconPlayerPlay aria-hidden="true" />
                     {{ label(item) }}
                   </button>
                 </div>
               </div>
-              <p v-if="error && errorSlug === item.slug" role="alert" class="re0-notice re0-error">{{ error }}</p>
-              <template v-if="isDrive">
-                <p v-if="phase === 'drive' && errorSlug === item.slug" role="status" class="re0-notice re0-info">正在处理，请稍候…</p>
-                <section v-if="confirmation?.slug === item.slug" class="re0-selection" aria-label="确认解锁">
-                  <h4>{{ drive.unknownPrice(item) ? '所需 RE0 积分未知，仍要继续解锁？' : `预计消耗 ${item.unlock_points} RE0 积分` }}</h4>
-                  <p>本次用途：{{ purposes[confirmation.action] }}{{ confirmation.action === 'transfer' ? '，目标目录：' + driveTransfer.target.value?.targetPath : '' }}</p>
-                  <div class="re0-form-actions">
-                    <button type="button" class="re0-button re0-primary-button" @click="driveAction(item, confirmation.action, true)">确认解锁</button>
-                    <button type="button" class="re0-text-button" @click="focusResourceAction(item.slug, confirmation.action); confirmation = undefined">取消</button>
-                  </div>
-                </section>
-                <details v-if="drive.link(item)" class="drive-link">
-                  <summary><IconChevronDown :size="16" aria-hidden="true" />查看 115 分享链接</summary>
-                  <span class="select-all">{{ drive.link(item) }}</span>
-                </details>
-                <p v-if="transferStatuses[item.slug]" role="status" class="re0-notice" :class="transferTones[transferStatuses[item.slug]!.state]">{{ transferStatuses[item.slug]?.message }}</p>
-                <p v-if="strmStatuses[item.slug]" role="status" class="re0-notice" :class="strmPending[item.slug] ? 're0-info' : strmStatuses[item.slug]?.success ? 're0-success' : 're0-error'">{{ strmStatuses[item.slug]?.message }}</p>
-              </template>
+              <p v-if="!isDrive && error && errorSlug === item.slug" role="alert" class="re0-notice re0-error">{{ error }}</p>
               <p v-if="!isDrive && result?.submissions[item.slug] && result.submissions[item.slug]?.state !== 'accepted'" role="status" class="re0-notice" :class="result.submissions[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.submissions[item.slug]?.message }}</p>
               <p v-if="!isDrive && result?.transfers?.[item.slug] && !['accepted', 'already_saved'].includes(result.transfers[item.slug]!.state)" role="status" class="re0-notice" :class="result.transfers[item.slug]?.state === 'failed' ? 're0-error' : 're0-warning'">{{ result.transfers[item.slug]?.message }}</p>
 
@@ -422,8 +452,14 @@ onBeforeUnmount(() => {
               </section>
             </li>
           </ul>
+          <div class="re0-list-footer">
+            <template v-if="!writing">
+              <RouterLink to="/nanshare" @click="close()">登录配置</RouterLink>
+              <RouterLink :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click="close()">查看日志</RouterLink>
+            </template>
+            <span v-else>正在提交任务，请等待结果。</span>
+          </div>
         </div>
-        <footer class="search-log-footer"><RouterLink v-if="!writing" :to="{ path: '/logs', query: { module: '搜索', level: 'ALL' } }" @click.capture="writing && $event.preventDefault()" @click="close()">查看日志</RouterLink><span v-else>正在提交任务，请等待结果。</span></footer>
       </div>
     </BottomSheetDialog>
   </Teleport>
@@ -439,14 +475,15 @@ onBeforeUnmount(() => {
   --re0-muted: var(--search-dialog-muted);
   --re0-outline: var(--search-dialog-outline);
   --re0-primary: var(--search-dialog-primary);
+  --re0-link: var(--search-dialog-link);
   --re0-tonal: var(--search-dialog-tonal);
   --re0-on-tonal: var(--search-dialog-on-tonal);
-  --re0-success: #246044;
-  --re0-success-bg: #e6f2e9;
-  --re0-warning: #765500;
-  --re0-warning-bg: #fff1cd;
-  --re0-error: #a12b2b;
-  --re0-error-bg: #ffe9e7;
+  --re0-success: var(--search-badge-ok-fg);
+  --re0-success-bg: var(--search-badge-ok-bg);
+  --re0-warning: var(--search-badge-warn-fg);
+  --re0-warning-bg: var(--search-badge-warn-bg);
+  --re0-error: var(--search-badge-err-fg);
+  --re0-error-bg: var(--search-badge-err-bg);
   margin: auto;
   padding: 0;
   width: min(960px, calc(100% - 48px));
@@ -458,74 +495,68 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 .dark .re0-dialog {
-  --re0-surface: var(--search-dialog-surface);
-  --re0-container: var(--search-dialog-container);
-  --re0-card: var(--search-dialog-card);
-  --re0-text: var(--search-dialog-text);
-  --re0-muted: var(--search-dialog-muted);
-  --re0-outline: var(--search-dialog-outline);
-  --re0-primary: var(--search-dialog-primary);
-  --re0-tonal: var(--search-dialog-tonal);
-  --re0-on-tonal: var(--search-dialog-on-tonal);
-  --re0-success: #a5d8b8;
-  --re0-success-bg: #223d31;
-  --re0-warning: #eed085;
-  --re0-warning-bg: #42371e;
-  --re0-error: #ffb4ab;
-  --re0-error-bg: #502c2b;
   color-scheme: dark;
 }
-.re0-layout { display: flex; flex-direction: column; max-height: var(--re0-max-height); }
-.re0-header { display: flex; flex-shrink: 0; align-items: center; gap: 14px; padding: 24px 24px 16px; }
-.re0-brand { display: grid; place-items: center; flex-shrink: 0; width: 48px; height: 48px; border-radius: 14px; background: var(--re0-card); }
-.re0-brand img { border-radius: 10px; }
+.re0-layout { display: flex; flex-direction: column; height: 100%; max-height: var(--re0-max-height); }
+@media (min-width: 640px) {
+  /* 桌面端固定弹窗舞台高度，切换来源与刷新时外框不再上下跳动。 */
+  .re0-dialog { height: min(820px, var(--re0-max-height)); }
+  .re0-body { flex: 1; }
+}
+.re0-header { display: flex; flex-shrink: 0; align-items: center; gap: 10px; padding: 14px 24px 10px; }
+.re0-brand { display: grid; place-items: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 12px; background: var(--re0-tonal); box-shadow: var(--search-dialog-card-shadow); }
+.re0-brand img { border-radius: 9px; }
 .re0-heading { flex: 1; min-width: 0; }
-.re0-heading h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 650; }
-.re0-heading p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; margin: 4px 0 0; color: var(--re0-muted); font-size: 13px; line-height: 20px; }
-.re0-icon-button { display: grid; place-items: center; flex-shrink: 0; width: 48px; height: 48px; border: 0; border-radius: 50%; background: transparent; color: var(--re0-muted); }
-.re0-icon-button svg { width: 24px; height: 24px; }
-.re0-providers { display: flex; flex-wrap: wrap; flex-shrink: 0; align-items: center; gap: 6px 12px; padding: 0 24px 12px; font-size: 12px; color: var(--re0-muted); }
-.drive-link { margin-top: 10px; font-size: 13px; line-height: 22px; overflow-wrap: anywhere; }
-.drive-link summary { display: inline-flex; align-items: center; gap: 4px; min-height: 40px; cursor: pointer; color: var(--re0-primary); }
-.drive-link summary::-webkit-details-marker { display: none; }
-.drive-link[open] svg { transform: rotate(180deg); }
-.drive-link span { display: block; }
-.re0-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: 12px; padding: 0 24px 20px; }
-.re0-search-field { display: flex; align-items: center; flex: 1; min-width: 0; gap: 10px; min-height: 48px; padding: 0 14px; border: 1px solid transparent; border-radius: 14px; background: var(--re0-card); color: var(--re0-muted); }
-.re0-search-field:focus-within { border-color: var(--re0-primary); }
-.re0-search-field svg { width: 20px; height: 20px; flex-shrink: 0; }
-.re0-search-field input { width: 100%; min-width: 0; height: 46px; border: 0; padding: 0; outline: none; background: transparent; color: var(--re0-text); font-size: 13px; }
-.re0-search-field input::placeholder { color: var(--re0-muted); opacity: .8; }
-.re0-tools { display: flex; gap: 4px; flex-shrink: 0; }
-.re0-tool-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 48px; padding: 0 12px; border: 0; border-radius: 24px; background: transparent; color: var(--re0-muted); font-size: 12px; font-weight: 550; text-decoration: none; white-space: nowrap; }
-.re0-tool-button svg { width: 18px; height: 18px; }
-.re0-body { min-height: 0; padding: 0 24px 24px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.re0-results-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
-.re0-results-heading h3 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
-.re0-results-heading span { color: var(--re0-muted); font-size: 12px; }
+.re0-heading h2 { margin: 0; font-size: 17px; line-height: 22px; font-weight: 650; }
+.re0-heading p { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--re0-muted); font-size: 12px; line-height: 17px; }
+.re0-refresh-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 6px; min-height: 36px; padding: 0 13px; border: 0; border-radius: 999px; background: var(--search-dialog-secondary-background); color: var(--re0-text); font-size: 12px; font-weight: 550; white-space: nowrap; transition: background-color .15s ease; }
+.re0-refresh-button svg { flex-shrink: 0; }
+.re0-icon-button { display: grid; place-items: center; flex-shrink: 0; width: 36px; height: 36px; border: 0; border-radius: 50%; background: var(--search-dialog-secondary-background); color: var(--re0-muted); transition: background-color .15s ease, color .15s ease; }
+.re0-body { min-height: 0; padding: 0 24px 18px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.re0-controls { display: grid; gap: 10px; padding: 0 0 10px; }
+/* 底线分段栏与 TG 频道搜索保持统一，右侧自然承接积分快照。 */
+.re0-tabs { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 38px; border-bottom: 1px solid var(--search-dialog-card-border); }
+.re0-tabs > :deep(.segmented-control) { margin-bottom: -1px; }
+.re0-points-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; background: var(--re0-tonal); color: var(--re0-on-tonal); font-size: 11.5px; font-weight: 600; line-height: 18px; white-space: nowrap; }
+.re0-search-field { display: flex; align-items: center; width: 100%; min-width: 0; gap: 8px; min-height: 40px; padding: 0 13px; border: 0; border-radius: 13px; background: var(--re0-card); color: var(--re0-muted); transition: box-shadow .15s ease, background-color .15s ease; }
+.re0-search-field svg { flex-shrink: 0; }
+.re0-search-field input { width: 100%; min-width: 0; height: 38px; border: 0; padding: 0; outline: none; background: transparent; color: var(--re0-text); font-size: 13px; }
+.re0-search-field input::placeholder { color: var(--re0-muted); opacity: .82; }
+.re0-results-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; min-height: 32px; margin: 0 0 10px; }
+.re0-results-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; min-width: 0; }
+.re0-results-summary h3 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
+.re0-results-summary span { color: var(--re0-muted); font-size: 12px; }
+.re0-results-directory { margin-left: auto; min-width: 0; }
+.re0-list-footer { display: flex; align-items: center; justify-content: center; gap: 20px; padding: 14px 4px 4px; color: var(--re0-muted); font-size: 11.5px; line-height: 18px; }
+.re0-list-footer a { display: inline-flex; align-items: center; min-height: 32px; color: var(--re0-muted); text-decoration: none; transition: color .15s ease; }
+.re0-list-footer a:hover { color: var(--re0-link); text-decoration: underline; }
 .re0-resource-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
-.re0-resource { min-width: 0; padding: 20px; border: 1px solid var(--search-dialog-card-border); border-radius: 20px; background: var(--re0-card); }
-.re0-resource-active { border-color: var(--re0-primary); }
-.re0-resource-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 20px; }
+.re0-resource { min-width: 0; padding: 20px; border: 1px solid var(--search-dialog-card-border); border-radius: 20px; background: var(--re0-card); box-shadow: var(--search-dialog-card-shadow); transition: box-shadow .16s ease, border-color .16s ease; }
+.re0-resource-active { border-color: color-mix(in srgb, var(--re0-primary) 42%, transparent); }
+.re0-resource-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px 20px; }
 .re0-resource-info { min-width: 0; }
 .re0-version-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .re0-version-heading h3 { margin: 0; font-size: 15px; line-height: 24px; font-weight: 650; overflow-wrap: anywhere; }
-.re0-badge { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 8px; font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; font-weight: 550; }
-.re0-badge svg { width: 14px; height: 14px; }
-.re0-metrics { display: flex; flex-wrap: wrap; gap: 12px 22px; margin: 14px 0 0; }
+.re0-badge { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding: 3px 9px; border: 0; border-radius: 8px; font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; font-weight: 600; }
+.re0-badge svg { width: 13.5px; height: 13.5px; flex-shrink: 0; }
+.re0-metrics { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 14px 0 0; }
 .re0-metrics div { min-width: 0; }
 .re0-metrics dt { color: var(--re0-muted); font-size: var(--search-dialog-font-meta, 11px); line-height: 16px; }
-.re0-metrics dd { margin: 3px 0 0; font-size: 12px; line-height: 20px; font-weight: 550; overflow-wrap: anywhere; }
-.re0-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.re0-metrics dd { margin: 3px 0 0; font-size: 12.5px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
 .re0-resource-meta { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 16px; color: var(--re0-muted); font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; overflow-wrap: anywhere; }
+/* 扣分确认原地替换操作区，保持原版卡片高度完全不变。 */
+.re0-confirm-box { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
+.re0-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.re0-icon-action { width: 38px; padding-inline: 0; }
+.re0-confirm-hint { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; background: var(--re0-warning-bg); color: var(--re0-warning); font-size: 11.5px; line-height: 20px; font-weight: 600; white-space: nowrap; }
 .re0-info { color: var(--re0-on-tonal); background: var(--re0-tonal); }
-.re0-notice.re0-info { border: 1px solid color-mix(in srgb, var(--re0-outline) 45%, transparent); background: var(--re0-card); color: var(--re0-text); }
+.re0-notice.re0-info { border: 0; background: var(--re0-card); color: var(--re0-text); box-shadow: var(--search-dialog-card-shadow); }
 .re0-success { color: var(--re0-success); background: var(--re0-success-bg); }
 .re0-warning { color: var(--re0-warning); background: var(--re0-warning-bg); }
 .re0-error { color: var(--re0-error); background: var(--re0-error-bg); }
-.re0-notice { margin: 12px 0; padding: 12px 14px; border-radius: 12px; font-size: 12px; line-height: 22px; overflow-wrap: anywhere; }
+.re0-notice { margin: 12px 0; padding: 12px 14px; border-radius: 14px; font-size: 12px; line-height: 22px; overflow-wrap: anywhere; }
 .re0-resource .re0-notice:last-child { margin-bottom: 0; }
-.re0-selection { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--re0-outline); }
+.re0-selection { margin-top: 18px; padding-top: 18px; border-top: 1px solid color-mix(in srgb, var(--re0-outline) 50%, transparent); }
 .re0-selection h4 { margin: 0; font-size: 14px; line-height: 22px; font-weight: 600; }
 .re0-selection p { margin: 6px 0 0; color: var(--re0-muted); font-size: 12px; line-height: 22px; overflow-wrap: anywhere; }
 .re0-selection form { margin-top: 16px; }
@@ -533,7 +564,7 @@ onBeforeUnmount(() => {
 .re0-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; color: var(--re0-muted); font-size: 12px; }
 .re0-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .re0-selection fieldset .re0-form-actions { margin-top: 0; }
-.re0-text-button { min-height: 48px; padding: 10px 16px; border: 0; border-radius: 24px; background: transparent; color: var(--re0-primary); font-size: 12px; line-height: 20px; font-weight: 600; }
+.re0-text-button { min-height: 48px; padding: 10px 16px; border: 0; border-radius: 24px; background: transparent; color: var(--re0-link); font-size: 12px; line-height: 20px; font-weight: 600; }
 .re0-retry-confirmation { display: flex; align-items: center; gap: 10px; min-height: 48px; margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--re0-warning-bg); color: var(--re0-warning); font-size: 12px; line-height: 20px; }
 .re0-retry-confirmation input { flex-shrink: 0; width: 18px; height: 18px; accent-color: var(--re0-primary); }
 .re0-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 48px 16px; color: var(--re0-muted); text-align: center; }
@@ -541,43 +572,57 @@ onBeforeUnmount(() => {
 .re0-empty p { margin: 0; font-size: 14px; }
 .re0-empty span { font-size: 12px; }
 .re0-skeleton { display: grid; gap: 12px; }
-.re0-skeleton div { display: grid; gap: 14px; padding: 24px; border-radius: 20px; background: var(--re0-card); }
-.re0-skeleton span { height: 12px; width: 60%; border-radius: 6px; background: color-mix(in srgb, var(--re0-outline) 45%, transparent); }
+.re0-skeleton div { display: grid; gap: 14px; padding: 24px; border-radius: 20px; background: var(--re0-card); box-shadow: var(--search-dialog-card-shadow); }
+.re0-skeleton span { height: 12px; width: 60%; border-radius: 6px; background: color-mix(in srgb, var(--re0-outline) 35%, transparent); }
 .re0-skeleton span:first-child { height: 18px; width: 35%; }
 .re0-skeleton span:last-child { width: 45%; }
 .re0-dialog button { cursor: pointer; }
 .re0-dialog button:disabled { cursor: default; opacity: .45; }
+.re0-dialog button.re0-done-button:disabled { opacity: 1; }
 .re0-dialog input:disabled { opacity: .6; }
 .re0-dialog button:focus-visible, .re0-dialog a:focus-visible, .re0-dialog input[type="checkbox"]:focus-visible, .re0-resource:focus-visible { outline: 2px solid var(--re0-primary); outline-offset: 3px; }
 .re0-spinning { animation: re0-spin 1s linear infinite; }
 @keyframes re0-spin { to { transform: rotate(360deg); } }
 @media (hover: hover) {
-  .re0-icon-button:hover:not(:disabled), .re0-tool-button:hover:not(:disabled), .re0-text-button:hover:not(:disabled) { background: color-mix(in srgb, var(--re0-primary) 8%, transparent); }
+  .re0-resource:hover { box-shadow: var(--search-dialog-card-shadow-hover); }
+  .re0-refresh-button:hover:not(:disabled), .re0-icon-button:hover:not(:disabled) { background: var(--search-dialog-secondary-hover); color: var(--re0-text); }
+  .re0-text-button:hover:not(:disabled) { background: color-mix(in srgb, var(--re0-primary) 10%, transparent); }
 }
 @media (max-width: 799px) {
-  .re0-resource-main { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .re0-resource-main { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .re0-confirm-box { align-items: stretch; gap: 6px; }
+  .re0-confirm-hint { white-space: normal; }
+  .re0-actions { justify-content: flex-start; }
 }
 @media (max-width: 639px) {
   .re0-layout { flex: 1; min-height: 0; max-height: none; }
-  .re0-header { gap: 10px; padding: 16px var(--sheet-content-inset) 12px; }
-  .re0-providers { padding-inline: var(--sheet-content-inset); }
-  .drive-actions [data-re0-action="copy"] { grid-column: 1 / -1; }
-  .re0-heading h2 { font-size: var(--sheet-font-title); line-height: 24px; }
-  .re0-icon-button { width: var(--sheet-touch-size); height: var(--sheet-touch-size); }
-  .re0-toolbar { flex-wrap: wrap; gap: 4px; padding: 0 var(--sheet-content-inset) 12px; }
-  .re0-search-field { flex-basis: 100%; min-height: var(--sheet-touch-size); padding-inline: var(--sheet-content-inset); border-radius: 12px; }
-  .re0-search-field input { height: calc(var(--sheet-touch-size) - 2px); font-size: var(--sheet-font-input); }
-  .re0-tools { justify-content: flex-end; width: 100%; }
-  .re0-tool-button, .re0-text-button { min-height: var(--sheet-touch-size); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
+  .re0-header { gap: 8px; padding: 10px var(--sheet-content-inset) 8px; }
+  .re0-brand { width: 32px; height: 32px; border-radius: 10px; }
+  .re0-brand img { width: 24px; height: 24px; border-radius: 7px; }
+  .re0-heading h2 { font-size: 15px; line-height: 20px; }
+  .re0-heading p { font-size: 11.5px; line-height: 16px; }
+  .re0-refresh-button, .re0-icon-button { width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: 50%; background: var(--search-dialog-secondary-background); color: var(--re0-muted); }
+  .re0-refresh-label { display: none; }
   .re0-body { padding: 0 var(--sheet-content-inset) var(--sheet-content-inset); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); scrollbar-gutter: auto; }
-  .re0-results-heading h3, .re0-version-heading h3, .re0-notice, .re0-selection h4, .re0-selection p, .re0-field, .re0-retry-confirmation, .search-log-footer a { font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
-  .re0-resource, .re0-skeleton div { padding: var(--sheet-content-inset); border-radius: 12px; }
+  .re0-controls { gap: 8px; padding: 0 0 8px; }
+  .re0-search-field { min-height: 40px; padding-inline: 12px; border-radius: 12px; }
+  .re0-search-field input { height: 38px; font-size: var(--sheet-font-input); }
+  .re0-results-heading { margin-bottom: 8px; }
+  .re0-results-directory { margin-left: 0; }
+  .re0-results-summary h3, .re0-version-heading h3, .re0-notice, .re0-selection h4, .re0-selection p, .re0-field, .re0-retry-confirmation { font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
+  .re0-resource, .re0-skeleton div { padding: 16px var(--sheet-content-inset); border-radius: 16px; }
   .re0-resource-main { gap: 12px; }
+  .re0-metrics { gap: 10px 20px; margin-top: 12px; }
+  .re0-resource-meta { margin-top: 12px; }
   .re0-notice { padding: var(--sheet-content-inset); }
   .re0-selection { margin-top: 12px; padding-top: 12px; }
   .re0-retry-confirmation { min-height: var(--sheet-touch-size); }
+  .re0-text-button { min-height: var(--sheet-touch-size); font-size: var(--sheet-font-body); line-height: var(--sheet-line-body); }
   .re0-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .re0-metrics { gap: 10px 20px; }
+  .re0-actions.drive-actions { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr); }
+  .re0-actions.re0-confirm-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .re0-icon-action { width: 44px; }
+  .re0-confirm-hint { width: 100%; justify-content: center; padding: 5px 10px; border-radius: 10px; text-align: center; }
 }
 @media (max-width: 359px) {
   .re0-actions { grid-template-columns: minmax(0, 1fr); }

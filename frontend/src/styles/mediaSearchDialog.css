@@ -32,7 +32,7 @@
   flex-shrink: 0;
   min-height: 32px;
   margin-left: auto;
-  color: var(--search-dialog-primary);
+  color: var(--search-dialog-link);
 }
 .search-log-footer a:hover { text-decoration: underline; }
 .search-log-footer a:focus-visible { outline: 2px solid var(--search-dialog-primary); outline-offset: 3px; }
@@ -43,77 +43,149 @@
 
 .media-search-dialog,
 .media-detail {
-  --search-dialog-surface: #f1f5f9;
-  --search-dialog-container: var(--floating-surface-container);
-  --search-dialog-glass: var(--floating-surface-glass);
-  --search-dialog-filter: var(--floating-surface-filter);
-  --search-dialog-card: rgb(255 255 255 / 52%);
-  --search-dialog-card-border: rgb(148 163 184 / 22%);
-  --search-dialog-input: rgb(241 245 249 / 75%);
-  --search-dialog-input-focus: rgb(255 255 255 / 90%);
+  --search-dialog-surface: #f4f6fb;
+  --search-dialog-container: #f4f6fb;
+  --search-dialog-glass: rgb(244 246 251 / 92%);
+  --search-dialog-filter: blur(20px) saturate(1.6);
+  --search-dialog-card: #ffffff;
+  --search-dialog-card-border: rgb(15 23 42 / 5%);
+  --search-dialog-card-shadow: 0 6px 20px -8px rgb(15 23 42 / 9%), 0 1px 2px rgb(15 23 42 / 4%);
+  --search-dialog-card-shadow-hover: 0 12px 26px -8px rgb(37 99 235 / 12%), 0 2px 6px rgb(15 23 42 / 5%);
+  --search-dialog-input: #ffffff;
+  --search-dialog-input-focus: #ffffff;
+  --search-dialog-input-border: rgb(15 23 42 / 8%);
   --search-dialog-text: var(--floating-surface-text);
   --search-dialog-muted: var(--floating-surface-muted);
-  --search-dialog-pinned-surface: color-mix(in srgb, var(--search-dialog-container) 95%, var(--search-dialog-text));
+  --search-dialog-pinned-surface: color-mix(in srgb, var(--search-dialog-container) 96%, var(--search-dialog-text));
   --search-dialog-outline: #cbd5e1;
-  --search-dialog-primary: #365b83;
-  --search-dialog-tonal: rgb(59 91 135 / 9%);
-  --search-dialog-on-tonal: #365575;
-  --search-dialog-action-background: rgb(59 91 135 / 11%);
-  --search-dialog-action-hover: rgb(59 91 135 / 17%);
-  --search-dialog-action-pressed: rgb(59 91 135 / 22%);
-  --search-dialog-secondary-background: rgb(15 23 42 / 5%);
-  --search-dialog-secondary-hover: rgb(15 23 42 / 9%);
-  --search-dialog-secondary-pressed: rgb(15 23 42 / 13%);
-  --search-dialog-edge: var(--floating-surface-edge);
-  --search-dialog-shadow: var(--floating-surface-shadow);
-  --search-dialog-scrim: var(--floating-surface-scrim);
+  --search-dialog-primary: #2563eb;
+  --search-dialog-primary-hover: #1d4ed8;
+  --search-dialog-primary-pressed: #1e40af;
+  --search-dialog-on-primary: #ffffff;
+  --search-dialog-primary-glow: 0 6px 16px -4px rgb(37 99 235 / 34%);
+  --search-dialog-link: #1d4ed8;
+  --search-dialog-tonal: #eff6ff;
+  --search-dialog-on-tonal: #1d4ed8;
+  --search-dialog-action-background: #eff6ff;
+  --search-dialog-action-hover: #dbeafe;
+  --search-dialog-action-pressed: #bfdbfe;
+  --search-dialog-secondary-background: #f1f5f9;
+  --search-dialog-secondary-hover: #e2e8f0;
+  --search-dialog-secondary-pressed: #cbd5e1;
+  --search-dialog-edge: rgb(255 255 255 / 72%);
+  --search-dialog-shadow: 0 24px 56px -14px rgb(15 23 42 / 22%), 0 6px 18px -6px rgb(15 23 42 / 10%), inset 0 1px 0 rgb(255 255 255 / 90%);
+  --search-dialog-scrim: rgb(15 23 42 / 24%);
+  /* 无边框柔彩规格与语义标签色板（浅色对齐全站清澈蓝） */
+  --search-badge-res-bg: #eff6ff;
+  --search-badge-res-fg: #1d4ed8;
+  --search-badge-hdr-bg: #f3e8ff;
+  --search-badge-hdr-fg: #7e22ce;
+  --search-badge-sub-bg: #e0f2fe;
+  --search-badge-sub-fg: #0369a1;
+  --search-badge-ok-bg: #e9f9f1;
+  --search-badge-ok-fg: #047857;
+  --search-badge-warn-bg: #fef5e1;
+  --search-badge-warn-fg: #b45309;
+  --search-badge-err-bg: #feeceb;
+  --search-badge-err-fg: #b91c1c;
+  --search-badge-neu-bg: #f1f5f9;
+  --search-badge-neu-fg: #475569;
+  --search-confirm-bg: #d97706;
+  --search-confirm-hover: #b45309;
+  --search-confirm-pressed: #92400e;
+  --search-confirm-glow: 0 6px 16px -4px rgb(217 119 6 / 38%);
+}
+
+.media-search-dialog {
+  --floating-surface-container: var(--search-dialog-container);
+  --floating-surface-glass: var(--search-dialog-glass);
+  --floating-surface-filter: var(--search-dialog-filter);
+  --floating-surface-edge: var(--search-dialog-edge);
+  --floating-surface-shadow: var(--search-dialog-shadow);
+  --floating-surface-scrim: var(--search-dialog-scrim);
 }
 
 .dark .media-search-dialog,
 .dark .media-detail {
-  --search-dialog-surface: #10151e;
-  --search-dialog-card: rgb(255 255 255 / 4.5%);
-  --search-dialog-card-border: rgb(255 255 255 / 8%);
-  --search-dialog-input: rgb(10 15 24 / 45%);
-  --search-dialog-input-focus: rgb(10 15 24 / 72%);
+  /* 深色模式对齐全站中性炭灰底色与清澈钴蓝主色，避免偏紫跳脱。 */
+  --search-dialog-surface: #1b1e23;
+  --search-dialog-container: #1b1e23;
+  --search-dialog-glass: rgb(27 30 35 / 92%);
+  --search-dialog-filter: blur(22px) saturate(1.4);
+  --search-dialog-card: rgb(37 41 48 / 96%);
+  --search-dialog-card-border: rgb(255 255 255 / 7%);
+  --search-dialog-card-shadow: 0 4px 16px -4px rgb(0 0 0 / 45%), inset 0 1px 0 rgb(255 255 255 / 5%);
+  --search-dialog-card-shadow-hover: 0 10px 24px -6px rgb(0 0 0 / 60%), inset 0 1px 0 rgb(255 255 255 / 9%);
+  --search-dialog-input: rgb(22 24 29 / 78%);
+  --search-dialog-input-focus: rgb(22 24 29 / 94%);
+  --search-dialog-input-border: rgb(255 255 255 / 10%);
   --search-dialog-outline: #475569;
-  --search-dialog-primary: #adc7ec;
-  --search-dialog-tonal: rgb(173 199 236 / 10%);
-  --search-dialog-on-tonal: #c8d8ee;
-  --search-dialog-action-background: rgb(173 199 236 / 14%);
-  --search-dialog-action-hover: rgb(173 199 236 / 21%);
-  --search-dialog-action-pressed: rgb(173 199 236 / 27%);
-  --search-dialog-secondary-background: rgb(255 255 255 / 6%);
-  --search-dialog-secondary-hover: rgb(255 255 255 / 10%);
-  --search-dialog-secondary-pressed: rgb(255 255 255 / 14%);
+  --search-dialog-primary: #3b82f6;
+  --search-dialog-primary-hover: #60a5fa;
+  --search-dialog-primary-pressed: #2563eb;
+  --search-dialog-on-primary: #ffffff;
+  --search-dialog-primary-glow: 0 6px 18px -4px rgb(59 130 246 / 40%);
+  --search-dialog-link: #93c5fd;
+  --search-dialog-tonal: rgb(59 130 246 / 18%);
+  --search-dialog-on-tonal: #93c5fd;
+  --search-dialog-action-background: rgb(59 130 246 / 18%);
+  --search-dialog-action-hover: rgb(59 130 246 / 28%);
+  --search-dialog-action-pressed: rgb(59 130 246 / 36%);
+  --search-dialog-secondary-background: rgb(255 255 255 / 7%);
+  --search-dialog-secondary-hover: rgb(255 255 255 / 12%);
+  --search-dialog-secondary-pressed: rgb(255 255 255 / 17%);
+  --search-dialog-edge: rgb(255 255 255 / 11%);
+  --search-dialog-shadow: 0 24px 56px -12px rgb(0 0 0 / 70%), 0 6px 18px -4px rgb(0 0 0 / 45%), inset 0 1px 0 rgb(255 255 255 / 10%);
+  --search-dialog-scrim: rgb(0 0 0 / 48%);
+  --search-badge-res-bg: rgb(59 130 246 / 18%);
+  --search-badge-res-fg: #93c5fd;
+  --search-badge-hdr-bg: rgb(168 85 247 / 18%);
+  --search-badge-hdr-fg: #d8b4fe;
+  --search-badge-sub-bg: rgb(6 182 212 / 16%);
+  --search-badge-sub-fg: #67e8f9;
+  --search-badge-ok-bg: rgb(16 185 129 / 17%);
+  --search-badge-ok-fg: #6ee7b7;
+  --search-badge-warn-bg: rgb(245 158 11 / 17%);
+  --search-badge-warn-fg: #fcd34d;
+  --search-badge-err-bg: rgb(239 68 68 / 18%);
+  --search-badge-err-fg: #fca5a5;
+  --search-badge-neu-bg: rgb(255 255 255 / 7%);
+  --search-badge-neu-fg: #9ca3af;
+  --search-confirm-bg: #d97706;
+  --search-confirm-hover: #f59e0b;
+  --search-confirm-pressed: #b45309;
+  --search-confirm-glow: 0 6px 18px -4px rgb(245 158 11 / 36%);
 }
 
-/* 资源搜索主视图沿用 TG 频道搜索的灰蓝焦点与选中色。 */
-:is(.mikan-layout, .gy-layout, .bot-layout) {
-  --focus: 54 91 131;
-  --selection-content: 54 91 131;
-  --selection-surface: 235 241 248;
+/* 搜索弹窗统一对齐全站清澈蓝焦点与选中色。 */
+:is(.mikan-layout, .gy-layout, .bot-layout, .re0-layout),
+.media-search-dialog {
+  --focus: 37 99 235;
+  --selection-content: 29 78 216;
+  --selection-surface: 239 246 255;
 }
 
-.dark :is(.mikan-layout, .gy-layout, .bot-layout) {
-  --focus: 173 199 236;
-  --selection-content: 173 199 236;
-  --selection-surface: 34 45 62;
+.dark :is(.mikan-layout, .gy-layout, .bot-layout, .re0-layout),
+.dark .media-search-dialog {
+  --focus: 147 197 253;
+  --selection-content: 147 197 253;
+  --selection-surface: 35 49 71;
 }
 
 dialog.media-search-dialog .re0-search-field {
   background: var(--search-dialog-input);
-  box-shadow: inset 0 0 0 1px var(--search-dialog-card-border);
+  box-shadow: inset 0 0 0 1px var(--search-dialog-input-border);
 }
 
 :is(.mikan-layout .mikan-search-field, .bot-layout .bot-search-field) {
-  background: var(--search-dialog-card);
-  box-shadow: inset 0 0 0 1px var(--search-dialog-card-border);
+  background: var(--search-dialog-input);
+  box-shadow: inset 0 0 0 1px var(--search-dialog-input-border);
 }
 
 dialog.media-search-dialog .re0-search-field:focus-within,
 :is(.mikan-layout .mikan-search-field, .bot-layout .bot-search-field):focus-within {
   background: var(--search-dialog-input-focus);
+  box-shadow: inset 0 0 0 1.5px var(--search-dialog-primary), 0 0 0 3px color-mix(in srgb, var(--search-dialog-primary) 14%, transparent);
 }
 
 /* 搜索主视图的下拉使用轻胶囊。 */
@@ -170,18 +242,22 @@ dialog.media-search-dialog .mikan-batch-footer {
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .media-search-dialog, .media-detail {
+    --search-dialog-glass: var(--search-dialog-surface);
     --search-dialog-card: #fff;
   }
   .dark .media-search-dialog, .dark .media-detail {
+    --search-dialog-glass: var(--search-dialog-surface);
     --search-dialog-card: #1e2531;
   }
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .media-search-dialog, .media-detail {
+    --search-dialog-glass: var(--search-dialog-surface);
     --search-dialog-card: #fff;
   }
   .dark .media-search-dialog, .dark .media-detail {
+    --search-dialog-glass: var(--search-dialog-surface);
     --search-dialog-card: #1e2531;
   }
 }
@@ -204,7 +280,7 @@ dialog.media-search-dialog .mikan-batch-footer {
   gap: 5px;
   min-height: 44px;
   max-width: 100%;
-  padding: 8px 12px;
+  padding: 8px 14px;
   border: 0;
   border-radius: 24px;
   background: transparent;
@@ -215,7 +291,7 @@ dialog.media-search-dialog .mikan-batch-footer {
   overflow-wrap: anywhere;
 }
 
-/* 内缩背景保持紧凑，同时保留足够的点击区域。 */
+/* 内缩背景保持紧凑，同时保留足够的点击区域；去掉生硬描边改用柔色与轻光晕。 */
 .media-search-dialog :is(.re0-button, .bot-button, .gy-button, .mikan-button, .resource-action-button)::before {
   content: '';
   position: absolute;
@@ -224,8 +300,9 @@ dialog.media-search-dialog .mikan-batch-footer {
   border: 0;
   border-radius: inherit;
   background: var(--search-dialog-button-background);
+  box-shadow: var(--search-dialog-button-shadow, none);
   pointer-events: none;
-  transition: background-color .15s;
+  transition: background-color .15s ease, box-shadow .15s ease;
 }
 
 .media-search-dialog :is(.re0-button, .bot-button, .gy-button, .mikan-button, .resource-action-button) svg {
@@ -236,16 +313,31 @@ dialog.media-search-dialog .mikan-batch-footer {
 
 .media-search-dialog :is(.re0-primary-button, .bot-primary-button, .gy-primary-button, .mikan-primary-button, .resource-primary-button) {
   --search-dialog-button-background: var(--search-dialog-action-background);
-  color: var(--search-dialog-primary);
+  --search-dialog-button-shadow: none;
+  color: var(--search-dialog-link);
 }
 
-:is(.mikan-layout, .gy-layout, .bot-layout) :is(.bot-primary-button, .gy-primary-button, .mikan-primary-button, .resource-primary-button)::before {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--search-dialog-primary) 24%, transparent);
+.media-search-dialog :is(.re0-primary-button, .bot-primary-button, .gy-primary-button, .mikan-primary-button, .resource-primary-button):disabled {
+  --search-dialog-button-shadow: none;
 }
 
 .media-search-dialog :is(.re0-outlined-button, .bot-outlined-button, .gy-outlined-button, .mikan-outlined-button, .resource-secondary-button) {
   --search-dialog-button-background: var(--search-dialog-secondary-background);
-  color: var(--search-dialog-muted);
+  --search-dialog-button-shadow: none;
+  color: var(--search-dialog-text);
+}
+
+.media-search-dialog .re0-confirm-button {
+  --search-dialog-button-background: var(--search-confirm-bg);
+  --search-dialog-button-shadow: var(--search-confirm-glow);
+  color: #ffffff;
+}
+
+.media-search-dialog .re0-done-button,
+.media-search-dialog .resource-action-button.is-complete {
+  --search-dialog-button-background: var(--search-badge-ok-bg);
+  --search-dialog-button-shadow: none;
+  color: var(--search-badge-ok-fg);
 }
 
 .media-search-dialog .resource-action-button:focus-visible {
@@ -254,25 +346,37 @@ dialog.media-search-dialog .mikan-batch-footer {
 }
 
 .media-search-dialog .resource-action-button:disabled { cursor: default; opacity: .45; }
-.media-search-dialog .resource-action-button.is-complete:disabled { opacity: 1; }
+.media-search-dialog .resource-action-button.is-complete:disabled,
+.media-search-dialog .re0-done-button:disabled { opacity: 1; }
 .media-search-dialog .resource-strm-label { min-width: 6em; text-align: center; }
 
 @media (hover: hover) {
   .media-search-dialog :is(.re0-primary-button, .bot-primary-button, .gy-primary-button, .mikan-primary-button, .resource-primary-button):hover:not(:disabled) {
-    --search-dialog-button-background: var(--search-dialog-action-hover);
+    --search-dialog-button-background: var(--search-dialog-primary);
+    --search-dialog-button-shadow: var(--search-dialog-primary-glow);
+    color: var(--search-dialog-on-primary);
   }
 
   .media-search-dialog :is(.re0-outlined-button, .bot-outlined-button, .gy-outlined-button, .mikan-outlined-button, .resource-secondary-button):hover:not(:disabled) {
     --search-dialog-button-background: var(--search-dialog-secondary-hover);
   }
+
+  .media-search-dialog .re0-confirm-button:hover:not(:disabled) {
+    --search-dialog-button-background: var(--search-confirm-hover);
+  }
 }
 
 .media-search-dialog :is(.re0-primary-button, .bot-primary-button, .gy-primary-button, .mikan-primary-button, .resource-primary-button):active:not(:disabled) {
-  --search-dialog-button-background: var(--search-dialog-action-pressed);
+  --search-dialog-button-background: var(--search-dialog-primary-pressed);
+  color: var(--search-dialog-on-primary);
 }
 
 .media-search-dialog :is(.re0-outlined-button, .bot-outlined-button, .gy-outlined-button, .mikan-outlined-button, .resource-secondary-button):active:not(:disabled) {
   --search-dialog-button-background: var(--search-dialog-secondary-pressed);
+}
+
+.media-search-dialog .re0-confirm-button:active:not(:disabled) {
+  --search-dialog-button-background: var(--search-confirm-pressed);
 }
 
 @media (max-width: 639px) {

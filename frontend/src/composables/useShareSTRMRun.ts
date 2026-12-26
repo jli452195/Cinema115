@@ -111,10 +111,14 @@ export function useShareSTRMRun(token: string, signal: AbortSignal, options: { s
   let preparation: Promise<void> = Promise.resolve()
   const scope = options.scope ? `${options.scope}/${newShareRunID()}` : undefined
 
-  async function follow(resource: ShareSTRMResource, id: string, key: string, taskIDs?: string[]) {
+  async function follow(resource: ShareSTRMResource, id: string, key: string, taskIDs?: string[], onProgress?: (status: ShareSTRMStatus) => void) {
     pending.value[resource.id] = true; runIDs.value[resource.id] = id
     try {
-      const run = await trackRun(token, id, run => { statuses.value[resource.id] = runMessage({ ...run, selectedTaskIds: taskIDs?.length ? taskIDs : run.selectedTaskIds }) })
+      const run = await trackRun(token, id, run => {
+        const next = runMessage({ ...run, selectedTaskIds: taskIDs?.length ? taskIDs : run.selectedTaskIds })
+        statuses.value[resource.id] = next
+        if (!['success', 'failed', 'cancelled'].includes(run.status)) onProgress?.(next)
+      })
       rememberRun(key)
       const status = runMessage({ ...run, selectedTaskIds: taskIDs?.length ? taskIDs : run.selectedTaskIds })
       statuses.value[resource.id] = status
@@ -160,7 +164,7 @@ export function useShareSTRMRun(token: string, signal: AbortSignal, options: { s
         if (existing) {
           following = true
           taskToast.update('已加入后台生成 STRM')
-          return { completion: follow(resource, existing.id, key, existing.taskIDs) }
+          return { completion: follow(resource, existing.id, key, existing.taskIDs, progress => taskToast.update(progress.message)) }
         }
         update('正在读取生成配置…')
         const settings = await savedSTRMSettings(token, signal)
@@ -185,7 +189,7 @@ export function useShareSTRMRun(token: string, signal: AbortSignal, options: { s
         following = true
         // 后端接受任务后更新标题（若用户已关闭或 5s 自动收起则静默）
         taskToast.update('已加入后台生成 STRM')
-        return { completion: follow(resource, run.id, key, run.selectedTaskIds) }
+        return { completion: follow(resource, run.id, key, run.selectedTaskIds, progress => taskToast.update(progress.message)) }
       } catch (error) {
         // 关闭弹窗只取消尚未提交的准备；已经发出的提交仍需显示真实结果。
         if (signal.aborted && !submitting) throw Object.assign(new Error('已取消准备 STRM'), { name: 'AbortError' })

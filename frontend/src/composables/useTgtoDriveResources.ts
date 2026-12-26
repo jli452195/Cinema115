@@ -91,8 +91,11 @@ export function useTgtoDriveResources(token: string, work: Work, signal: AbortSi
       const url = await resolve(item, confirmPaid)
       try {
         await copyText(url)
-        toast.success('已复制 115 分享链接')
-      } catch { throw new Error('复制失败，请展开 115 分享链接手动复制') }
+        toast.success('已复制 115 分享链接', { title: '复制成功', key: 're0-copy:' + item.slug })
+      } catch {
+        // 剪贴板受限时直接通过通知提供可选中链接，不撑开列表卡片。
+        toast.warning(url, { title: '自动复制失败，可手动复制链接', duration: 0, key: 're0-copy-fallback:' + item.slug })
+      }
     }
   }
   return { result, search, link, transfer, transferLabel, canTransfer, transferStatuses, strm, unknownPrice, requiresPoints, execute }

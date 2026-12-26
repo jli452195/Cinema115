@@ -388,8 +388,9 @@ onBeforeUnmount(() => lifecycle.abort())
 .mikan-result-summary p { margin: 0; }
 .mikan-result-summary .mikan-loading { font-size: var(--search-dialog-font-meta, 11px); }
 .mikan-summary-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-left: auto; min-width: 0; }
-.mikan-resource-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.mikan-resource { min-width: 0; padding: 14px 16px; border: 1px solid var(--search-dialog-card-border); border-radius: 14px; background: var(--search-dialog-card); }
+.mikan-resource-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.mikan-resource { min-width: 0; padding: 15px 18px; border: 1px solid var(--search-dialog-card-border); border-radius: 16px; background: var(--search-dialog-card); box-shadow: var(--search-dialog-card-shadow); transition: box-shadow .16s ease; }
+@media (hover: hover) { .mikan-resource:hover { box-shadow: var(--search-dialog-card-shadow-hover); } }
 .mikan-resource.mikan-selectable { position: relative; cursor: pointer; }
 .mikan-resource-selected { background: var(--search-dialog-tonal); }
 .mikan-selectable .mikan-resource-title { padding-left: 36px; }
@@ -430,7 +431,7 @@ onBeforeUnmount(() => lifecycle.abort())
 .mikan-copy-button svg { width: 14px; height: 14px; flex-shrink: 0; }
 .mikan-resource-meta { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--search-dialog-muted); font-size: var(--search-dialog-font-meta, 11px); line-height: 18px; }
 .mikan-resource-meta > span { overflow-wrap: anywhere; }
-.mikan-resolution { padding: 3px 8px; border-radius: 8px; background: var(--search-dialog-secondary-background); font-weight: 550; }
+.mikan-resolution { padding: 2px 8px; border: 0; border-radius: 7px; background: var(--search-badge-res-bg); color: var(--search-badge-res-fg); font-weight: 600; }
 .mikan-resource-actions { display: flex; align-items: center; gap: 6px; }
 .mikan-action-label-mobile { display: none; }
 .mikan-resource-actions button:disabled { cursor: default; opacity: .45; }
