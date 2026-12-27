@@ -15,6 +15,7 @@ type mediaOrphan struct {
 	Size     int64             `json:"size"`
 	Modified int64             `json:"modified"`
 	Hashes   map[uint32]string `json:"hashes,omitempty"`
+	Conflict bool              `json:"conflict,omitempty"`
 }
 
 type mediaOrphanState struct {
@@ -37,6 +38,22 @@ func (state mediaOrphanState) matches(rule MediaOrganizeRule) bool {
 }
 func mediaOrphanEqual(a, b mediaOrphan) bool {
 	return a.FileID == b.FileID && a.Identity == b.Identity && a.Size == b.Size && a.Modified == b.Modified && maps.Equal(a.Hashes, b.Hashes)
+}
+
+// 主视频完成后历史不再保存附件，冲突字幕的身份随本次检查点写入清理记录。
+func (s *MediaOrganizer) keepSubtitleConflictLocked(rule MediaOrganizeRule, entry MediaOrganizeEntry) {
+	if entry.LocalIdentity == "" || entry.Failure != nil && entry.Failure.State == "stored" {
+		return
+	}
+	state := s.doc.Orphans[rule.ID]
+	if !state.matches(rule) {
+		state = mediaOrphanBinding(rule)
+	}
+	if state.Files == nil {
+		state.Files = make(map[string]mediaOrphan)
+	}
+	state.Files[entry.File.ID] = mediaOrphan{FileID: entry.File.ID, Identity: entry.LocalIdentity, Size: entry.File.Size, Modified: entry.Modified, Conflict: true}
+	s.setOrphansLocked(rule.ID, state)
 }
 
 // 三种存储共用首次发现时间和文件身份；正常匹配的字幕及附件继续立即整理。
@@ -107,9 +124,6 @@ func (s *MediaOrganizer) prepareOrphanCleanup(files *mediaOrganizeFiles, run *Me
 			delete(state.Files, entry.File.ID)
 			continue
 		}
-		if entry.VideoID != "" {
-			continue
-		}
 		observation := mediaOrphan{Since: now, FileID: entry.File.ID, Size: entry.File.Size, Modified: entry.Modified, Hashes: maps.Clone(entry.CD2Hashes)}
 		if run.Rule.Storage == "cd2" {
 			observation.FileID = entry.CD2FileID
@@ -130,7 +144,19 @@ func (s *MediaOrganizer) prepareOrphanCleanup(files *mediaOrganizeFiles, run *Me
 			}
 			observation.Identity = identity
 		}
-		if old, ok := previous.Files[entry.File.ID]; ok && !old.Since.IsZero() && mediaOrphanEqual(old, observation) {
+		// 只排除原件的孤儿清理，重新匹配视频后仍按正常流程整理。
+		old := previous.Files[entry.File.ID]
+		if old.Conflict && mediaOrphanEqual(old, observation) {
+			state.Files[entry.File.ID] = old
+			if index, present := indices[entry.File.ID]; present && entry.VideoID == "" {
+				run.Entries[index].Message = "此前的冲突字幕已保留，等待人工核对"
+			}
+			continue
+		}
+		if entry.VideoID != "" {
+			continue
+		}
+		if !old.Since.IsZero() && mediaOrphanEqual(old, observation) {
 			observation.Since = old.Since
 		}
 		state.Files[entry.File.ID] = observation
@@ -151,26 +177,35 @@ func (s *MediaOrganizer) prepareOrphanCleanup(files *mediaOrganizeFiles, run *Me
 		}
 	}
 	run.Entries = slices.DeleteFunc(run.Entries, func(entry MediaOrganizeEntry) bool { return files.orphanDue[entry.File.ID] })
-	unchanged := previous.matches(run.Rule) && maps.EqualFunc(previous.Files, state.Files, func(a, b mediaOrphan) bool { return a.Since.Equal(b.Since) && mediaOrphanEqual(a, b) })
+	unchanged := previous.matches(run.Rule) && maps.EqualFunc(previous.Files, state.Files, func(a, b mediaOrphan) bool {
+		return a.Conflict == b.Conflict && a.Since.Equal(b.Since) && mediaOrphanEqual(a, b)
+	})
 	s.scheduleOrphanScopes(run.Rule, entries, state.Files, files.orphanDue)
 	if unchanged || !existed && len(state.Files) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 执行中的旧快照不能覆盖编辑后的存储绑定。
-	if !slices.ContainsFunc(s.doc.Rules, func(rule MediaOrganizeRule) bool { return rule.ID == run.Rule.ID && state.matches(rule) }) {
+	if !s.setOrphansLocked(run.Rule.ID, state) {
 		return nil
+	}
+	return s.persistLocked()
+}
+
+// 执行中的旧快照不能覆盖编辑后的存储绑定。
+func (s *MediaOrganizer) setOrphansLocked(id string, state mediaOrphanState) bool {
+	if !slices.ContainsFunc(s.doc.Rules, func(rule MediaOrganizeRule) bool { return rule.ID == id && state.matches(rule) }) {
+		return false
 	}
 	if s.doc.Orphans == nil {
 		s.doc.Orphans = make(map[string]mediaOrphanState)
 	}
 	if len(state.Files) == 0 {
-		delete(s.doc.Orphans, run.Rule.ID)
+		delete(s.doc.Orphans, id)
 	} else {
-		s.doc.Orphans[run.Rule.ID] = state
+		s.doc.Orphans[id] = state
 	}
-	return s.persistLocked()
+	return true
 }
 
 // 成功删除后只清除相同绑定的计时，旧批次不得修改新规则的账本。

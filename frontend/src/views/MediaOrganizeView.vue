@@ -26,10 +26,6 @@ const directory = ref<'source' | 'target' | 'failure'>(), deleting = ref<{ id: s
 const directoryTitle = computed(() => directory.value === 'source' ? '选择来源目录' : directory.value === 'target' ? '选择目标目录' : '选择整理失败目录')
 const leaveDialog = ref(false), editorSnapshot = ref('')
 const unsaved = computed(() => !!editor.value && ruleSignature(editor.value) !== editorSnapshot.value)
-const duplicateCleanup = computed({
-  get: () => editor.value?.deleteDuplicates === true,
-  set: value => { if (editor.value) editor.value.deleteDuplicates = value },
-})
 const scanInterval = computed({
   get: () => (editor.value?.intervalSeconds ?? 1800) / (editor.value?.storage === 'cd2' ? 1 : 60),
   set: value => { if (editor.value) editor.value.intervalSeconds = Number(value) * (editor.value.storage === 'cd2' ? 1 : 60) },
@@ -38,9 +34,19 @@ let leaveDecision: ((value: boolean) => void) | undefined
 const lifecycle = new AbortController()
 let timer: number | undefined, stateGeneration = 0
 const storageOptions = [{ value: 'local', label: 'NAS / 本地挂载' }, { value: '115', label: '115 主账号' }, { value: 'cd2', label: 'CloudDrive2' }]
+const targetConflictOptions = [
+  { value: '', label: '不覆盖，保留冲突（默认）' },
+  { value: 'delete_same', label: '仅内容一致时删除来源' },
+  { value: 'delete_source', label: '目标已存在时直接删除来源' },
+] satisfies { value: MediaRule['targetConflict']; label: string }[]
 const storageLabels: Record<string, string> = { local: '本地挂载', '115': '115 主账号', cd2: 'CloudDrive2' }
 const directoryDescription = computed(() => editor.value?.storage === 'local' ? '选择或填写服务器／容器内已挂载且可写的目录。来源与目标不能重叠。新文件稳定 30 秒后处理。' : editor.value?.storage === 'cd2' ? '使用 CloudDrive2 授权范围内的可写目录。来源与目标不能重叠，更换连接后需重新选择目录。' : '使用 115 主账号，来源与目标不能重叠。更换主账号后需重新选择目录。')
-function ruleSignature(rule: MediaRule) { return JSON.stringify([rule.name, rule.storage, rule.source, rule.target, rule.failure || '', rule.sourceId || '', rule.targetId || '', rule.failureId || '', rule.accountId || '', rule.connectionId || '', rule.connectionRevision || 0, rule.classify, rule.realtimeEnabled, rule.scheduleEnabled, rule.intervalSeconds, rule.attachmentCleanupEnabled, rule.attachmentGraceSeconds, rule.storage !== 'local' && rule.deleteDuplicates === true]) }
+function ruleSignature(rule: MediaRule) { return JSON.stringify([rule.name, rule.storage, rule.source, rule.target, rule.failure || '', rule.sourceId || '', rule.targetId || '', rule.failureId || '', rule.accountId || '', rule.connectionId || '', rule.connectionRevision || 0, rule.classify, rule.realtimeEnabled, rule.scheduleEnabled, rule.intervalSeconds, rule.attachmentCleanupEnabled, rule.attachmentGraceSeconds, rule.storage === 'local' ? rule.targetConflict ?? '' : rule.deleteDuplicates === true]) }
+function conflictLabel(rule: MediaRule) {
+  if (rule.storage !== 'local') return rule.deleteDuplicates ? '同名且 SHA1 相同删除来源' : '不覆盖同名文件'
+  if (rule.targetConflict === 'delete_source') return '目标已存在删除来源'
+  return rule.targetConflict === 'delete_same' ? '同名且内容一致删除来源' : '不覆盖同名文件'
+}
 function realtimeLabel(rule: MediaRule) {
   if (!rule.realtimeEnabled) return '事件监控已暂停'
   const monitor = monitoring.value[rule.id], mode = monitor?.mode
@@ -82,9 +88,18 @@ async function act(name: string, fn: () => Promise<void>, dialog = false, scope 
   try { await fn() } catch (reason) { if (!lifecycle.signal.aborted) (dialog ? dialogError : error).value = reason instanceof Error ? reason.message : '操作失败' }
   finally { delete pending.value[scope]; poll() }
 }
+function normalizeConflict(rule: MediaRule) {
+  if (rule.storage === 'local') {
+    delete rule.deleteDuplicates
+    rule.targetConflict ??= ''
+  } else {
+    delete rule.targetConflict
+    rule.deleteDuplicates ??= false
+  }
+}
 function edit(rule?: MediaRule) {
   editor.value = rule ? { ...rule, intervalSeconds: rule.storage === 'cd2' ? rule.intervalSeconds : Math.max(60, Math.ceil(rule.intervalSeconds / 60) * 60), attachmentCleanupEnabled: rule.attachmentCleanupEnabled ?? true, attachmentGraceSeconds: rule.attachmentGraceSeconds ?? 10 } : { id: '', name: '', storage: 'local', source: '', target: '', classify: true, realtimeEnabled: false, scheduleEnabled: false, intervalSeconds: 1800, attachmentCleanupEnabled: true, attachmentGraceSeconds: 10 }
-  if (editor.value.storage !== 'local') editor.value.deleteDuplicates ??= false
+  normalizeConflict(editor.value)
   editorSnapshot.value = ruleSignature(editor.value); dialogError.value = ''
 }
 function storageChanged(resetInterval = false) {
@@ -94,8 +109,7 @@ function storageChanged(resetInterval = false) {
     editor.value.realtimeEnabled = false
     editor.value.intervalSeconds = editor.value.storage === 'cd2' ? 20 : 1800
   }
-  if (editor.value.storage === 'local') delete editor.value.deleteDuplicates
-  else editor.value.deleteDuplicates ??= false
+  normalizeConflict(editor.value)
 }
 function clearFailure() { if (editor.value) { editor.value.failure = ''; editor.value.failureId = '' } }
 async function chooseDirectory(which: 'source' | 'target' | 'failure') {
@@ -149,9 +163,9 @@ async function toggleAutomatic(rule: MediaRule, field: 'realtimeEnabled' | 'sche
     const saved = await request<MediaRule>(`/rules/${rule.id}/schedule`, { method: 'PATCH', body: JSON.stringify(settings) })
     stateGeneration++; rules.value = rules.value.map(item => item.id === saved.id ? saved : item)
     if (editor.value?.id === saved.id) {
-      const previous = { ...editor.value }
+      const unchanged = !unsaved.value
       Object.assign(editor.value, settings)
-      if (ruleSignature(previous) === editorSnapshot.value) editorSnapshot.value = ruleSignature(editor.value)
+      if (unchanged) editorSnapshot.value = ruleSignature(editor.value)
     }
     const kind = field === 'realtimeEnabled' ? '事件监控' : scanLabel(rule)
     notice.value = saved[field] ? `已启用${saved.name}的${kind}` : `已暂停${saved.name}的${kind}${activeRules.value.includes(saved.id) ? '，正在执行的批次会继续完成' : ''}`
@@ -173,7 +187,7 @@ async function stop(rule: MediaRule) {
     stateGeneration++; rules.value = rules.value.map(item => item.id === saved.id ? saved : item)
     stoppingRules.value = [...new Set([...stoppingRules.value, saved.id])]
     if (editor.value?.id === saved.id) {
-      const unchanged = ruleSignature(editor.value) === editorSnapshot.value
+      const unchanged = !unsaved.value
       editor.value.realtimeEnabled = saved.realtimeEnabled; editor.value.scheduleEnabled = saved.scheduleEnabled
       if (unchanged) editorSnapshot.value = ruleSignature(editor.value)
     }
@@ -234,7 +248,7 @@ onBeforeUnmount(() => { lifecycle.abort(); window.clearTimeout(timer); window.re
               <div class="mo-rule-path"><dt><IconFolder class="mo-rule-source-icon" :size="16" aria-hidden="true" />来源</dt><dd><code :title="rule.source">{{ rule.source }}</code></dd></div>
               <div class="mo-rule-path"><dt><IconFolderCheck class="mo-rule-target-icon" :size="16" aria-hidden="true" />目标</dt><dd><code :title="rule.target">{{ rule.target }}</code></dd></div>
               <div class="mo-rule-path"><dt><IconFolderExclamation class="mo-rule-failure-icon" :size="16" aria-hidden="true" />失败目录</dt><dd><code v-if="rule.failure" :title="rule.failure">{{ rule.failure }}</code><span v-else class="mo-rule-unset">未设置，识别失败的视频留在来源</span></dd></div>
-              <div><dt><IconAdjustmentsHorizontal class="mo-rule-policy-icon" :size="16" aria-hidden="true" />整理策略</dt><dd>{{ rule.classify ? '按类型分类' : '使用目标目录' }}<span class="mo-rule-policy">{{ rule.storage !== 'local' && rule.deleteDuplicates ? '同名且 SHA1 相同删除来源' : '不覆盖同名文件' }}</span></dd></div>
+              <div><dt><IconAdjustmentsHorizontal class="mo-rule-policy-icon" :size="16" aria-hidden="true" />整理策略</dt><dd>{{ rule.classify ? '按类型分类' : '使用目标目录' }}<span class="mo-rule-policy">{{ conflictLabel(rule) }}</span></dd></div>
               <div><dt><IconTrash class="mo-rule-cleanup-icon" :size="16" aria-hidden="true" />自动清理</dt><dd>无关文件、空子目录；{{ attachmentCleanupLabel(rule) }}</dd></div>
             </dl>
             <footer class="mo-rule-actions">
@@ -255,11 +269,15 @@ onBeforeUnmount(() => { lifecycle.abort(); window.clearTimeout(timer); window.re
         <label>存储位置<SelectMenu v-model="editor.storage" :options="storageOptions" :disabled="!!busy" label="存储位置" @change="storageChanged(true)" /></label>
         <label>来源目录<div class="mo-input-action"><input v-model="editor.source" required :readonly="editor.storage !== 'local'" :placeholder="editor.storage === 'local' ? '/media/inbox' : editor.storage === 'cd2' ? '选择 CloudDrive2 来源目录' : '选择 115 来源目录'" /><button type="button" class="mo-icon" aria-label="选择来源目录" :disabled="!!busy" @click="chooseDirectory('source')"><IconFolder :size="19" /></button></div></label>
         <label>目标目录<div class="mo-input-action"><input v-model="editor.target" required :readonly="editor.storage !== 'local'" :placeholder="editor.storage === 'local' ? '/media/library' : editor.storage === 'cd2' ? '选择 CloudDrive2 目标目录' : '选择 115 目标目录'" /><button type="button" class="mo-icon" aria-label="选择目标目录" :disabled="!!busy" @click="chooseDirectory('target')"><IconFolder :size="19" /></button></div></label>
-        <label>整理失败目录（可选）<div class="mo-input-action"><input v-model="editor.failure" aria-label="整理失败目录" :readonly="editor.storage !== 'local'" placeholder="留空则保留在来源目录" /><button v-if="editor.failure" type="button" class="mo-icon" aria-label="清空整理失败目录" @click="clearFailure"><IconX :size="17" /></button><button type="button" class="mo-icon" aria-label="选择整理失败目录" :disabled="!!busy" @click="chooseDirectory('failure')"><IconFolder :size="19" /></button></div><span class="mo-muted">执行时将无法匹配、季集不明或冲突文件移入，保留原名与目录层级；网络故障保留原处。</span></label>
+        <label>整理失败目录（可选）<div class="mo-input-action"><input v-model="editor.failure" aria-label="整理失败目录" :readonly="editor.storage !== 'local'" placeholder="留空则保留在来源目录" /><button v-if="editor.failure" type="button" class="mo-icon" aria-label="清空整理失败目录" @click="clearFailure"><IconX :size="17" /></button><button type="button" class="mo-icon" aria-label="选择整理失败目录" :disabled="!!busy" @click="chooseDirectory('failure')"><IconFolder :size="19" /></button></div><span class="mo-muted">无法匹配、季集不明或按策略保留的冲突文件会移入此目录，保留原名与目录层级。网络故障时保留在原处。</span></label>
         <p class="mo-muted">{{ directoryDescription }}</p>
         <RouterLink v-if="editor.storage === 'cd2'" to="/resources/clouddrive2" class="mo-muted underline">配置 CloudDrive2 连接</RouterLink>
         <SettingSwitch v-model="editor.classify" label="按作品信息分类" description="根据作品信息及当前分类规则，在目标目录下生成分类子目录。" />
-        <SettingSwitch v-if="editor.storage !== 'local'" v-model="duplicateCleanup" label="自动删除相同文件" description="目标同名且双方 SHA1 一致时删除来源文件；SHA1 不同或缺失时保留冲突。" />
+        <label v-if="editor.storage === 'local'">同名冲突策略
+          <SelectMenu v-model="editor.targetConflict!" :options="targetConflictOptions" :disabled="!!busy" label="同名冲突策略" />
+          <span v-if="editor.targetConflict === 'delete_source'" class="mo-conflict-warning" role="status">目标已有同名文件时，即使内容不同也会直接删除来源文件。</span>
+        </label>
+        <SettingSwitch v-else v-model="editor.deleteDuplicates!" label="自动删除相同文件" description="目标同名且双方 SHA1 一致时删除来源文件；SHA1 不同或缺失时保留冲突。" />
         <div class="mo-monitor-settings">
           <SettingSwitch v-if="editor.storage !== 'cd2'" v-model="editor.realtimeEnabled" label="事件监控" description="发现变化后整理受影响目录。" :disabled="!!busy || ruleStopping(editor.id)" />
           <div class="mo-schedule-line">
@@ -274,7 +292,7 @@ onBeforeUnmount(() => { lifecycle.abort(); window.clearTimeout(timer); window.re
         <p v-if="editor.storage === 'cd2'" class="mo-muted">通过目录轮询来源目录，默认每轮完成后等待 20 秒再扫描。停止整理会暂停轮询，已发出的文件操作收尾后结束。</p>
         <p v-else class="mo-muted">事件监控与定时完整扫描分别控制，完整扫描用于补漏。停止整理会同时暂停两种自动触发，已发出的文件操作收尾后结束。</p>
         <p class="mo-muted">已匹配附件随视频整理；未匹配附件按宽限复查清理，0 秒表示立即复查。空子目录自动清理，来源根目录保留。附件处理失败不影响视频成功。</p>
-        <p class="mo-muted">STRM 正文保持原样。已有同名文件不会覆盖，命名沿用全局电影和剧集模板。</p>
+        <p class="mo-muted">STRM 正文保持原样。命名沿用全局电影和剧集模板。</p>
       </form>
       <template #footer><div class="mo-footer"><button class="mo-button" :disabled="!!busy" @click="editor = undefined">取消</button><button form="media-rule-form" type="submit" class="mo-button mo-primary" :disabled="!!busy">{{ busy === 'save' ? '保存中…' : '保存规则' }}</button></div></template>
     </FloatingDialog>
@@ -306,6 +324,7 @@ onBeforeUnmount(() => { lifecycle.abort(); window.clearTimeout(timer); window.re
 
 .mo-form{display:grid;gap:18px;padding:8px 0}.mo-form label{display:grid;gap:7px;font-size:12px;font-weight:500}.mo-form input{width:100%;min-width:0;min-height:36px;padding:7px 10px;border:1px solid rgb(148 163 184/.23);border-radius:9px;background:rgb(var(--color-slate-50));color:rgb(var(--color-slate-900));font-size:13px;outline:none}.mo-form input:focus{border-color:#3b82f6}.mo-input-action{display:flex;gap:6px}.mo-input-action input{flex:1}.mo-input-action>.mo-icon{flex:none}:global(.dark .mo-form input){background:rgb(var(--surface-card));color:rgb(var(--content-primary));border-color:rgb(var(--line-default))}:global(.dark .mo-form){color:rgb(var(--content-primary))}
 .mo-rule-actions .mo-rule-scan,.mo-rule-actions .mo-rule-stop{grid-column:1/-1}.mo-rule-actions .mo-rule-stop{background:#e2e8f0;color:#334155}.mo-rule-actions .mo-rule-stop:hover{background:#cbd5e1}:global(.dark .mo-rule-actions .mo-rule-stop){background:rgb(var(--surface-elevated));color:rgb(var(--content-primary))}:global(.dark .mo-rule-actions .mo-rule-stop:hover){background:rgb(var(--surface-hover))}
+.mo-conflict-warning{color:rgb(var(--status-warning));line-height:1.6}
 .mo-monitor-settings{display:grid;gap:16px}.mo-schedule-line,.mo-attachment-line{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px}
 .mo-scan-interval{min-width:140px;max-width:200px}.mo-scan-interval>div{display:flex;align-items:center;gap:8px}.mo-scan-interval input{width:100px}.mo-scan-interval span{white-space:nowrap;color:#64748b}:global(.dark .mo-scan-interval span){color:rgb(var(--content-secondary))}
 </style>

@@ -84,7 +84,15 @@ func (s *MediaOrganizer) executeMediaEntry(ctx context.Context, files *mediaOrga
 	if release != nil {
 		release()
 	}
-	if err != nil && !errors.Is(err, errMediaDuplicateDone) {
+	action := ""
+	switch {
+	case errors.Is(err, errMediaDuplicateDone):
+		mediaCD2ApplyDuplicateReceipt(e, err)
+		action = "duplicate"
+	case errors.Is(err, errMediaTargetExistsDeleted):
+		action = "target_exists"
+	}
+	if err != nil && action == "" {
 		e.Status, e.Message = "error", organizePublicError(err, files.cookie)
 		if errors.Is(err, errMediaTargetExists) {
 			if e.File.MediaType == "subtitle" {
@@ -94,12 +102,11 @@ func (s *MediaOrganizer) executeMediaEntry(ctx context.Context, files *mediaOrga
 			}
 		}
 	} else {
-		mediaCD2ApplyDuplicateReceipt(e, err)
 		e.Status, e.Message, e.Failure = "done", "", nil
 	}
-	e.Result = &MediaOrganizeResult{Status: e.Status, Message: e.Message, At: time.Now(), Target: e.Target}
-	if errors.Is(err, errMediaDuplicateDone) {
-		e.Result.Action, e.Result.Message = "duplicate", "SHA1 一致，已删除来源重复文件"
+	e.Result = &MediaOrganizeResult{Status: e.Status, Action: action, Message: e.Message, At: time.Now(), Target: e.Target}
+	if action != "" {
+		e.Result.Message = mediaCompletionMessage(run.Rule.Storage, action)
 	}
 	if err := s.checkpoint(run); err != nil {
 		return err

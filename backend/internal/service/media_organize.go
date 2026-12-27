@@ -20,6 +20,7 @@ var ErrMediaOrganizeInput = errors.New("整理参数无效")
 var ErrMediaOrganizeBusy = errors.New("整理任务正在处理，请稍后重试")
 var ErrMediaOrganizeTaskNotFound = fmt.Errorf("%w：整理任务记录已移除", ErrMediaOrganizeInput)
 var errMediaTargetExists = errors.New("目标已存在，不覆盖")
+var errMediaTargetExistsDeleted = errors.New("目标已存在，已删除来源文件")
 var errMediaDuplicateDone = errors.New("已删除 SHA1 相同的来源重复文件")
 
 type MediaOrganizeRule struct {
@@ -43,6 +44,7 @@ type MediaOrganizeRule struct {
 	AttachmentGraceSeconds   int       `json:"attachmentGraceSeconds"`
 	NextScanAt               time.Time `json:"nextScanAt,omitempty"`
 	DeleteDuplicates         bool      `json:"deleteDuplicates,omitempty"`
+	TargetConflict           string    `json:"targetConflict,omitempty"`
 	LastScan                 time.Time `json:"lastScan"`
 }
 
@@ -285,8 +287,13 @@ func (s *MediaOrganizer) SaveRuleContext(ctx context.Context, rule MediaOrganize
 	if err := mediaValidateSchedule(rule.Storage, MediaOrganizeSchedule{rule.RealtimeEnabled, rule.ScheduleEnabled, rule.IntervalSeconds}); err != nil {
 		return rule, err
 	}
+	if rule.TargetConflict != "" && rule.TargetConflict != "delete_same" && rule.TargetConflict != "delete_source" {
+		return rule, ErrMediaOrganizeInput
+	}
 	if rule.Storage == "local" {
 		rule.DeleteDuplicates = false
+	} else {
+		rule.TargetConflict = ""
 	}
 	if rule.ID != "" {
 		s.mu.Lock()
@@ -578,6 +585,9 @@ func (s *MediaOrganizer) checkpoint(r *MediaOrganizeRun) error {
 				}
 			}
 			for _, entry := range published.Entries {
+				if published.Rule.Storage == "local" && entry.ResultCode == mediaSubtitleCollisionCode && entry.Status == "conflict" && entry.UpdatedAt.Equal(published.UpdatedAt) {
+					s.keepSubtitleConflictLocked(published.Rule, entry)
+				}
 				if entry.File.MediaType == "video" && entry.Status == "done" && !entry.Reference && !previousDone[entry.File.ID] {
 					resolved.Entries = append(resolved.Entries, entry)
 				}

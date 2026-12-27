@@ -40,10 +40,14 @@ func mediaLocalFailureEntry(e MediaOrganizeEntry) MediaOrganizeEntry {
 	return e
 }
 
+func mediaTransientQueryFailure(code, message string) bool {
+	return code == "METADATA_QUERY_FAILED" || strings.HasPrefix(message, "查询暂未完成")
+}
+
 func mediaTransientGroups(run *MediaOrganizeRun) map[string]bool {
 	groups := make(map[string]bool)
 	for _, g := range run.Groups {
-		if g.ResultCode == "METADATA_QUERY_FAILED" || strings.HasPrefix(g.Message, "查询暂未完成") {
+		if mediaTransientQueryFailure(g.ResultCode, g.Message) {
 			groups[g.ID] = true
 		}
 	}

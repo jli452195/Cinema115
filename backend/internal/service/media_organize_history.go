@@ -164,6 +164,19 @@ func (s *MediaOrganizer) taskPermissionsLocked(run MediaOrganizeRun) map[string]
 	return out
 }
 
+func mediaCompletionMessage(storage, action string) string {
+	switch action {
+	case "duplicate":
+		if storage == "local" {
+			return "内容一致，已删除来源重复文件"
+		}
+		return "SHA1 一致，已删除来源重复文件"
+	case "target_exists":
+		return errMediaTargetExistsDeleted.Error()
+	}
+	return ""
+}
+
 // 历史结果只取决于主文件；查看记录不读取网盘或 TMDB。
 func mediaTasks(run MediaOrganizeRun) []MediaOrganizeTask {
 	groups := make(map[string]MediaOrganizeGroup, len(run.Groups))
@@ -205,10 +218,7 @@ func mediaTasks(run MediaOrganizeRun) []MediaOrganizeTask {
 			if hasCompletion {
 				result = completed
 			}
-			result.Status, result.Message = "done", ""
-			if result.Action == "duplicate" {
-				result.Message = "SHA1 一致，已删除来源重复文件"
-			}
+			result.Status, result.Message = "done", mediaCompletionMessage(run.Rule.Storage, result.Action)
 		case mediaRunActive(run.Status) && (mediaHasTaskSelection(&run) && mediaSelectedTask(&run, e) || !mediaHasTaskSelection(&run) && (e.Status == "pending" || e.Status == "ready")):
 			result.Status, result.Message = "running", e.Message
 			if run.Status == "queued" {

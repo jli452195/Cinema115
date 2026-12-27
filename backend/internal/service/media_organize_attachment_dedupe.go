@@ -448,16 +448,7 @@ func (f *mediaOrganizeFiles) attachmentTargets(ctx context.Context, entry MediaO
 			return nil, err
 		}
 	} else if f.rule.Storage == "local" {
-		var resolved string
-		var err error
-		if directory == "." {
-			resolved, err = mediaLocalRoot(f.rule.Target)
-			if err == nil && resolved != f.rule.Target {
-				err = fmt.Errorf("整理目标目录已变化，请重新保存配置")
-			}
-		} else {
-			resolved, err = mediaLocalPath(f.rule.Target, directory, false)
-		}
+		resolved, err := mediaLocalTargetDirectory(f.rule.Target, entry.Relative, false)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
@@ -542,6 +533,10 @@ func mediaSubtitleTargetConflict(run *MediaOrganizeRun, entry MediaOrganizeEntry
 			continue
 		}
 		if run.Rule.Storage == "115" && target.ID == entry.File.ID || run.Rule.Storage == "cd2" && target.ID == entry.CD2FileID {
+			continue
+		}
+		// 普通同名字幕交给本地移动阶段核验，配对字幕仍须核对整组。
+		if stem == "" && run.Rule.Storage == "local" && run.Rule.TargetConflict != "" {
 			continue
 		}
 		if stem == "" && run.Rule.DeleteDuplicates &&

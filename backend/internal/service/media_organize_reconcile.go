@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -45,12 +44,8 @@ func mediaReusableFailure(old, current MediaOrganizeRun, e MediaOrganizeEntry, g
 	if old.Rule != current.Rule {
 		return false
 	}
-	for _, code := range []string{e.ResultCode, group.ResultCode} {
-		if code == "METADATA_QUERY_FAILED" || code == "TARGET_EXISTS" {
-			return false
-		}
-	}
-	if strings.HasPrefix(group.Message, "查询暂未完成") || strings.HasPrefix(e.Message, "查询暂未完成") {
+	if e.ResultCode == "TARGET_EXISTS" || group.ResultCode == "TARGET_EXISTS" ||
+		mediaTransientQueryFailure(e.ResultCode, e.Message) || mediaTransientQueryFailure(group.ResultCode, group.Message) {
 		return false
 	}
 	if current.Rule.Failure == "" {
