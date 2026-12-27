@@ -17,8 +17,27 @@ type MediaOrganizeFailure struct {
 	FileID        string `json:"fileId,omitempty"`
 	CD2FileID     string `json:"cd2FileId,omitempty"`
 	LocalIdentity string `json:"localIdentity,omitempty"`
+	RelativePath  string `json:"relativePath,omitempty"`
+	LocalModified int64  `json:"localModified,omitempty"`
 	Reason        string `json:"reason"`
 	Message       string `json:"message,omitempty"`
+}
+
+func mediaFailureRelative(e MediaOrganizeEntry) string {
+	if e.Failure != nil && e.Failure.RelativePath != "" {
+		return e.Failure.RelativePath
+	}
+	return e.File.SourcePath
+}
+
+// 保留文件可能是另一份同内容文件，原件的身份和时间仍用于比对历史来源。
+func mediaLocalFailureEntry(e MediaOrganizeEntry) MediaOrganizeEntry {
+	e.File.ID = mediaFailureRelative(e)
+	e.LocalIdentity = e.Failure.LocalIdentity
+	if e.Failure.LocalModified != 0 {
+		e.Modified = e.Failure.LocalModified
+	}
+	return e
 }
 
 func mediaTransientGroups(run *MediaOrganizeRun) map[string]bool {
@@ -152,8 +171,12 @@ func (s *MediaOrganizer) quarantineEntry(ctx context.Context, files *mediaOrgani
 			e.Failure.Reason = "相关视频需要人工处理"
 		}
 	}
-	work, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	work := ctx
+	if run.Rule.Storage != "local" {
+		var cancel context.CancelFunc
+		work, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	var saveErr error
 	err := func() error {
 		var release func()
@@ -177,6 +200,37 @@ func (s *MediaOrganizer) quarantineEntry(ctx context.Context, files *mediaOrgani
 				return err
 			}
 		}
+		if run.Rule.Storage == "local" {
+			// 本地在发布时检查占用，避免预检查漏掉并发创建的同名文件。
+			plan.Relative = mediaFailureRelative(plan)
+			target.localCheckpoint = func(actual MediaOrganizeEntry, identity string) error {
+				e.Failure.RelativePath, e.Failure.LocalIdentity = actual.Relative, identity
+				saveErr = s.checkpoint(run)
+				return saveErr
+			}
+			ext := path.Ext(e.File.SourcePath)
+			stem := strings.TrimSuffix(e.File.SourcePath, ext)
+			for n := 1; n <= 200; n++ {
+				if n > 1 {
+					plan.Relative = fmt.Sprintf("%s (冲突 %d)%s", stem, n, ext)
+					if err := target.conflict(work, plan); errors.Is(err, errMediaTargetExists) {
+						continue
+					} else if err != nil {
+						return err
+					}
+				}
+				e.Failure.State, e.Failure.RelativePath = "moving", plan.Relative
+				if saveErr = s.checkpoint(run); saveErr != nil {
+					return saveErr
+				}
+				err := target.move(work, plan)
+				if !errors.Is(err, errMediaTargetExists) || e.Failure.LocalIdentity != "" {
+					return err
+				}
+			}
+			e.Failure.State = "pending"
+			return fmt.Errorf("失败目录没有可用的冲突文件名: %w", errMediaTargetExists)
+		}
 		if !moving {
 			if err := target.conflict(work, plan); err != nil {
 				return err
@@ -185,14 +239,6 @@ func (s *MediaOrganizer) quarantineEntry(ctx context.Context, files *mediaOrgani
 		e.Failure.State = "moving"
 		if saveErr = s.checkpoint(run); saveErr != nil {
 			return saveErr
-		}
-		if run.Rule.Storage == "local" {
-			// 先保存隔离目标身份再删源，跨文件系统复制中断也可严格恢复。
-			target.localCheckpoint = func(_ MediaOrganizeEntry, identity string) error {
-				e.Failure.LocalIdentity = identity
-				saveErr = s.checkpoint(run)
-				return saveErr
-			}
 		}
 		if err := target.move(work, plan); err != nil {
 			var receipt *mediaDuplicateReceipt
@@ -218,7 +264,7 @@ func (s *MediaOrganizer) quarantineEntry(ctx context.Context, files *mediaOrgani
 	} else {
 		e.Failure.Message = organizePublicError(err, files.cookie)
 	}
-	e.Result = &MediaOrganizeResult{Status: "error", Message: e.Failure.Reason, At: time.Now(), Target: path.Join(run.Rule.Failure, e.File.SourcePath)}
+	e.Result = &MediaOrganizeResult{Status: "error", Message: e.Failure.Reason, At: time.Now(), Target: path.Join(run.Rule.Failure, mediaFailureRelative(*e))}
 	if err := s.checkpoint(run); err != nil {
 		return false, err
 	}

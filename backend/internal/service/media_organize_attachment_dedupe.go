@@ -718,10 +718,20 @@ func (f *mediaOrganizeFiles) attachmentMissingSnapshot(ctx context.Context, expe
 
 func (f *mediaOrganizeFiles) attachmentSource(ctx context.Context, entry MediaOrganizeEntry) (*MediaAttachmentFileSnapshot, error) {
 	root, parent := f.rule.Source, entry.File.ParentID
+	relative := entry.File.SourcePath
+	localSnapshot, localIdentity := f.localSnapshots[entry.File.ID], f.localSnapshotKeys[entry.File.ID]
 	if entry.Failure != nil && entry.Failure.State == "stored" {
 		root, parent = f.rule.Failure, entry.Failure.ParentID
+		if f.rule.Storage == "local" {
+			// 隔离后的来源按实际保留文件核验，原扫描快照只适用于原路径。
+			entry = mediaLocalFailureEntry(entry)
+			relative, localSnapshot, localIdentity = entry.File.ID, nil, entry.LocalIdentity
+			if localIdentity == "" {
+				return nil, fmt.Errorf("隔离附件缺少保留文件身份，保留来源")
+			}
+		}
 	}
-	full := path.Join(filepath.ToSlash(root), entry.File.SourcePath)
+	full := path.Join(filepath.ToSlash(root), relative)
 	expectedID, modified := entry.File.ID, entry.Modified
 	if f.rule.Storage == "115" && entry.Failure != nil && entry.Failure.State == "stored" && entry.Failure.FileID != "" {
 		expectedID = entry.Failure.FileID
@@ -744,7 +754,7 @@ func (f *mediaOrganizeFiles) attachmentSource(ctx context.Context, entry MediaOr
 	missing := func() (*MediaAttachmentFileSnapshot, error) {
 		identity := expectedID
 		if f.rule.Storage == "local" {
-			identity = f.localSnapshotKeys[entry.File.ID]
+			identity = localIdentity
 		}
 		if identity == "" {
 			return nil, fmt.Errorf("来源附件已不存在，无法核对原文件身份")
@@ -752,7 +762,7 @@ func (f *mediaOrganizeFiles) attachmentSource(ctx context.Context, entry MediaOr
 		return nil, f.attachmentMissingSnapshot(ctx, MediaAttachmentFileSnapshot{Path: full, ParentID: parent, ID: identity, Name: path.Base(full)})
 	}
 	if f.rule.Storage == "local" {
-		resolved, err := mediaLocalPath(root, entry.File.SourcePath, false)
+		resolved, err := mediaLocalPath(root, relative, false)
 		if errors.Is(err, os.ErrNotExist) {
 			return missing()
 		}
@@ -764,7 +774,7 @@ func (f *mediaOrganizeFiles) attachmentSource(ctx context.Context, entry MediaOr
 		if err != nil {
 			return nil, err
 		}
-		if !info.Mode().IsRegular() || f.localSnapshots[entry.File.ID] != nil && !os.SameFile(f.localSnapshots[entry.File.ID], info) {
+		if !info.Mode().IsRegular() || localSnapshot != nil && !os.SameFile(localSnapshot, info) {
 			return nil, fmt.Errorf("待处理附件的来源身份已变化")
 		}
 	}
@@ -807,8 +817,8 @@ func (f *mediaOrganizeFiles) attachmentSource(ctx context.Context, entry MediaOr
 		valid := file.Size == entry.File.Size
 		if f.rule.Storage == "local" {
 			valid = valid && file.Modified == modified
-			if identity := f.localSnapshotKeys[entry.File.ID]; identity != "" {
-				valid = valid && file.ID == identity
+			if localIdentity != "" {
+				valid = valid && file.ID == localIdentity
 			}
 		} else {
 			valid = valid && expectedID != "" && file.ID == expectedID

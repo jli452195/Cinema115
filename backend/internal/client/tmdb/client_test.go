@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,35 @@ func TestBrowseQueriesCacheAndNormalization(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatal("重复查询没有命中缓存")
+	}
+}
+
+func TestSearchYearParameters(t *testing.T) {
+	now := time.Now().Year()
+	for _, tc := range []struct{ kind, year, field, other string }{
+		{"movie", "1900", "year", "first_air_date_year"},
+		{"tv", strconv.Itoa(now + 2), "first_air_date_year", "year"},
+	} {
+		endpoint, q, err := optionsQuery(Options{Kind: tc.kind, Year: tc.year, Query: "片名", Page: 2})
+		if err != nil || endpoint != "/search/"+tc.kind || q.Get(tc.field) != tc.year || q.Has(tc.other) || q.Has("primary_release_year") || q.Get("query") != "片名" || q.Get("page") != "2" {
+			t.Fatalf("按年搜索参数错误: %s %v %v", endpoint, q, err)
+		}
+	}
+	for _, bad := range []Options{
+		{Kind: "multi", Query: "片名", Year: "2024", Page: 1},
+		{Kind: "movie", Query: "片名", Year: "2024", Genre: "16", Page: 1},
+		{Kind: "tv", Query: "片名", Year: "2024", Region: "CN", Page: 1},
+		{Kind: "movie", Query: "片名", Year: "2024", Sort: "latest", Page: 1},
+		{Kind: "tv", Year: strconv.Itoa(now + 1), Page: 1},
+	} {
+		if _, _, err := optionsQuery(bad); !errors.Is(err, ErrInput) {
+			t.Fatalf("未拒绝无效筛选: %+v", bad)
+		}
+	}
+	for _, year := range []string{"1899", "202", "20x4", "02024", "+2024", strconv.Itoa(now + 3)} {
+		if _, _, err := optionsQuery(Options{Kind: "movie", Query: "片名", Year: year, Page: 1}); !errors.Is(err, ErrInput) {
+			t.Fatalf("未拒绝无效搜索年份 %q", year)
+		}
 	}
 }
 

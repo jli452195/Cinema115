@@ -64,6 +64,7 @@ type mediaRegressionWork struct {
 
 type mediaRegressionMetadata struct {
 	works                                []mediaRegressionWork
+	firstQuery, lastQuery                tmdb.Options
 	browseCalls, detailCalls, aliasCalls int
 }
 
@@ -83,7 +84,7 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 	weaver.EpisodeCount, weaver.Seasons[0].EpisodeCount = 36, 36
 	champ := tv(201718, "天涯赤子心", "天涯赤子心", "2010-11-12", 1)
 	champ.EpisodeCount, champ.Seasons[0].EpisodeCount = 38, 38
-	return &mediaRegressionMetadata{works: []mediaRegressionWork{
+	f := &mediaRegressionMetadata{works: []mediaRegressionWork{
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 18707, Kind: "movie", Title: "夏日福星", OriginalTitle: "夏日福星", Date: "1985-08-15"}}, aliases: []string{"Twinkle, Twinkle, Lucky Stars"}},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 10348, Kind: "movie", Title: "霹雳火", OriginalTitle: "霹靂火", Date: "1995-08-05"}}, aliases: []string{"Thunderbolt"}},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 18767, Kind: "movie", Title: "火烧岛", OriginalTitle: "火燒島", Date: "1991-03-28"}}},
@@ -115,26 +116,45 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 		// 无显式标识的方括号样本使用本地测试编号，不依赖线上元数据。
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 90000001, Kind: "movie", Title: "超时空辉夜姬！", Date: "2026-01-22"}}, aliases: []string{"Cosmic Princess Kaguya"}},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 90000002, Kind: "movie", Title: "美人猎色", Date: "1994-01-01"}}},
+		// 数字片名与发行年相同，使用本地测试编号核对完整标题。
+		{detail: tmdb.Detail{Item: tmdb.Item{ID: 90000006, Kind: "movie", Title: "Dracula 2000", Date: "2000-12-22"}}},
 	}}
+	// 无年份搜索的前两页全部为同名旧片，目标作品只能从第三页或按年搜索召回。
+	for year := 1970; year <= 2024; year++ {
+		item := tmdb.Item{ID: 91000000 + year, Kind: "movie", Title: "Killing Time", Date: strconv.Itoa(year) + "-01-01"}
+		f.works = append(f.works, mediaRegressionWork{detail: tmdb.Detail{Item: item}})
+	}
+	f.works = append(f.works, mediaRegressionWork{
+		detail:  tmdb.Detail{Item: tmdb.Item{ID: 1376681, Kind: "movie", Title: "杀戮时刻", OriginalTitle: "킬링타임", Date: "2026-10-21"}},
+		aliases: []string{"Killing Time"},
+	})
+	return f
 }
 
 func (f *mediaRegressionMetadata) Browse(ctx context.Context, options tmdb.Options) (*tmdb.Page, error) {
 	f.browseCalls++
+	if f.browseCalls == 1 {
+		f.firstQuery = options
+	}
+	f.lastQuery = options
+	queryKey := mediafacts.NameKey(options.Query)
 	items := make([]tmdb.Item, 0, 2)
 	for _, work := range f.works {
-		if options.Kind != "multi" && options.Kind != work.detail.Kind {
+		if options.Kind != "multi" && options.Kind != work.detail.Kind || options.Year != "" && mediaRecognitionYear(work.detail.Date) != options.Year {
 			continue
 		}
 		names := append([]string{work.detail.Title, work.detail.OriginalTitle}, work.aliases...)
 		names = append(names, work.queries...)
 		for _, name := range names {
-			if mediafacts.NameKey(options.Query) == mediafacts.NameKey(name) {
+			if queryKey == mediafacts.NameKey(name) {
 				items = append(items, work.detail.Item)
 				break
 			}
 		}
 	}
-	return &tmdb.Page{Items: items, Page: options.Page, TotalPages: 1}, ctx.Err()
+	start := min((options.Page-1)*mediaRecognitionPageSize, len(items))
+	end := min(start+mediaRecognitionPageSize, len(items))
+	return &tmdb.Page{Items: items[start:end], Page: options.Page, Total: len(items), TotalPages: (len(items) + mediaRecognitionPageSize - 1) / mediaRecognitionPageSize}, ctx.Err()
 }
 
 func (f *mediaRegressionMetadata) Details(ctx context.Context, kind string, id int) (*tmdb.Detail, error) {
@@ -199,6 +219,9 @@ func TestMediaOrganizeRegressionCorpus(t *testing.T) {
 				t.Fatalf("单文件样本分组错误: %+v", run)
 			}
 			group, file := run.Groups[0], run.Entries[0].File
+			if tc.work == "movie:1376681" && (metadata.browseCalls != 1 || metadata.aliasCalls != 1 || metadata.detailCalls != 1) {
+				t.Fatalf("同年别名命中只应各查询一次，搜索=%d 别名=%d 详情=%d 识别=%+v", metadata.browseCalls, metadata.aliasCalls, metadata.detailCalls, group)
+			}
 			if group.Kind+":"+strconv.Itoa(group.TMDBID) != tc.work {
 				t.Fatalf("作品识别回归: got=%+v want=%s", group, tc.work)
 			}

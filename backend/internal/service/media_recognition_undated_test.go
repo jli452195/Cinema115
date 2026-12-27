@@ -113,20 +113,22 @@ func TestMediaRecognitionUndatedRequiresExactNameOrAlias(t *testing.T) {
 
 func TestMediaRecognitionUndatedWeakHintsAndTruncation(t *testing.T) {
 
-	t.Run("无合格候选时仍限制详情请求数", func(t *testing.T) {
-		items := make([]tmdb.Item, mediaRecognitionDetailLimit+1)
-		for i := range items {
-			items[i] = tmdb.Item{ID: i + 1, Kind: "tv", Title: "Show"}
-		}
-		f := newMediaDecisionMetadata(items...)
-		for _, detail := range f.details {
-			detail.Genres = []tmdb.Genre{{ID: 16}}
-		}
-		match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.Identity{Name: "Show", Kind: "tv", ContentType: "live_action"})
-		if err == nil || match != nil || decision.ResultCode != "METADATA_QUERY_FAILED" || f.detailCalls != mediaRecognitionDetailLimit {
-			t.Fatalf("寻找合格候选不得超出详情预算: %+v %+v %v calls=%d", match, decision, err, f.detailCalls)
-		}
-	})
+	for _, year := range []string{"", "2026"} {
+		t.Run("无合格候选时仍限制详情请求数"+year, func(t *testing.T) {
+			items := make([]tmdb.Item, mediaRecognitionDetailLimit+1)
+			for i := range items {
+				items[i] = tmdb.Item{ID: i + 1, Kind: "movie", Title: "Show", Date: year}
+			}
+			f := newMediaDecisionMetadata(items...)
+			for _, detail := range f.details {
+				detail.Genres = []tmdb.Genre{{ID: 16}}
+			}
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.Identity{Name: "Show", Kind: "movie", Year: year, ContentType: "live_action"})
+			if err != nil || match != nil || decision.ResultCode != "SEARCH_INCOMPLETE" || !strings.Contains(decision.Message, "同名候选过多") || f.detailCalls != mediaRecognitionDetailLimit || len(f.queries) != 1 {
+				t.Fatalf("寻找合格候选不得超出详情预算: %+v %+v %v calls=%d", match, decision, err, f.detailCalls)
+			}
+		})
+	}
 	t.Run("丢弃无关目录年份后取首个合格候选", func(t *testing.T) {
 		f := newMediaDecisionMetadata(
 			tmdb.Item{ID: 1, Kind: "tv", Title: "Show", Date: "2013-01-01"},
@@ -137,8 +139,9 @@ func TestMediaRecognitionUndatedWeakHintsAndTruncation(t *testing.T) {
 		}
 		identity := mediafacts.Identity{Name: "Show", Year: "2021", YearFromParent: true, ParentName: "Uploads", Kind: "tv", Season: 1, SeasonExplicit: true}
 		match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
-		if err != nil || match == nil || match.Detail.ID != 1 || decision.ResultCode != "TITLE_EXACT" || f.detailCalls != 1 {
-			t.Fatalf("无关目录年份应跳过，明确季号仍需验证: %+v %+v %v", match, decision, err)
+		if err != nil || match == nil || match.Detail.ID != 1 || decision.ResultCode != "TITLE_EXACT" || f.detailCalls != 1 ||
+			len(f.queries) != 1 || f.queries[0].Kind != "tv" || f.queries[0].Year != "" {
+			t.Fatalf("无关目录年份不能限制搜索，明确季号仍需验证: %+v %+v %v 搜索=%+v", match, decision, err, f.queries)
 		}
 	})
 	t.Run("数字标题未查完不能改用年份解释", func(t *testing.T) {

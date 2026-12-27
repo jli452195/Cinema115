@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -101,6 +102,9 @@ type mediaOrganizeFiles struct {
 	deferSubtitles       bool
 	scanProgress         func(int, string)
 	localCheckpoint      func(MediaOrganizeEntry, string) error
+	filterFailures       func(context.Context, []MediaOrganizeEntry) ([]MediaOrganizeEntry, error)
+	templates            mediaScanTemplates
+	namingRevision       string
 	cloudEmpty           *media115EmptyState
 }
 
@@ -255,7 +259,11 @@ func (f *mediaOrganizeFiles) scan(ctx context.Context) ([]MediaOrganizeEntry, er
 		if factsErr != nil {
 			return nil, factsErr
 		}
-		return f.holdLocalCompanions(out, pending), nil
+		out = f.holdLocalCompanions(out, pending)
+		if f.filterFailures != nil {
+			return f.filterFailures(ctx, out)
+		}
+		return out, nil
 	}
 	if f.rule.Storage == "local" {
 		f.localSnapshots = make(map[string]os.FileInfo)
@@ -487,6 +495,9 @@ func (f *mediaOrganizeFiles) scan(ctx context.Context) ([]MediaOrganizeEntry, er
 	if factsErr != nil {
 		return nil, factsErr
 	}
+	if f.filterFailures != nil {
+		return f.filterFailures(ctx, out)
+	}
 	return out, nil
 }
 
@@ -595,7 +606,7 @@ func (f *mediaOrganizeFiles) move(ctx context.Context, e MediaOrganizeEntry) err
 		current := *f
 		current.rule.Source, current.rule.SourceID = f.rule.Failure, f.rule.FailureID
 		if f.rule.Storage == "local" {
-			e.LocalIdentity = e.Failure.LocalIdentity
+			e = mediaLocalFailureEntry(e)
 			current.localSnapshots, current.localSnapshotKeys = nil, nil
 		}
 		e.File.ParentID = e.Failure.ParentID
@@ -777,7 +788,8 @@ func (f *mediaOrganizeFiles) moveLocal(ctx context.Context, e MediaOrganizeEntry
 		// 隔离移动的来源消失时，仅接受持久化的原件或隔离目标身份。
 		if errors.Is(err, os.ErrNotExist) && e.Failure != nil && e.Failure.State == "moving" {
 			if e.Failure.LocalIdentity != "" {
-				expected = e.Failure.LocalIdentity
+				e = mediaLocalFailureEntry(e)
+				expected = e.LocalIdentity
 			}
 			target, checkErr := mediaLocalPath(f.rule.Target, e.Relative, false)
 			if checkErr == nil {
@@ -822,22 +834,40 @@ func (f *mediaOrganizeFiles) moveLocal(ctx context.Context, e MediaOrganizeEntry
 	if !mediaWithin(f.rule.Target, target) {
 		return ErrMediaOrganizeInput
 	}
+	if filepath.Clean(source) == target {
+		return fmt.Errorf("来源与目标路径相同")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// 已保存目标身份的隔离意图允许继续删源，覆盖发布后、删源前退出的窗口。
 	publishedIdentity := ""
-	if e.Failure != nil && e.Failure.State == "moving" && e.Failure.LocalIdentity != "" {
-		if actual, statErr := os.Lstat(target); statErr == nil {
-			if err := mediaLocalEntryMatches(target, actual, e, e.Failure.LocalIdentity); err != nil {
+	isolating := e.Failure != nil && e.Failure.State == "moving"
+	if actual, statErr := os.Lstat(target); statErr == nil {
+		if !isolating || !actual.Mode().IsRegular() || actual.Size() != info.Size() {
+			return errMediaTargetExists
+		}
+		if e.Failure.LocalIdentity != "" {
+			if err := mediaLocalEntryMatches(target, actual, mediaLocalFailureEntry(e), e.Failure.LocalIdentity); err != nil {
 				return errMediaTargetExists
 			}
 			publishedIdentity = e.Failure.LocalIdentity
+		} else {
+			publishedIdentity, err = mediaCompareLocalFailure(ctx, source, target, info, actual)
+			if err != nil {
+				return err
+			}
+			current, err := os.Lstat(source)
+			if err != nil || !os.SameFile(info, current) || mediaLocalEntryMatches(source, current, e, expected) != nil {
+				return fmt.Errorf("比对时来源文件已变化，保留来源")
+			}
+			e.Failure.LocalModified = actual.ModTime().UnixNano()
 		}
-	}
-	if publishedIdentity == "" {
-		if _, statErr := os.Lstat(target); statErr == nil {
-			return errMediaTargetExists
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	} else {
+		if isolating && e.Failure.LocalIdentity != "" {
+			return fmt.Errorf("已确认的隔离文件已不存在，保留来源")
 		}
 		linked, err := mediaLinkLocalFile(ctx, source, target, info, e, expected)
 		if err != nil {
@@ -860,6 +890,20 @@ func (f *mediaOrganizeFiles) moveLocal(ctx context.Context, e MediaOrganizeEntry
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if isolating {
+		retained := mediaLocalFailureEntry(e)
+		full, err := mediaLocalPath(f.rule.Target, e.Relative, false)
+		if err != nil {
+			return err
+		}
+		actual, err := os.Lstat(full)
+		if err != nil || mediaLocalEntryMatches(full, actual, retained, publishedIdentity) != nil {
+			return fmt.Errorf("隔离文件已变化，未删除来源")
+		}
+		if _, err := mediaLocalPath(f.rule.Source, e.File.ID, false); err != nil {
+			return err
+		}
+	}
 	current, err := os.Lstat(source)
 	if err != nil || !os.SameFile(info, current) || mediaLocalEntryMatches(source, current, e, expected) != nil {
 		return fmt.Errorf("来源文件已变化，未删除来源")
@@ -868,6 +912,66 @@ func (f *mediaOrganizeFiles) moveLocal(ctx context.Context, e MediaOrganizeEntry
 		return fmt.Errorf("目标已生成，来源删除失败: %w", err)
 	}
 	return nil
+}
+
+// 按固定大小分块比对，两个文件都必须保持扫描时的身份、长度和修改时间。
+func mediaCompareLocalFailure(ctx context.Context, source, target string, before, existing os.FileInfo) (string, error) {
+	if os.SameFile(before, existing) && strings.EqualFold(filepath.Base(source), filepath.Base(target)) {
+		a, err := os.Stat(filepath.Dir(source))
+		if err != nil {
+			return "", err
+		}
+		b, err := os.Stat(filepath.Dir(target))
+		if err != nil {
+			return "", err
+		}
+		if os.SameFile(a, b) {
+			return "", fmt.Errorf("来源与隔离文件路径相同")
+		}
+	}
+	identity, err := mediaLocalFileIdentityKey(target, existing)
+	if err != nil {
+		return "", err
+	}
+	left, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	defer left.Close()
+	right, err := os.Open(target)
+	if err != nil {
+		return "", err
+	}
+	defer right.Close()
+	stable := func(file *os.File, original os.FileInfo) bool {
+		info, err := file.Stat()
+		return err == nil && info.Mode().IsRegular() && os.SameFile(info, original) &&
+			info.Size() == original.Size() && info.ModTime().Equal(original.ModTime())
+	}
+	if !stable(left, before) || !stable(right, existing) {
+		return "", fmt.Errorf("比对前文件已变化，保留来源")
+	}
+	a, b := make([]byte, 128*1024), make([]byte, 128*1024)
+	for remaining := before.Size(); remaining > 0; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n := min(remaining, int64(len(a)))
+		if _, err := io.ReadFull(left, a[:n]); err != nil {
+			return "", err
+		}
+		if _, err := io.ReadFull(right, b[:n]); err != nil {
+			return "", err
+		}
+		if !bytes.Equal(a[:n], b[:n]) {
+			return "", errMediaTargetExists
+		}
+		remaining -= n
+	}
+	if !stable(left, before) || !stable(right, existing) {
+		return "", fmt.Errorf("比对时文件已变化，保留来源")
+	}
+	return identity, nil
 }
 
 // 先把来源固定为受控临时硬链接，再核验身份并发布，避免直接改名搬走同名替代文件。

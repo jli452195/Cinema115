@@ -233,6 +233,22 @@ func mediaStoredSettings(raw []byte) (mediaOrganizeSettings, error) {
 func (s *MediaOrganizer) persistSQLiteLocked(changed []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if len(changed) == 1 {
+		for _, run := range s.doc.Runs {
+			if run.ID != changed[0] || run.Status != "partial" && run.Status != "failed" || mediaHasTaskSelection(&run) ||
+				run.Trigger != "schedule" && run.Trigger != "realtime" && run.Trigger != "manual" || s.eventRecoveryPendingLocked(run.ID) ||
+				!slices.ContainsFunc(run.Entries, mediaFinishedScanFailure) {
+				continue
+			}
+			defer s.releaseHistoryLocked()
+			merged, err := s.mergeScanFailuresLocked(ctx, run)
+			if err != nil {
+				return err
+			}
+			changed = append(changed, merged...)
+			break
+		}
+	}
 	return s.persistSQLiteLockedContext(ctx, changed)
 }
 
@@ -270,24 +286,27 @@ func (s *MediaOrganizer) persistSQLiteRecoveryLockedContext(ctx context.Context,
 	}
 	updates := make([]storage.MediaOrganizeRunRow, 0, len(changed))
 	removed := []string{}
+	positions := make(map[string]int, len(s.doc.Runs))
+	for i := range s.doc.Runs {
+		positions[s.doc.Runs[i].ID] = i
+	}
 	for _, id := range changed {
 		if s.eventRecoveryPendingLocked(id) && !slices.Contains(retired, id) {
 			continue
 		}
-		var found *MediaOrganizeRun
-		for i := range s.doc.Runs {
-			if s.doc.Runs[i].ID == id {
-				found = &s.doc.Runs[i]
-				break
-			}
-		}
-		if found == nil {
+		i, exists := positions[id]
+		if !exists {
 			removed = append(removed, id)
 			continue
 		}
+		found := &s.doc.Runs[i]
 		row, err := mediaRunRow(*found)
 		if err != nil {
 			return err
+		}
+		if (found.Trigger == "schedule" || found.Trigger == "realtime") && found.Status == "completed" && len(row.Tasks) == 0 && row.Cleanup == "" {
+			removed = append(removed, id)
+			continue
 		}
 		updates = append(updates, row)
 	}

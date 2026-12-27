@@ -46,6 +46,46 @@ func TestResolveIdentityUsesDirectoryRolesAndAllAncestors(t *testing.T) {
 	}
 }
 
+func TestResolveIdentityParentConfirmsFilenameYear(t *testing.T) {
+	for _, tc := range []struct{ file, dir, name, parent, chinese, english string }{
+		{"Killing.Time.2026.1080p.AMZN.WEB-DL.DDP2.0.H.264-COKEMV.strm", "杀戮时刻 (2026)", "Killing Time", "杀戮时刻", "", ""},
+		{"杀戮时刻.Killing.Time.2026.1080p.strm", "杀戮时刻 (2026)", "杀戮时刻 Killing Time", "杀戮时刻", "杀戮时刻", "Killing Time"},
+		{"Killing.Time.2026.1080p.strm", "Killing Time (2026)", "Killing Time", "", "", ""},
+	} {
+		ctx, err := ParseDirectoryContext("/root", tc.dir+"/"+tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ResolveIdentity(tc.file, ctx)
+		if got.Name != tc.name || got.ParentName != tc.parent || got.ChineseTitle != tc.chinese || got.EnglishTitle != tc.english ||
+			got.Year != "2026" || !got.YearExplicit || !got.YearFromParent || got.YearSource != "parent:1" ||
+			got.AlternativeName != "" || got.AlternativeYear != "" || got.AlternativeChineseTitle != "" || got.AlternativeEnglishTitle != "" {
+			t.Fatalf("目录年份未正确印证文件裸年份: %+v", got)
+		}
+	}
+	for _, title := range []string{"Blade Runner 2049", "1917", "2001", "12 12 12"} {
+		ctx, err := ParseDirectoryContext("/root", title+" (2017)/"+title+".mkv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveIdentity(title+".mkv", ctx); got.Name != title {
+			t.Fatalf("异年目录不能截断数字片名 %q: %+v", title, got)
+		}
+	}
+}
+
+func TestResolveIdentityPreservesRepeatedNumericTitle(t *testing.T) {
+	ctx, err := ParseDirectoryContext("/root", "Dracula 2000 (2000)/Dracula.2000.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ResolveIdentity("Dracula.2000.mkv", ctx)
+	if got.Name != "Dracula 2000" || got.ParentName != "" || got.Year != "2000" || !got.YearExplicit || !got.YearFromParent ||
+		got.AlternativeName != "Dracula" || got.AlternativeYear != "2000" {
+		t.Fatalf("父目录整名印证数字片名时应保留完整标题优先级: %+v", got)
+	}
+}
+
 func TestResolveIdentityYearEvidenceFollowsSelectedYear(t *testing.T) {
 	for _, tc := range []struct {
 		file, work, year string

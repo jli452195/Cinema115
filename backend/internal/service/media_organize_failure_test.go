@@ -86,26 +86,54 @@ func TestMediaOrganizerFailureDirectoryCorrectionAndRestart(t *testing.T) {
 }
 
 func TestMediaOrganizerFailureDirectoryConflictAndTransient(t *testing.T) {
-	t.Run("conflict keeps companion and destination", func(t *testing.T) {
+	t.Run("同名异内容保留旧文件并隔离视频与字幕", func(t *testing.T) {
 		s, f, _, rule := newMediaOrganizeTest(t)
 		f.items = nil
 		rule.Failure = t.TempDir()
 		rule, _ = s.SaveRule(rule)
 		mediaTestFile(t, rule.Source, "Unknown.S01E01.mkv", "source")
 		mediaTestFile(t, rule.Source, "Unknown.S01E01.ass", "subtitle")
-		mediaTestFile(t, rule.Failure, "Unknown.S01E01.mkv", "existing")
+		mediaTestFile(t, rule.Failure, "Unknown.S01E01.mkv", "before")
+		mediaTestFile(t, rule.Failure, "Unknown.S01E01 (冲突 2).mkv", "existing")
+		mediaTestFile(t, rule.Failure, "Unknown.S01E01.ass", "original")
 		run, _ := s.Start(rule.ID)
 		mediaTestProcess(t, s, &run, "auto")
 		for _, name := range []string{"Unknown.S01E01.mkv", "Unknown.S01E01.ass"} {
-			if _, err := os.Stat(filepath.Join(rule.Source, name)); err != nil {
-				t.Fatal("failed quarantine must retain video and companion", err)
+			if _, err := os.Stat(filepath.Join(rule.Source, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("成功隔离后来源应消失", err)
 			}
 		}
-		if data, _ := os.ReadFile(filepath.Join(rule.Failure, "Unknown.S01E01.mkv")); string(data) != "existing" {
-			t.Fatal("failure destination overwritten")
+		for name, want := range map[string]string{
+			"Unknown.S01E01.mkv": "before", "Unknown.S01E01 (冲突 2).mkv": "existing", "Unknown.S01E01.ass": "original",
+			"Unknown.S01E01 (冲突 3).mkv": "source", "Unknown.S01E01 (冲突 2).ass": "subtitle",
+		} {
+			if data, err := os.ReadFile(filepath.Join(rule.Failure, name)); err != nil || string(data) != want {
+				t.Fatal("隔离文件或原文件内容不匹配", name, string(data), err)
+			}
 		}
-		if run.Entries[0].Failure.Message == "" {
-			t.Fatal("quarantine error missing")
+		for _, e := range run.Entries {
+			if e.Failure == nil || e.Failure.State != "stored" || e.Failure.Message != "" || e.Failure.LocalIdentity == "" ||
+				e.Result == nil || filepath.Clean(e.Result.Target) != filepath.Join(rule.Failure, e.Failure.RelativePath) {
+				t.Fatal("必须记录实际隔离路径和身份", e)
+			}
+		}
+		_, err := s.Retry(run.ID, MediaOrganizeCorrection{FileID: run.Entries[0].File.ID, Kind: "tv", TMDBID: 42})
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry, err := s.Snapshot(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mediaTestProcess(t, s, &retry, "retry")
+		for _, e := range retry.Entries {
+			if e.Status != "done" {
+				t.Fatal("纠正后应从实际隔离位置取回视频和字幕", e)
+			}
+			want := map[string]string{"video": "source", "subtitle": "subtitle"}[e.File.MediaType]
+			if data, err := os.ReadFile(e.Target); err != nil || string(data) != want {
+				t.Fatal("纠正不得取错同名文件", e, string(data), err)
+			}
 		}
 	})
 	t.Run("metadata timeout retains source and retries", func(t *testing.T) {

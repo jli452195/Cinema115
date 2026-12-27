@@ -96,6 +96,13 @@ func ResolveIdentity(name string, ctx DirectoryContext) Identity {
 // ResolveFilenameIdentity 仅按字段补缺；文件的明确声明始终优先，身份冲突保留可见。
 func ResolveFilenameIdentity(facts FilenameFacts, ctx DirectoryContext) Identity {
 	out, inherited := facts.Identity, ctx.Identity
+	// 目录整名与文件一致时保留数字片名，否则可用相同的明确目录年份印证文件裸年份。
+	if out.AlternativeName != "" && out.AlternativeYear != "" && inherited.YearExplicit && inherited.Year == out.AlternativeYear &&
+		NameKey(inherited.Name) != NameKey(out.Name) {
+		out.Name, out.ChineseTitle, out.EnglishTitle = out.AlternativeName, out.AlternativeChineseTitle, out.AlternativeEnglishTitle
+		out.AlternativeName, out.AlternativeYear = "", ""
+		out.AlternativeChineseTitle, out.AlternativeEnglishTitle = "", ""
+	}
 	// 只有文件整名印证目录的去年份标题时才采用裸年份，重复的数字片名仍保留原义。
 	if inherited.AlternativeYear != "" && out.Name != "" && out.AlternativeYear == "" &&
 		NameKey(out.Name) == NameKey(inherited.AlternativeName) && (out.Year == "" || out.Year == inherited.AlternativeYear) {

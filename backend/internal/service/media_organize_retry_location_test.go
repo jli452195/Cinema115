@@ -30,11 +30,16 @@ func TestMediaRetryLocationOlderFailureUsesConfirmedIsolation(t *testing.T) {
 	}
 	mediaTestProcess(t, s, &first, "auto")
 	metadata.err = nil
+	// 模拟历史批次仍受执行保护，第二轮收敛不能清掉第一轮，随后验证旧记录继承。
+	s.inFlight = map[string]map[string]int{first.ID: {"season/Unknown.S01E01.strm": 1}}
+	mediaTestFile(t, rule.Failure, "season/Unknown.S01E01.strm", "另一个文件")
+	mediaTestFile(t, rule.Failure, "season/Unknown.S01E01.ass", "season/Unknown.S01E01.ass")
 	second, err := s.Start(rule.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mediaTestProcess(t, s, &second, "auto")
+	delete(s.inFlight, first.ID)
 	for _, entry := range second.Entries {
 		if entry.File.MediaType != "cleanup" && (entry.Failure == nil || entry.Failure.State != "stored") {
 			t.Fatal("第二轮应有已确认的隔离位置", entry)
@@ -61,6 +66,9 @@ func TestMediaRetryLocationOlderFailureUsesConfirmedIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(rule.Failure, "season/Unknown.S01E01.ass")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("关联字幕应随选中视频从隔离位置恢复", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(rule.Failure, selected)); err != nil || string(data) != "另一个文件" {
+		t.Fatal("原同名文件不得被继承", string(data), err)
 	}
 	if _, err := os.Stat(filepath.Join(rule.Failure, "season/Other.S01E02.strm")); err != nil {
 		t.Fatal("未选中的另一视频不能恢复或移动", err)

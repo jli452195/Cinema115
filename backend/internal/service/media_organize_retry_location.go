@@ -114,7 +114,8 @@ func (f *mediaOrganizeFiles) verifyRetryLocation(ctx context.Context, original, 
 		if !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
-		full, err := mediaLocalPath(f.rule.Failure, candidate.File.SourcePath, false)
+		candidate = mediaLocalFailureEntry(candidate)
+		full, err := mediaLocalPath(f.rule.Failure, candidate.File.ID, false)
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}

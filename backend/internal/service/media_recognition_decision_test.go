@@ -92,9 +92,9 @@ func TestMediaRecognitionTVEmptySearchFallsBackToMulti(t *testing.T) {
 		wantMatch  bool
 		wantCalls  int
 	}{
-		{"fallback-and-filter", "时尚战争 (2026) - S01E02 - 1080p.Disney+.WEB-DL.H264.AAC 2.0.strm", nil, []tmdb.Item{movie, show}, true, 2},
+		{"fallback-and-filter", "时尚战争 (2026) - S01E02 - 1080p.Disney+.WEB-DL.H264.AAC 2.0.strm", nil, []tmdb.Item{movie, show}, true, 3},
 		{"direct-match", "时尚战争 (2026) - S01E01.strm", []tmdb.Item{show}, nil, true, 1},
-		{"no-fallback-after-results", "时尚战争 (2026) - S01E01.strm", []tmdb.Item{unrelated}, []tmdb.Item{show}, false, 1},
+		{"no-multi-after-results", "时尚战争 (2026) - S01E01.strm", []tmdb.Item{unrelated}, []tmdb.Item{show}, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newMediaDecisionMetadata(show, movie, unrelated)
@@ -106,7 +106,9 @@ func TestMediaRecognitionTVEmptySearchFallsBackToMulti(t *testing.T) {
 			if match != nil && (match.Detail.Kind != "tv" || match.Detail.ID != show.ID || match.Season != 1) {
 				t.Fatalf("回退搜索不能改变作品类型或季号: %+v", match)
 			}
-			if len(f.queries) != tc.wantCalls || f.queries[0].Kind != "tv" || tc.wantCalls == 2 && f.queries[1].Kind != "multi" {
+			if len(f.queries) != tc.wantCalls || f.queries[0].Kind != "tv" || f.queries[0].Year != "2026" ||
+				tc.wantCalls >= 2 && (f.queries[1].Kind != "tv" || f.queries[1].Year != "") ||
+				tc.wantCalls == 3 && (f.queries[2].Kind != "multi" || f.queries[2].Year != "") {
 				t.Fatalf("搜索调用不符合回退条件: %+v", f.queries)
 			}
 		})
@@ -240,6 +242,15 @@ func TestMediaRecognitionNumericTitleAlternativeAndUnknownIDKind(t *testing.T) {
 }
 
 func TestMediaRecognitionQueryErrorsDoNotBecomeNoResult(t *testing.T) {
+	t.Run("同年别名超时不再扩大搜索", func(t *testing.T) {
+		f := newMediaDecisionMetadata(tmdb.Item{ID: 1, Kind: "movie", Title: "译名", Date: "2026-10-21"})
+		f.aliasError = context.DeadlineExceeded
+		match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.Identity{Name: "Known Film", Year: "2026", ParentName: "电影名"})
+		if match != nil || !errors.Is(err, context.DeadlineExceeded) || decision.ResultCode != "METADATA_QUERY_FAILED" ||
+			len(f.queries) != 1 || f.aliasCalls != 1 || f.detailCalls != 0 {
+			t.Fatalf("上游错误应保留原始诊断: %+v %+v %v 搜索=%+v", match, decision, err, f.queries)
+		}
+	})
 	t.Run("browse", func(t *testing.T) {
 		f := newMediaDecisionMetadata()
 		f.browseError = context.DeadlineExceeded
@@ -302,14 +313,15 @@ func TestMediaRecognitionMissingIDUnique(t *testing.T) {
 	tv := movie
 	tv.Kind = "tv"
 	for _, tc := range []struct {
-		name, file, search, kind string
-		items                    []tmdb.Item
-		details                  int
+		name, file, kind string
+		search           []string
+		items            []tmdb.Item
+		details          int
 	}{
-		{"无类型复用搜索页", galaSource, "multi", "movie", []tmdb.Item{movie, movie}, 3},
-		{"弱分类双侧缺失", strings.Replace(galaSource, "识别失败/", "电视剧/待整理/", 1), "multi", "movie", []tmdb.Item{movie}, 3},
-		{"剧集锁定原类型", galaTitle + " (2025) {tmdb-1425518}/" + galaTitle + ".S01E01.strm", "tv", "tv", []tmdb.Item{movie, tv}, 2},
-		{"电影锁定原类型", galaTitle + " (2025) {tmdb-1425518}/" + galaTitle + ".[Movie].strm", "movie", "movie", []tmdb.Item{tv, movie}, 2},
+		{"无类型复用搜索页", galaSource, "movie", []string{"movie", "tv"}, []tmdb.Item{movie, movie}, 3},
+		{"弱分类双侧缺失", strings.Replace(galaSource, "识别失败/", "电视剧/待整理/", 1), "movie", []string{"movie", "tv"}, []tmdb.Item{movie}, 3},
+		{"剧集锁定原类型", galaTitle + " (2025) {tmdb-1425518}/" + galaTitle + ".S01E01.strm", "tv", []string{"tv", "tv"}, []tmdb.Item{movie, tv}, 2},
+		{"电影锁定原类型", galaTitle + " (2025) {tmdb-1425518}/" + galaTitle + ".[Movie].strm", "movie", []string{"movie"}, []tmdb.Item{tv, movie}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			identity := mediaRegressionRun(tc.file).Groups[0].Identity
@@ -318,8 +330,17 @@ func TestMediaRecognitionMissingIDUnique(t *testing.T) {
 			got, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
 			if err != nil || got == nil || got.Detail.ID != movie.ID || got.Detail.Kind != tc.kind ||
 				decision.ResultCode != "TITLE_EXACT" || !strings.Contains(decision.Message, "唯一匹配") ||
-				f.detailCalls != tc.details || len(f.queries) != 1 || f.queries[0].Kind != tc.search || f.aliasCalls != 0 {
+				f.detailCalls != tc.details || len(f.queries) != len(tc.search) || f.aliasCalls != 0 {
 				t.Fatalf("失效编号的唯一匹配不符: %+v %+v %+v %v 搜索=%+v 详情=%d", identity, got, decision, err, f.queries, f.detailCalls)
+			}
+			for i, kind := range tc.search {
+				wantYear := "2025"
+				if i > 0 && kind == tc.search[i-1] {
+					wantYear = ""
+				}
+				if f.queries[i].Kind != kind || f.queries[i].Year != wantYear {
+					t.Fatalf("失效编号应在允许的类型中按年查找: %+v", f.queries)
+				}
 			}
 		})
 	}
@@ -429,7 +450,7 @@ func TestMediaRecognitionMissingIDPageIntegrity(t *testing.T) {
 				2: {Page: tc.page, TotalPages: tc.total, Items: next},
 			}
 			match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
-			if err != nil || len(f.queries) != 2 || (match != nil) != tc.wantMatch ||
+			if err != nil || len(f.queries) != 4 || (match != nil) != tc.wantMatch ||
 				!tc.wantMatch && (decision.ResultCode != "NO_CANDIDATE" || !strings.Contains(decision.Message, "编号 42")) {
 				t.Fatalf("分页核验结果错误: %+v %+v %v", match, decision, err)
 			}
@@ -525,7 +546,7 @@ func TestMediaRecognitionCategoryIDFallback(t *testing.T) {
 			got, decision, err := recognizeMediaWithDecision(context.Background(), f, restored)
 			wantQueries := 0
 			if tc.code == "NO_CANDIDATE" {
-				wantQueries = 1
+				wantQueries = 2
 			}
 			if err != nil || decision.ResultCode != tc.code || (got != nil) != (tc.code == "TMDB_ID") ||
 				got != nil && (got.Detail.ID != 42 || got.Detail.Kind != tc.kind) || f.detailCalls != 2 || len(f.queries) != wantQueries {

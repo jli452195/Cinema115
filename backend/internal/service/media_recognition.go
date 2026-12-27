@@ -75,6 +75,8 @@ type mediaRecognitionSearch struct {
 	observations        []*mediaRecognitionObservation
 	missingID           int
 	cannotConfirmUnique bool
+	searchCalls         int
+	fullTitleTruncated  bool
 	details             map[string]*tmdb.Detail
 	detailErrors        map[string]error
 	aliases             map[string][]string
@@ -125,6 +127,11 @@ func mediaRecognitionKindLabel(kind string) string {
 func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSource, identity mediafacts.Identity) (match *mediaRecognition, decision MediaRecognitionDecision, err error) {
 	decision = MediaRecognitionDecision{ResultCode: "NO_CANDIDATE", Message: "未找到作品候选"}
 	defer func() {
+		if errors.Is(err, errMediaRecognitionDetailLimit) {
+			decision = MediaRecognitionDecision{ResultCode: "SEARCH_INCOMPLETE", Message: "同名候选过多，请手动选择作品"}
+			err = nil
+			return
+		}
 		if err != nil {
 			decision.ResultCode, decision.Message = "METADATA_QUERY_FAILED", "元数据查询暂未完成，可稍后重试"
 		}
@@ -194,83 +201,28 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 	}
 	search.observations = make([]*mediaRecognitionObservation, 0, mediaRecognitionQueryLimit*mediaRecognitionPageSize)
 	queried := make(map[string]bool, len(queries))
-	searchCalls := 0
-	fullTitleTruncated := false
 	for _, query := range queries {
 		queryKey := mediafacts.NameKey(query.name)
 		if queryKey == "" || queried[queryKey] {
 			continue
 		}
-		if len(queried) >= mediaRecognitionQueryLimit || searchCalls >= mediaRecognitionSearchLimit {
+		if len(queried) >= mediaRecognitionQueryLimit || search.searchCalls >= mediaRecognitionSearchLimit {
 			search.cannotConfirmUnique = true
 			break
 		}
 		// 完整数字片名的搜索已被截断时，不将尾部数字改作年份。
-		if fullTitleTruncated && query.alternative {
+		if search.fullTitleTruncated && query.alternative {
 			continue
 		}
 		queried[queryKey] = true
-		seen := make(map[string]bool, mediaRecognitionPageSize)
-		searchKind := kind
-		previousTotal := 0
-		for pageNumber := 1; pageNumber <= mediaRecognitionPageLimit && searchCalls < mediaRecognitionSearchLimit; pageNumber++ {
-			searchCalls++
-			page, browseErr := source.Browse(ctx, tmdb.Options{Kind: searchKind, Query: query.name, Page: pageNumber})
-			// 剧集搜索的片名索引可能缺失，首屏为空时用聚合搜索补充，仍沿用原身份校验。
-			if search.missingID == 0 && browseErr == nil && page != nil && pageNumber == 1 && searchKind == "tv" && len(page.Items) == 0 && searchCalls < mediaRecognitionSearchLimit {
-				searchKind = "multi"
-				searchCalls++
-				page, browseErr = source.Browse(ctx, tmdb.Options{Kind: searchKind, Query: query.name, Page: pageNumber})
-			}
-			if browseErr != nil {
-				return nil, decision, fmt.Errorf("搜索作品候选: %w", browseErr)
-			}
-			if page == nil {
-				return nil, decision, fmt.Errorf("TMDB 未返回有效搜索结果")
-			}
-			// 无类型编号会在查完详情后复用搜索页。此处只记录异常，不改变普通搜索。
-			if page.Page != pageNumber || page.TotalPages < previousTotal || len(page.Items) > 0 && page.TotalPages < pageNumber {
-				search.cannotConfirmUnique = true
-			}
-			previousTotal = page.TotalPages
-			hasMorePages := page.TotalPages > pageNumber
-			atSearchLimit := pageNumber == mediaRecognitionPageLimit || searchCalls == mediaRecognitionSearchLimit
-			if len(page.Items) > mediaRecognitionPageSize || hasMorePages && atSearchLimit {
-				search.cannotConfirmUnique = true
-				if identity.AlternativeName != "" && query.name == identity.Name {
-					fullTitleTruncated = true
-				}
-			}
-			observations := make([]*mediaRecognitionObservation, 0, min(len(page.Items), mediaRecognitionPageSize))
-			for index, item := range page.Items[:min(len(page.Items), mediaRecognitionPageSize)] {
-				key := item.Kind + ":" + strconv.Itoa(item.ID)
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				rank := (pageNumber-1)*mediaRecognitionPageSize + index + 1
-				observation := &mediaRecognitionObservation{item: item, query: query, rank: rank}
-				observations = append(observations, observation)
-				search.observations = append(search.observations, observation)
-			}
-			if pageNumber > 1 && len(observations) == 0 {
-				// 后续页为空或完全重复首屏，不能证明所有候选都已返回。
-				search.cannotConfirmUnique = true
-			}
-			if search.missingID == 0 {
-				if found, matchErr := search.choose(ctx, observations, "exact"); found != nil || matchErr != nil {
-					return found, decision, matchErr
-				}
-			}
-			if !hasMorePages {
-				break
-			}
+		if found, matchErr := search.searchTitle(ctx, query, kind); found != nil || matchErr != nil {
+			return found, decision, matchErr
 		}
 	}
 	if search.missingID > 0 {
 		return search.uniqueAfter404(ctx, identity.Year)
 	}
-	// 所有已搜索片名的直接结果优先于别名和模糊结果，避免近似首条遮住后续精确命中。
+	// 剩余别名和模糊候选统一复筛，避免近似首条遮住后续精确命中。
 	for _, mode := range []string{"alias", "fuzzy"} {
 		if found, matchErr := search.choose(ctx, search.observations, mode); found != nil || matchErr != nil {
 			return found, decision, matchErr
@@ -279,7 +231,7 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 			return nil, decision, search.queryError
 		}
 	}
-	if fullTitleTruncated && identity.TMDBID == 0 {
+	if search.fullTitleTruncated && identity.TMDBID == 0 {
 		decision.ResultCode, decision.Message = "SEARCH_INCOMPLETE", "完整片名搜索达到查询上限，请指定作品"
 		return nil, decision, nil
 	}
@@ -299,6 +251,123 @@ func recognizeMediaWithDecision(ctx context.Context, source MediaRecognitionSour
 		}
 	}
 	return nil, decision, nil
+}
+
+// 按年份缩小候选范围，再按类型和季号决定是否需要扩大搜索。
+func (s *mediaRecognitionSearch) searchTitle(ctx context.Context, query mediaRecognitionQuery, kind string) (*mediaRecognition, error) {
+	id := query.identity
+	options := tmdb.Options{Kind: kind, Query: query.name}
+	// 异名目录的弱年份须等候选片名印证，不能先据此缩小上游搜索范围。
+	weakParentYear := id.YearFromParent && !id.YearExplicit && id.ParentName != ""
+	if !weakParentYear && tmdb.ValidSearchYear(id.Year) {
+		options.Year = id.Year
+		if kind == "multi" {
+			options.Kind = "movie"
+		}
+	}
+	start := len(s.observations)
+	if match, err := s.browsePages(ctx, query, options); err != nil || match != nil {
+		return match, err
+	}
+	items := s.observations[start:]
+	// 按年搜索命中的译名可直接核实，不为已确认的电影再搜剧集或父目录。
+	if options.Year != "" && id.TMDBID == 0 && s.missingID == 0 {
+		sameYear := make([]*mediaRecognitionObservation, 0, len(items))
+		for _, item := range items {
+			if item.matchesYear() {
+				sameYear = append(sameYear, item)
+			}
+		}
+		if match, err := s.choose(ctx, sameYear, "alias"); err != nil || match != nil {
+			return match, err
+		}
+		if s.queryError != nil {
+			return nil, s.queryError
+		}
+	}
+	if kind == "tv" && options.Year != "" {
+		// 首季也可能跨年。编号失效时即使按首播年找到了同名剧，也需排除其他年份的候选。
+		options.Year = ""
+		if match, err := s.browsePages(ctx, query, options); err != nil || match != nil {
+			return match, err
+		}
+		items = s.observations[start:]
+	}
+	switch {
+	case kind == "multi" && options.Year != "":
+		options.Kind = "tv"
+	case kind == "tv" && len(items) == 0 && s.missingID == 0:
+		// 剧集索引缺失时，聚合搜索仍受原剧集身份约束。
+		options.Kind, options.Year = "multi", ""
+	case kind == "movie" && options.Year != "" && len(items) == 0:
+		options.Year = ""
+	default:
+		return nil, nil
+	}
+	return s.browsePages(ctx, query, options)
+}
+
+func (s *mediaRecognitionSearch) browsePages(ctx context.Context, query mediaRecognitionQuery, options tmdb.Options) (*mediaRecognition, error) {
+	if s.searchCalls >= mediaRecognitionSearchLimit {
+		s.cannotConfirmUnique = true
+		return nil, nil
+	}
+	seen := make(map[string]bool, mediaRecognitionPageSize)
+	previousTotal := 0
+	for pageNumber := 1; pageNumber <= mediaRecognitionPageLimit && s.searchCalls < mediaRecognitionSearchLimit; pageNumber++ {
+		s.searchCalls++
+		options.Page = pageNumber
+		page, browseErr := s.source.Browse(ctx, options)
+		if browseErr != nil {
+			return nil, fmt.Errorf("搜索作品候选: %w", browseErr)
+		}
+		if page == nil {
+			return nil, fmt.Errorf("TMDB 未返回有效搜索结果")
+		}
+		// 无类型编号会在查完详情后复用搜索页。此处只记录异常，不改变普通搜索。
+		if page.Page != pageNumber || page.TotalPages < previousTotal || len(page.Items) > 0 && page.TotalPages < pageNumber {
+			s.cannotConfirmUnique = true
+		}
+		previousTotal = page.TotalPages
+		hasMorePages := page.TotalPages > pageNumber
+		atSearchLimit := pageNumber == mediaRecognitionPageLimit || s.searchCalls == mediaRecognitionSearchLimit
+		if len(page.Items) > mediaRecognitionPageSize || hasMorePages && atSearchLimit {
+			s.cannotConfirmUnique = true
+			if query.identity.AlternativeName != "" && query.name == query.identity.Name {
+				s.fullTitleTruncated = true
+			}
+		}
+		start := len(s.observations)
+		for index, item := range page.Items[:min(len(page.Items), mediaRecognitionPageSize)] {
+			key := item.Kind + ":" + strconv.Itoa(item.ID)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			rank := (pageNumber-1)*mediaRecognitionPageSize + index + 1
+			observation := &mediaRecognitionObservation{item: item, query: query, rank: rank}
+			s.observations = append(s.observations, observation)
+			// 父目录只查一次，同一结果也可用去除裸年份后的文件片名核验。
+			if !s.fullTitleTruncated && query.name == query.identity.ParentName && query.identity.AlternativeName != "" {
+				alt := mediaRecognitionQuery{name: query.name, identity: mediaAlternativeIdentity(query.identity), alternative: true}
+				s.observations = append(s.observations, &mediaRecognitionObservation{item: item, query: alt, rank: rank})
+			}
+		}
+		observations := s.observations[start:]
+		if pageNumber > 1 && len(observations) == 0 {
+			// 后续页为空或完全重复首屏，不能证明所有候选都已返回。
+			s.cannotConfirmUnique = true
+		}
+		if s.missingID == 0 {
+			if found, matchErr := s.choose(ctx, observations, "exact"); found != nil || matchErr != nil {
+				return found, matchErr
+			}
+		}
+		if !hasMorePages {
+			break
+		}
+	}
+	return nil, nil
 }
 
 func mediaTypedID(ctx context.Context, source MediaRecognitionSource, identity mediafacts.Identity) (*mediaRecognition, MediaRecognitionDecision, error) {

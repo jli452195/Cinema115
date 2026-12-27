@@ -90,10 +90,17 @@ func TestMediaOrganizeTaskUntypedNumberingLocksTV(t *testing.T) {
 			group.Identity.Kind = ""
 			metadata := newMediaDecisionMetadata(tmdb.Item{ID: 43, Kind: "movie", Title: "作品名", Date: "2025-01-01"})
 			organizer := MediaOrganizer{metadata: metadata}
+			// 原编号失效后，首季和特别篇都要补查其他首播年，不能解除类型约束。
+			wantYears := []string{"2025", ""}
 			if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.Identity.Kind != "tv" ||
 				group.TMDBID != 0 || group.ResultCode != "NO_CANDIDATE" || metadata.detailCalls != 1 ||
-				len(metadata.queries) != 1 || metadata.queries[0].Kind != "tv" {
+				len(metadata.queries) != len(wantYears) {
 				t.Fatalf("有季集的无类型任务不得命中电影: %+v %+v %v", group, metadata.queries, err)
+			}
+			for i, query := range metadata.queries {
+				if query.Kind != "tv" || query.Year != wantYears[i] {
+					t.Fatalf("季集证据必须锁定剧集类型并按需放宽首播年份: %+v", metadata.queries)
+				}
 			}
 		})
 	}

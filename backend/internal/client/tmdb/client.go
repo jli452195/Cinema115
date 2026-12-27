@@ -182,6 +182,12 @@ func (c *Client) Genres(ctx context.Context, kind string) ([]Genre, error) {
 	return result.Genres, nil
 }
 
+// ValidSearchYear 限定搜索可用的年份，允许已建档的未来两年作品。
+func ValidSearchYear(value string) bool {
+	year, err := strconv.Atoi(value)
+	return len(value) == 4 && err == nil && year >= 1900 && year <= time.Now().Year()+2
+}
+
 func optionsQuery(options Options) (string, url.Values, error) {
 	if (!validKind(options.Kind) && !(options.Kind == "multi" && strings.TrimSpace(options.Query) != "")) || options.Page < 1 || options.Page > 500 {
 		return "", nil, ErrInput
@@ -191,8 +197,18 @@ func optionsQuery(options Options) (string, url.Values, error) {
 		return "", nil, ErrInput
 	}
 	if options.Query != "" {
-		if len([]rune(options.Query)) > 100 || options.Genre != "" || options.Region != "" || options.Year != "" || options.Sort != "" {
+		if len([]rune(options.Query)) > 100 || options.Genre != "" || options.Region != "" || options.Sort != "" {
 			return "", nil, ErrInput
+		}
+		if options.Year != "" {
+			if !validKind(options.Kind) || !ValidSearchYear(options.Year) {
+				return "", nil, ErrInput
+			}
+			field := "year"
+			if options.Kind == "tv" {
+				field = "first_air_date_year"
+			}
+			query.Set(field, options.Year)
 		}
 		query.Set("query", options.Query)
 		return "/search/" + options.Kind, query, nil

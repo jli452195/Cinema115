@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -14,6 +16,43 @@ import (
 	"strm115/backend/internal/mediafacts"
 	"strm115/backend/internal/naming"
 )
+
+// 扫描和命名使用同一份模板，模板读取不完整时不复用上次失败。
+type mediaScanTemplates map[naming.Kind]naming.Snapshot
+
+func (templates mediaScanTemplates) NamingTemplate(_ context.Context, kind naming.Kind) (naming.Snapshot, error) {
+	snapshot, ok := templates[kind]
+	if !ok {
+		return naming.Snapshot{}, ErrMediaOrganizeInput
+	}
+	return snapshot, nil
+}
+
+func (f *mediaOrganizeFiles) freezeTemplates(ctx context.Context, source NamingTemplates) {
+	if source == nil {
+		return
+	}
+	templates := make(mediaScanTemplates, 2)
+	for _, kind := range []naming.Kind{naming.Movie, naming.TV} {
+		snapshot, err := source.NamingTemplate(ctx, kind)
+		if err != nil {
+			return
+		}
+		templates[kind] = snapshot
+	}
+	raw, err := json.Marshal(templates)
+	if err == nil {
+		f.templates, f.namingRevision = templates, fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+}
+
+func (f *mediaOrganizeFiles) recordFailureTemplates(run *MediaOrganizeRun) {
+	for _, entry := range run.Entries {
+		if entry.File.MediaType == "video" && entry.Status != "done" && entry.Result != nil && mediaInRunTask(run, entry) {
+			entry.Result.NamingRevision = f.namingRevision
+		}
+	}
+}
 
 func (s *MediaOrganizer) process(ctx context.Context, run *MediaOrganizeRun, action string) (processErr error) {
 	if err := run.prepareRecognition(); err != nil {
@@ -35,8 +74,16 @@ func (s *MediaOrganizer) process(ctx context.Context, run *MediaOrganizeRun, act
 	}
 	defer files.close()
 	files.recognition = run.Recognition
+	if action == "auto" || action == "retry" {
+		files.freezeTemplates(ctx, s.templates)
+	}
 	files.scanProgress = func(count int, name string) { s.publishMediaProgress(run, "scanning", name, count, 0) }
 	if action == "auto" {
+		if (run.Trigger == "schedule" || run.Trigger == "realtime") && (run.Rule.Failure == "" || run.Trigger == "realtime") && files.namingRevision != "" {
+			files.filterFailures = func(ctx context.Context, entries []MediaOrganizeEntry) ([]MediaOrganizeEntry, error) {
+				return s.skipUnchangedFailures(ctx, files, run, entries)
+			}
+		}
 		defer func() {
 			s.publishMediaProgress(run, "cleanup", "", 0, 0)
 			if err := ctx.Err(); err != nil {
@@ -49,6 +96,7 @@ func (s *MediaOrganizer) process(ctx context.Context, run *MediaOrganizeRun, act
 			processErr = errors.Join(processErr, s.cleanupEmptyDirectories(ctx, files, run))
 			if processErr == nil {
 				run.Status = status
+				files.recordFailureTemplates(run)
 				processErr = s.checkpoint(run)
 			}
 		}()
@@ -118,6 +166,7 @@ func (s *MediaOrganizer) process(ctx context.Context, run *MediaOrganizeRun, act
 	if action == "auto" {
 		return nil
 	}
+	files.recordFailureTemplates(run)
 	return s.checkpoint(run)
 }
 
@@ -173,6 +222,20 @@ func mediaGroupIdentityKey(identity mediafacts.Identity) mediafacts.Identity {
 	return identity
 }
 
+func mediaScanVideoIdentity(identity mediafacts.Identity, file *OrganizeFile, contexts map[string]bool) mediafacts.Identity {
+	if !mediaOrganizeHasNumbering(*file) {
+		return identity
+	}
+	identity = mediaResolveEpisodeIdentity(identity, file, contexts)
+	if file.Season == 0 {
+		identity.Season, identity.SeasonExplicit = 0, true
+	}
+	if file.Season != 0 && !organizeFileSeason.MatchString(file.Name) {
+		file.Season = identity.Season
+	}
+	return identity
+}
+
 func mediaAppendScanEntries(run *MediaOrganizeRun, entries []MediaOrganizeEntry) {
 	indices := make(map[mediafacts.Identity]int)
 	identities, episodeContexts := mediaScanIdentities(run, entries)
@@ -184,16 +247,11 @@ func mediaAppendScanEntries(run *MediaOrganizeRun, entries []MediaOrganizeEntry)
 			run.Entries = append(run.Entries, e)
 			continue
 		}
-		identity := identities[e.File.ID]
-		if mediaOrganizeHasNumbering(e.File) {
-			identity = mediaResolveEpisodeIdentity(identity, &e.File, episodeContexts)
-			if e.File.Season == 0 {
-				identity.Season, identity.SeasonExplicit = 0, true
-			}
-			if e.File.Season != 0 && !organizeFileSeason.MatchString(e.File.Name) {
-				e.File.Season = identity.Season
-			}
+		// 跳过的稳定视频仍参与上面的同目录编号互证，不创建本轮任务。
+		if e.Status == "retained" {
+			continue
 		}
+		identity := mediaScanVideoIdentity(identities[e.File.ID], &e.File, episodeContexts)
 		key := mediaGroupIdentityKey(identity)
 		if !mediaOrganizeHasNumbering(e.File) && identity.Kind == "tv" && organizeSpecialFile.MatchString(e.File.Name) {
 			key.Name += ":special"
@@ -321,6 +379,10 @@ func (s *MediaOrganizer) recognize(ctx context.Context, run *MediaOrganizeRun, g
 
 func (s *MediaOrganizer) render(ctx context.Context, files *mediaOrganizeFiles, run *MediaOrganizeRun) error {
 	ctx = pinNamingRecognition(ctx, run.Recognition)
+	templates := s.templates
+	if files.templates != nil {
+		templates = files.templates
+	}
 	s.publishMediaProgress(run, "planning", "", 0, 0)
 	prepared := make(map[string]preparedMediaNaming)
 	if files.naming != nil {
@@ -347,7 +409,7 @@ func (s *MediaOrganizer) render(ctx context.Context, files *mediaOrganizeFiles, 
 			workKey := "work:" + g.Kind + ":" + strconv.Itoa(g.TMDBID)
 			p, cached = prepared[workKey]
 			if !cached {
-				p, err = (MediaNaming{Templates: s.templates, Metadata: s.metadata}).prepare(ctx, g.Kind, g.TMDBID, nil)
+				p, err = (MediaNaming{Templates: templates, Metadata: s.metadata}).prepare(ctx, g.Kind, g.TMDBID, nil)
 				if err == nil {
 					prepared[workKey] = p
 				}
@@ -414,18 +476,15 @@ func (s *MediaOrganizer) render(ctx context.Context, files *mediaOrganizeFiles, 
 				if group.ID != e.Group {
 					continue
 				}
-				switch group.ResultCode {
-				case "NUMBERING_MISSING":
+				if message := strings.TrimSpace(group.Message); message != "" && message != "未找到合适匹配，请选择作品" {
+					e.Message = message
+				}
+				if group.ResultCode == "NUMBERING_MISSING" {
 					if code, message := mediaOrganizeNumberingError(e.File); code != "" {
 						e.ResultCode, e.Message = code, message
 						if code == "NUMBERING_CONFLICT" || code == "NUMBERING_INVALID" {
 							e.Status = "invalid"
 						}
-					}
-				case "NO_CANDIDATE", "NO_ELIGIBLE_CANDIDATE", "AMBIGUOUS_KIND", "DECLARATION_CONFLICT":
-					// 任务详情与历史优先展示文件消息，不能用通用选片提示遮掉编号诊断。
-					if group.Message != "" && (group.Identity.TMDBID > 0 || mediaHasTMDBIDConflict(group.Identity)) {
-						e.Message = group.Message
 					}
 				}
 				break
@@ -616,7 +675,7 @@ func mediaFinishRun(run *MediaOrganizeRun) {
 		if mediaInRunTask(run, *e) && e.Status != "done" && e.Status != "retained" {
 			target := e.Target
 			if e.Failure != nil && e.Failure.State == "stored" {
-				target = path.Join(run.Rule.Failure, e.File.SourcePath)
+				target = path.Join(run.Rule.Failure, mediaFailureRelative(*e))
 			}
 			if e.Result == nil || e.Result.Status != "error" || e.Result.Message != e.Message || e.Result.Target != target {
 				e.Result = &MediaOrganizeResult{Status: "error", Message: e.Message, Target: target, At: time.Now()}

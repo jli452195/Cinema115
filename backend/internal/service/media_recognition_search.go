@@ -119,8 +119,12 @@ func (s *mediaRecognitionSearch) matchIDDetail(ctx context.Context, identity med
 }
 
 func (o *mediaRecognitionObservation) matchesYear() bool {
-	year := o.query.identity.Year
-	return year != "" && strings.HasPrefix(o.item.Date, year)
+	id := o.query.identity
+	if id.Year == "" || mediaFallbackYear(o.item.Date) != id.Year {
+		return false
+	}
+	// 无关目录的弱年份不能改变候选的先后顺序。
+	return !id.YearFromParent || id.YearExplicit || id.ParentName == "" || mediaRelatedName(id.ParentName, []string{o.item.Title, o.item.OriginalTitle})
 }
 
 // 回退只接受四位数字年份或以该年份开头的标准日期，避免把短前缀或五位数当作年份。
@@ -165,19 +169,16 @@ func (s *mediaRecognitionSearch) uniqueAfter404(ctx context.Context, year string
 func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*mediaRecognitionObservation, mode string) (*mediaRecognition, error) {
 	after404 := s.missingID > 0
 	var unique *mediaRecognition
-	if mode == "alias" {
-		// 先把别名查询额度留给同年候选，保持同组顺序和后续模糊匹配的原始顺序。
-		ordered := make([]*mediaRecognitionObservation, 0, len(observations))
-		for _, sameYear := range []bool{true, false} {
-			for _, observation := range observations {
-				if observation.matchesYear() == sameYear {
-					ordered = append(ordered, observation)
-				}
+	// 各层都优先核验同年候选，同组内保留搜索顺序。
+	ordered := make([]*mediaRecognitionObservation, 0, len(observations))
+	for _, sameYear := range []bool{true, false} {
+		for _, observation := range observations {
+			if observation.matchesYear() == sameYear {
+				ordered = append(ordered, observation)
 			}
 		}
-		observations = ordered
 	}
-	for _, observation := range observations {
+	for _, observation := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -195,10 +196,13 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 			continue
 		}
 		names := []string{item.Title, item.OriginalTitle}
+		// 普通电影搜索可预筛异年作品。编号失效后索引可能过期，需以详情排除同年歧义。
+		parentYear := identity.YearFromParent && identity.ParentName != ""
+		wrongMovieYear := !after404 && item.Kind == "movie" && identity.Year != "" && mediaFallbackYear(item.Date) != "" && !s.matchesYear(item.Date, identity.Year)
+		if wrongMovieYear && (!parentYear || identity.YearExplicit) {
+			continue
+		}
 		if mode == "alias" {
-			if year := mediaRecognitionYear(item.Date); !after404 && item.Kind == "movie" && identity.Year != "" && year != "" && year != identity.Year {
-				continue
-			}
 			aliases, err := s.alternativeNames(ctx, observation)
 			if err != nil {
 				s.queryError = fmt.Errorf("查询作品别名: %w", err)
@@ -223,12 +227,11 @@ func (s *mediaRecognitionSearch) choose(ctx context.Context, observations []*med
 			continue
 		}
 		year := identity.Year
-		parentYear := identity.YearFromParent && identity.ParentName != ""
 		relatedParent := parentYear && mediaRelatedName(identity.ParentName, names)
 		if parentYear && !relatedParent && !identity.YearExplicit {
 			year = ""
 		}
-		if year == "" && (mode == "fuzzy" || after404) {
+		if year == "" && (mode == "fuzzy" || after404) || year != "" && wrongMovieYear {
 			continue
 		}
 		detail, err := s.detail(ctx, item.Kind, item.ID)
@@ -364,13 +367,15 @@ func mediaRecognitionBasisCode(basis string) string {
 	}
 }
 
+var errMediaRecognitionDetailLimit = errors.New("本次作品详情查询已达到数量上限")
+
 func (s *mediaRecognitionSearch) detail(ctx context.Context, kind string, id int) (*tmdb.Detail, error) {
 	key := kind + ":" + strconv.Itoa(id)
 	if detail, ok := s.details[key]; ok {
 		return detail, s.detailErrors[key]
 	}
 	if s.detailCalls >= mediaRecognitionDetailLimit {
-		return nil, fmt.Errorf("本次作品详情查询已达到数量上限")
+		return nil, errMediaRecognitionDetailLimit
 	}
 	s.detailCalls++
 	lookup := ctx

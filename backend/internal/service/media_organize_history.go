@@ -16,11 +16,12 @@ import (
 )
 
 type MediaOrganizeResult struct {
-	Status  string    `json:"status"`
-	Message string    `json:"message,omitempty"`
-	At      time.Time `json:"at"`
-	Target  string    `json:"target,omitempty"`
-	Action  string    `json:"action,omitempty"`
+	Status         string    `json:"status"`
+	Message        string    `json:"message,omitempty"`
+	At             time.Time `json:"at"`
+	Target         string    `json:"target,omitempty"`
+	Action         string    `json:"action,omitempty"`
+	NamingRevision string    `json:"namingRevision,omitempty"`
 }
 type MediaOrganizeHistoryItem struct {
 	RunID           string `json:"runId"`
@@ -194,6 +195,7 @@ func mediaTasks(run MediaOrganizeRun) []MediaOrganizeTask {
 		result := MediaOrganizeResult{Status: "done", At: at, Target: e.Target}
 		if e.Result != nil {
 			result = *e.Result
+			result.NamingRevision = ""
 		}
 		if result.At.IsZero() {
 			result.At = at
@@ -217,8 +219,14 @@ func mediaTasks(run MediaOrganizeRun) []MediaOrganizeTask {
 			if e.Message != "" {
 				result.Message = e.Message
 			}
-			if result.Message == "" && g.Message != "" {
+			if (result.Message == "" || result.Message == "请选择对应作品") && g.Message != "" && g.Message != "未找到合适匹配，请选择作品" {
 				result.Message = g.Message
+			}
+			if f := e.Failure; f != nil && f.State != "stored" && f.Message != "" && !strings.Contains(result.Message, f.Message) {
+				if result.Message != "" {
+					result.Message += "；"
+				}
+				result.Message += "移入失败目录失败：" + f.Message
 			}
 		}
 		if result.Status == "failed" && result.Message == "" {
@@ -447,6 +455,10 @@ func (s *MediaOrganizer) History(ctx context.Context, query, status string, page
 				task, err := s.mediaTaskLocked(run, item.FileID)
 				if err != nil && !errors.Is(err, ErrMediaOrganizeTaskNotFound) {
 					return out, err
+				}
+				// 旧索引可能只保存了通用选片提示，复用已经读取的详情补齐诊断。
+				if task.Status == "failed" {
+					item.Message = task.Message
 				}
 				permission = mediaTaskPermission{CanDelete: task.CanDelete, CanRetry: task.CanRetry}
 			}

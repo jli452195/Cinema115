@@ -223,9 +223,25 @@ func TestMediaOrganizeTaskIgnoreTMDBIDCategory(t *testing.T) {
 		t.Fatalf("未释放弱分类和旧编号: %+v", group)
 	}
 	if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.Kind != "movie" || group.TMDBID != 90000003 ||
-		len(metadata.queries) == 0 || metadata.queries[0].Kind != "multi" {
-		t.Fatalf("忽略后应通过跨类型搜索命中新电影: %+v %+v %v", group, metadata.queries, err)
+		len(metadata.queries) != 1 || metadata.queries[0].Kind != "movie" || metadata.queries[0].Year != "2025" {
+		t.Fatalf("解除弱分类后应按年搜索电影并在命中后停止: %+v %+v %v", group, metadata.queries, err)
 	}
+	t.Run("电影未命中时按年搜索剧集", func(t *testing.T) {
+		run := mediaRegressionRun(source)
+		if err := mediaPrepareRetry(&run, input); err != nil {
+			t.Fatal(err)
+		}
+		show := tmdb.Item{ID: 90000004, Kind: "tv", Title: galaTitle, Date: "2025-01-28"}
+		metadata := newMediaDecisionMetadata(show)
+		metadata.itemsByKind = map[string][]tmdb.Item{"tv": {show}}
+		organizer := MediaOrganizer{metadata: metadata}
+		group := &run.Groups[len(run.Groups)-1]
+		if err := organizer.recognize(context.Background(), &run, nil); err != nil || group.Kind != "tv" || group.TMDBID != show.ID ||
+			len(metadata.queries) != 2 || metadata.queries[0].Kind != "movie" || metadata.queries[0].Year != "2025" ||
+			metadata.queries[1].Kind != "tv" || metadata.queries[1].Year != "2025" || metadata.detailCalls != 1 {
+			t.Fatalf("电影搜索为空后应按同年剧集继续核验: %+v %+v %v", group, metadata.queries, err)
+		}
+	})
 }
 
 func TestMediaOrganizeTaskIgnoreTMDBIDStrongKind(t *testing.T) {

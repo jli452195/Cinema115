@@ -130,7 +130,11 @@ func TestMediaRecognitionSeasonYearBudget(t *testing.T) {
 			for _, count := range f.seasonCalls {
 				calls += count
 			}
-			if err != nil || (match != nil) != withValid || calls != mediaRecognitionSeasonLimit {
+			wantCalls := mediaRecognitionSeasonLimit
+			if withValid {
+				wantCalls = 0
+			}
+			if err != nil || (match != nil) != withValid || calls != wantCalls {
 				t.Fatalf("补查必须有界且不阻断无需补查的候选: match=%+v decision=%+v err=%v calls=%d", match, decision, err, calls)
 			}
 			if withValid && match.Detail.ID != 99 || !withValid && decision.ResultCode != "SEASON_METADATA_INSUFFICIENT" {
@@ -216,15 +220,140 @@ func TestMediaRecognitionUntypedMovieAlias(t *testing.T) {
 	}
 }
 
-func TestMediaRecognitionYearMatchedAliasBeyondTopThree(t *testing.T) {
-	f := newMediaRegressionMetadata()
-	for i := range f.works {
-		work := &f.works[i]
-		if work.detail.ID == 343253 {
-			// 模拟旧缓存中有效译名前的大量空白和重复项。
-			work.aliases = append(strings.Split(strings.Repeat("TIMBERLAKE, ,", 30), ","), work.aliases...)
-		}
+func TestMediaRecognitionMovieYearBeforeDetail(t *testing.T) {
+	for _, date := range []string{"2026-10-21", "", "20260-10-21"} {
+		t.Run("索引日期"+date, func(t *testing.T) {
+			items := make([]tmdb.Item, 25)
+			for i := range items {
+				items[i] = tmdb.Item{ID: i + 1, Kind: "movie", Title: "Killing Time", Date: "2000-01-01"}
+			}
+			items[24].ID, items[24].Date = 1376681, date
+			f := newMediaDecisionMetadata(items...)
+			f.details["movie:1376681"].Date = "2026-10-21"
+			f.pages = map[int]*tmdb.Page{
+				1: {Page: 1, TotalPages: 2, Items: items[:20]},
+				2: {Page: 2, TotalPages: 2, Items: items[20:]},
+			}
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.Identity{Name: "Killing Time", Year: "2026"})
+			if err != nil || match == nil || match.Detail.ID != 1376681 || decision.ResultCode != "TITLE_EXACT" ||
+				len(f.queries) != 2 || f.detailCalls != 1 || f.aliasCalls != 0 {
+				t.Fatalf("应跳过异年电影，保留日期不完整的候选: %+v %+v %v 搜索=%+v 详情=%d 别名=%d", match, decision, err, f.queries, f.detailCalls, f.aliasCalls)
+			}
+			for i, q := range f.queries {
+				if q.Kind != "movie" || q.Year != "2026" || q.Page != i+1 {
+					t.Fatalf("未按年搜索电影: %+v", f.queries)
+				}
+			}
+		})
 	}
+}
+
+func TestMediaRecognitionFirstSeasonYearFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, currentTitle string
+		missingID          int
+	}{
+		{"首播年搜索仅有不合格候选", "Other", 0},
+		{"旧编号失效后跨年同名剧集不唯一", "Show", 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &mediaRegressionMetadata{works: []mediaRegressionWork{
+				{detail: tmdb.Detail{Item: tmdb.Item{ID: 1, Kind: "tv", Title: tc.currentTitle, Date: "2025-01-01"}}, queries: []string{"Show"}},
+				{detail: tmdb.Detail{Item: tmdb.Item{ID: 2, Kind: "tv", Title: "Show", Date: "2024-12-31"},
+					Seasons: []tmdb.SeasonSummary{{Number: 1, Date: "2025-01-01"}}}},
+			}}
+			identity := mediafacts.ParseIdentity("Show.2025.S01E02.strm")
+			identity.TMDBID = tc.missingID
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+			if err != nil || f.browseCalls != 2 || f.firstQuery.Kind != "tv" || f.firstQuery.Year != "2025" ||
+				f.lastQuery.Kind != "tv" || f.lastQuery.Year != "" {
+				t.Fatalf("应补查不带首播年份的剧集: %+v %+v %v 首次=%+v 末次=%+v", match, decision, err, f.firstQuery, f.lastQuery)
+			}
+			if tc.missingID == 0 {
+				if match == nil || match.Detail.ID != 2 || match.Season != 1 || decision.ResultCode != "TITLE_EXACT" || f.detailCalls != 1 {
+					t.Fatalf("跨年第一季应按季年份确认: %+v %+v 详情=%d", match, decision, f.detailCalls)
+				}
+			} else if match != nil || decision.ResultCode != "NO_CANDIDATE" || f.detailCalls != 3 {
+				t.Fatalf("两部剧集都符合年份时不得自动替换旧编号: %+v %+v 详情=%d", match, decision, f.detailCalls)
+			}
+		})
+	}
+}
+
+func TestMediaRecognitionLaterSeasonSearch(t *testing.T) {
+	for _, season := range []int{2, 3} {
+		file := fmt.Sprintf("Show.2026.S%02dE01.strm", season)
+		t.Run(file, func(t *testing.T) {
+			f := &mediaRegressionMetadata{works: []mediaRegressionWork{{detail: tmdb.Detail{
+				Item:    tmdb.Item{ID: 42, Kind: "tv", Title: "Show", Date: "2020-01-01"},
+				Seasons: []tmdb.SeasonSummary{{Number: season, Date: "2026-02-03"}},
+			}}}}
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.ParseIdentity(file))
+			if err != nil || match == nil || match.Detail.ID != 42 || match.Season != season || decision.ResultCode != "TITLE_EXACT" ||
+				f.browseCalls != 2 || f.firstQuery.Kind != "tv" || f.firstQuery.Year != "2026" || f.lastQuery.Kind != "tv" || f.lastQuery.Year != "" ||
+				f.detailCalls != 1 || f.aliasCalls != 0 {
+				t.Fatalf("按首播年份搜索无结果时应放开年份并核实对应季: %+v %+v %v 首次=%+v 末次=%+v 详情=%d", match, decision, err, f.firstQuery, f.lastQuery, f.detailCalls)
+			}
+		})
+	}
+}
+
+func TestMediaRecognitionParentSearchUsesAlternativeTitle(t *testing.T) {
+	identity := mediaRegressionRun("杀戮时刻/Killing.Time.2026.1080p.strm").Groups[0].Identity
+	f := &mediaRegressionMetadata{works: []mediaRegressionWork{{
+		detail: tmdb.Detail{Item: tmdb.Item{ID: 1376681, Kind: "movie", Title: "杀戮时刻", OriginalTitle: "킬링타임", Date: "2026-10-21"}},
+	}}}
+	// 仅父目录能召回，文件片名仍须通过别名核验。
+	metadata := &mediaParentSearchMetadata{f}
+	match, decision, err := recognizeMediaWithDecision(context.Background(), metadata, identity)
+	if err != nil || match == nil || match.Detail.ID != 1376681 || decision.ResultCode != "ALIAS_EXACT" ||
+		f.browseCalls != 4 || f.detailCalls != 1 || f.aliasCalls != 1 {
+		t.Fatalf("父目录搜索应复用结果核对备用片名: %+v %+v %v 搜索=%d 详情=%d 别名=%d", match, decision, err, f.browseCalls, f.detailCalls, f.aliasCalls)
+	}
+}
+
+type mediaParentSearchMetadata struct{ *mediaRegressionMetadata }
+
+func (f *mediaParentSearchMetadata) AlternativeNames(ctx context.Context, kind string, id int) ([]string, error) {
+	f.aliasCalls++
+	return []string{"Killing Time"}, ctx.Err()
+}
+
+func TestMediaRecognitionKillingTimeYearSearch(t *testing.T) {
+	const file = "Killing.Time.2026.1080p.AMZN.WEB-DL.DDP2.0.H.264-COKEMV.strm"
+	for _, tc := range []struct {
+		source   string
+		searches int
+	}{
+		{"杀戮时刻 (2026)/" + file, 1},
+		{file, 2},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			f := newMediaRegressionMetadata()
+			identity := mediaRegressionRun(tc.source).Groups[0].Identity
+			match, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
+			if err != nil || match == nil || match.Detail.Kind != "movie" || match.Detail.ID != 1376681 || decision.ResultCode != "ALIAS_EXACT" ||
+				f.browseCalls != tc.searches || f.aliasCalls != 1 || f.detailCalls != 1 {
+				t.Fatalf("搜索=%d 别名=%d 详情=%d 身份=%+v 匹配=%+v 决策=%+v 错误=%v", f.browseCalls, f.aliasCalls, f.detailCalls, identity, match, decision, err)
+			}
+			last := f.lastQuery
+			if last.Kind != "movie" || last.Query != "Killing Time" || last.Year != "2026" ||
+				tc.searches == 2 && (f.firstQuery.Query != "Killing Time 2026" || f.firstQuery.Year != "") {
+				t.Fatalf("无目录时先核对完整数字片名，随后按年搜索电影: 首次=%+v 末次=%+v", f.firstQuery, last)
+			}
+		})
+	}
+}
+
+func TestMediaRecognitionYearMatchedAliasBeyondTopThree(t *testing.T) {
+	// 模拟搜索接口仍混入旧剧，且旧缓存中有效译名前有大量空白和重复项。
+	f := newMediaDecisionMetadata(
+		tmdb.Item{ID: 1, Kind: "tv", Title: "贾斯汀的冒险", Date: "2012-01-01"},
+		tmdb.Item{ID: 2, Kind: "tv", Title: "贾斯汀的世界", Date: "2016-01-01"},
+		tmdb.Item{ID: 3, Kind: "tv", Title: "贾斯汀秀", Date: "2020-01-01"},
+		tmdb.Item{ID: 343253, Kind: "tv", Title: "TIMBERLAKE", Date: "2026-12-10"},
+	)
+	f.aliases["tv:343253"] = append(strings.Split(strings.Repeat("TIMBERLAKE, ,", 30), ","), "賈斯汀")
 	identity := mediafacts.ParseIdentity("贾斯汀 (2026) - S01E03.strm")
 	got, decision, err := recognizeMediaWithDecision(context.Background(), f, identity)
 	if err != nil || got == nil || got.Detail.ID != 343253 || decision.ResultCode != "ALIAS_EXACT" || f.aliasCalls != 1 {
@@ -237,7 +366,7 @@ func TestMediaRecognitionYearRejectsWrongFirstCandidate(t *testing.T) {
 	right := tmdb.Item{ID: 126398, Kind: "tv", Title: "五十公里桃花坞", OriginalTitle: "Wonderland", Date: "2021-05-23"}
 	f := newMediaYearMetadata(wrong, right)
 	match, decision, err := recognizeMediaWithDecision(context.Background(), f, mediafacts.ParseIdentity("Wonderland.2021.S00E169.strm"))
-	if err != nil || match == nil || match.Detail.ID != right.ID || match.Season != 0 || f.detailCalls != 2 || len(f.seasonCalls) != 0 {
+	if err != nil || match == nil || match.Detail.ID != right.ID || match.Season != 0 || f.detailCalls != 1 || len(f.seasonCalls) != 0 {
 		t.Fatalf("应跳过年份不符的首候选，继续查找正确作品: match=%+v decision=%+v err=%v", match, decision, err)
 	}
 }
