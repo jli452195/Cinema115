@@ -148,6 +148,7 @@ type detailData struct {
 	Code     int          `json:"code"`
 	Downlist downlistData `json:"downlist"`
 	Panlist  panlistData  `json:"panlist"`
+	partial  bool
 }
 
 type downlistData struct {
@@ -439,6 +440,7 @@ func (c *Client) search(ctx context.Context, query string) (SearchResponse, erro
 	var fatalError error
 	var firstDetailError error
 	detailErrors := 0
+	partialDetails := 0
 	unavailableDetails := 0
 	var resultMu sync.Mutex
 	workers := 6
@@ -451,7 +453,7 @@ func (c *Client) search(ctx context.Context, query string) (SearchResponse, erro
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				item, err := c.fetchSearchItem(searchCtx, data, i)
+				item, partial, err := c.fetchSearchItem(searchCtx, data, i)
 				if errors.Is(err, ErrResourceUnavailable) {
 					resultMu.Lock()
 					unavailableDetails++
@@ -460,7 +462,7 @@ func (c *Client) search(ctx context.Context, query string) (SearchResponse, erro
 					reportProgress(ctx, "WARNING", fmt.Sprintf("跳过本轮第 %d 个条目：资源已下架或不可用，不重新登录", i+1))
 					continue
 				}
-				if errors.Is(err, ErrForbidden) {
+				if fatalDetailError(err) {
 					resultMu.Lock()
 					if fatalError == nil {
 						fatalError = err
@@ -478,9 +480,12 @@ func (c *Client) search(ctx context.Context, query string) (SearchResponse, erro
 					resultMu.Unlock()
 					continue
 				}
-				if err == nil && item != nil {
-					results[i] = item
+				if partial {
+					resultMu.Lock()
+					partialDetails++
+					resultMu.Unlock()
 				}
+				results[i] = item
 			}
 		}()
 	}
@@ -503,6 +508,8 @@ sendJobs:
 	if eligible > 0 && detailErrors == eligible {
 		return SearchResponse{}, fmt.Errorf("读取观影资源详情失败: %w", firstDetailError)
 	}
+	// 单侧失败的条目仍可展示，但搜索结果不完整，不能写入缓存。
+	detailErrors += partialDetails
 	items := make([]SearchItem, 0, count)
 	for _, item := range results {
 		if item != nil {
@@ -522,17 +529,17 @@ func searchItemEligible(data searchData, i int) bool {
 	return i < len(data.L.Title) && i < len(data.L.Kind) && strings.TrimSpace(data.L.ID[i]) != ""
 }
 
-func (c *Client) fetchSearchItem(ctx context.Context, data searchData, i int) (*SearchItem, error) {
+func (c *Client) fetchSearchItem(ctx context.Context, data searchData, i int) (*SearchItem, bool, error) {
 	if !searchItemEligible(data, i) {
-		return nil, nil
+		return nil, false, nil
 	}
 	detail, err := c.fetchDetail(ctx, data.L.Kind[i], data.L.ID[i])
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	links := detailLinks(detail)
 	if len(links) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	content := make([]string, 0, 3)
 	if i < len(data.L.Info) && strings.TrimSpace(data.L.Info[i]) != "" {
@@ -548,7 +555,7 @@ func (c *Client) fetchSearchItem(ctx context.Context, data searchData, i int) (*
 	if i < len(data.L.Year) {
 		year = data.L.Year[i]
 	}
-	return &SearchItem{ID: data.L.Kind[i] + ":" + data.L.ID[i], Title: strings.TrimSpace(data.L.Title[i]), CoverURL: imagecache.GyingCoverURL(data.L.Kind[i], data.L.ID[i]), Year: year, MediaType: mediaType(data.L.Kind[i]), Description: strings.Join(content, " | "), Links: links}, nil
+	return &SearchItem{ID: data.L.Kind[i] + ":" + data.L.ID[i], Title: strings.TrimSpace(data.L.Title[i]), CoverURL: imagecache.GyingCoverURL(data.L.Kind[i], data.L.ID[i]), Year: year, MediaType: mediaType(data.L.Kind[i]), Description: strings.Join(content, " | "), Links: links}, detail.partial, nil
 }
 
 func mediaType(value string) string {
@@ -564,8 +571,70 @@ func mediaType(value string) string {
 	}
 }
 
+func fatalDetailError(err error) bool {
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrChallenge) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (c *Client) fetchDetail(ctx context.Context, kind, id string) (detailData, error) {
-	path := "/res/downurl/" + url.PathEscape(kind) + "/" + url.PathEscape(id)
+	// 同一条目顺序请求，沿用搜索工作协程的并发上限。
+	bt, btErr := c.fetchDetailTab(ctx, kind, id, "bt")
+	if err := ctx.Err(); err != nil {
+		return detailData{}, err
+	}
+	if fatalDetailError(btErr) {
+		return detailData{}, btErr
+	}
+	pan, panErr := c.fetchDetailTab(ctx, kind, id, "pan")
+	if err := ctx.Err(); err != nil {
+		return detailData{}, err
+	}
+	if fatalDetailError(panErr) {
+		return detailData{}, panErr
+	}
+	detail := detailData{Code: bt.Code, Downlist: bt.Downlist, Panlist: pan.Panlist}
+	if detail.Code == 0 {
+		detail.Code = pan.Code
+	}
+	if btErr == nil && panErr == nil {
+		return detail, nil
+	}
+
+	// 下架只针对当前分类。另一侧有可用链接就保留，双方下架或另一侧为空才算整条下架。
+	// 下架与读取失败并存时优先报告读取失败，避免把暂时无法确认的条目当成已下架。
+	if btErr != nil && panErr != nil {
+		switch {
+		case errors.Is(btErr, ErrResourceUnavailable):
+			return detailData{}, panErr
+		case errors.Is(panErr, ErrResourceUnavailable):
+			return detailData{}, btErr
+		default:
+			return detailData{}, errors.Join(btErr, panErr)
+		}
+	}
+	err, tab := btErr, "bt"
+	if err == nil {
+		err, tab = panErr, "pan"
+	}
+	if len(detailLinks(detail)) == 0 {
+		return detailData{}, err
+	}
+	detail.partial = !errors.Is(err, ErrResourceUnavailable)
+	if detail.partial {
+		reason := "读取失败"
+		switch {
+		case errors.Is(err, ErrDetailFormat):
+			reason = "格式异常"
+		case errors.Is(err, ErrAccessDenied):
+			reason = "访问受限"
+		}
+		reportProgress(ctx, "WARNING", fmt.Sprintf("资源详情 %s 分类%s，已保留另一分类的可用链接", tab, reason))
+	}
+	return detail, nil
+}
+
+func (c *Client) fetchDetailTab(ctx context.Context, kind, id, tab string) (detailData, error) {
+	path := "/res/downurl/" + url.PathEscape(kind) + "/" + url.PathEscape(id) + "?tab=" + tab
 	body, status, _, err := c.requestWithChallengeRetry(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return detailData{}, err
@@ -576,9 +645,30 @@ func (c *Client) fetchDetail(ctx context.Context, kind, id string) (detailData, 
 	if status != http.StatusOK {
 		return detailData{}, fmt.Errorf("详情请求失败: HTTP %d", status)
 	}
+	// 仅解析请求的分类，避免上游附带的其他分类字段影响本次结果。
 	var detail detailData
-	if err := json.Unmarshal(body, &detail); err != nil {
-		return detailData{}, fmt.Errorf("%w: %w", ErrDetailFormat, err)
+	if tab == "pan" {
+		var pan struct {
+			Code    int         `json:"code"`
+			Panlist panlistData `json:"panlist"`
+		}
+		if err := decodeDetailObject(body, &pan, tab); err != nil {
+			return detailData{}, fmt.Errorf("%w: %w", ErrDetailFormat, err)
+		}
+		detail.Code, detail.Panlist = pan.Code, pan.Panlist
+	} else {
+		var bt struct {
+			Code     int          `json:"code"`
+			Downlist downlistData `json:"downlist"`
+		}
+		if err := decodeDetailObject(body, &bt, tab); err != nil {
+			return detailData{}, fmt.Errorf("%w: %w", ErrDetailFormat, err)
+		}
+		detail.Code, detail.Downlist = bt.Code, bt.Downlist
+	}
+	// 即使错误信封未能识别，也不将明确的失败码作为空结果缓存。
+	if detail.Code != 0 && detail.Code != http.StatusOK {
+		return detailData{}, ErrAccessDenied
 	}
 	unknownSeeds := 0
 	for i, count := range detail.Downlist.List.Seeds {

@@ -35,7 +35,8 @@ func (c *Client) ReadTorrent(ctx context.Context, kind, id, hash, cachedPath str
 			return body, err
 		}
 	}
-	detail, err := c.fetchDetail(ctx, kind, id)
+	// 刷新种子只依赖磁力分类，避免网盘请求影响下载或掩盖磁力分类的错误。
+	detail, err := c.fetchDetailTab(ctx, kind, id, "bt")
 	if err != nil {
 		return nil, err
 	}

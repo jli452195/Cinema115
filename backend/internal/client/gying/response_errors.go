@@ -18,8 +18,8 @@ var (
 func responseError(body []byte, status int, detail bool) error {
 	var envelope struct {
 		Code    json.RawMessage `json:"code"`
-		Msg     string          `json:"msg"`
-		Message string          `json:"message"`
+		Msg     json.RawMessage `json:"msg"`
+		Message json.RawMessage `json:"message"`
 	}
 	decoded := json.Unmarshal(body, &envelope) == nil
 	code, _ := strconv.Atoi(strings.Trim(string(envelope.Code), `"`))
@@ -27,15 +27,19 @@ func responseError(body []byte, status int, detail bool) error {
 		return ErrForbidden
 	}
 	if decoded && code != 0 && code != http.StatusOK {
-		message := envelope.Msg + " " + envelope.Message
+		if code == 419 {
+			return ErrChallenge
+		}
+		// 消息可能是对象或数组，分别尝试读取字符串，避免影响错误码和另一条消息的判定。
+		var msg, message string
+		_ = json.Unmarshal(envelope.Msg, &msg)
+		_ = json.Unmarshal(envelope.Message, &message)
+		message = msg + " " + message
 		if detail && containsAny(message, "应版权方要求", "已删除相关资源", "资源已下架", "资源已删除", "影片已下架", "影片不存在", "资源不存在") {
 			return ErrResourceUnavailable
 		}
 		if containsAny(message, "未登录", "请先登录", "请重新登录", "登录已失效", "登录状态已失效", "登录已过期", "登录过期", "登录超时") {
 			return ErrForbidden
-		}
-		if code == 419 {
-			return ErrChallenge
 		}
 		return ErrAccessDenied
 	}

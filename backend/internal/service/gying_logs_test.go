@@ -38,6 +38,19 @@ func gyingMessages(entries []GenerationLog) string {
 	return messages.String()
 }
 
+func writeGyingDetailTabs(t *testing.T, w http.ResponseWriter, r *http.Request, bt, pan string) {
+	t.Helper()
+	switch r.URL.Query().Get("tab") {
+	case "bt":
+		fmt.Fprint(w, bt)
+	case "pan":
+		fmt.Fprint(w, pan)
+	default:
+		t.Errorf("详情请求缺少有效分类: %s", r.URL.RequestURI())
+		fmt.Fprint(w, "0")
+	}
+}
+
 func TestGyingLogsSearchReloginCacheAndRefresh(t *testing.T) {
 	var loggedIn atomic.Bool
 	var searches, logins atomic.Int32
@@ -56,7 +69,7 @@ func TestGyingLogsSearchReloginCacheAndRefresh(t *testing.T) {
 			loggedIn.Store(true)
 			fmt.Fprint(w, `{"code":200}`)
 		case "/res/downurl/mv/one":
-			fmt.Fprint(w, `{"code":200,"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"]}},"panlist":{"url":["https://115.com/s/test"]}}`)
+			writeGyingDetailTabs(t, w, r, `{"code":200,"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"]}}}`, `{"code":200,"panlist":{"url":["https://115.com/s/test"]}}`)
 		default:
 			fmt.Fprint(w, `{}`)
 		}
@@ -109,7 +122,7 @@ func TestGyingUnavailableDoesNotReloginAndCachesResults(t *testing.T) {
 		case "/res/downurl/mv/gone":
 			fmt.Fprint(w, `{"code":403,"msg":"应版权方要求，已删除相关资源 private-password"}`)
 		case "/res/downurl/ac/ok":
-			fmt.Fprint(w, `{"code":200,"panlist":{"url":["https://115.com/s/test"]}}`)
+			writeGyingDetailTabs(t, w, r, `{"code":403,"msg":"资源已下架"}`, `{"code":200,"panlist":{"url":["https://115.com/s/test"]}}`)
 		case "/user/login":
 			logins.Add(1)
 			fmt.Fprint(w, `<html>login</html>`)
@@ -171,7 +184,7 @@ func TestGyingLogsEmptyFallbackAndPartial(t *testing.T) {
 		case "/search":
 			fmt.Fprint(w, `<script>_obj.search={"l":{"title":["one","two"],"d":["mv","mv"],"i":["one","two"]}};</script>`)
 		case "/res/downurl/mv/one":
-			fmt.Fprint(w, `{"panlist":{"url":["https://115.com/s/test"]}}`)
+			writeGyingDetailTabs(t, w, r, `{"downlist":[]}`, `{"panlist":{"url":["https://115.com/s/test"]}}`)
 		default:
 			w.WriteHeader(http.StatusBadGateway)
 			fmt.Fprint(w, "private-password")
@@ -183,6 +196,38 @@ func TestGyingLogsEmptyFallbackAndPartial(t *testing.T) {
 	}
 	if !strings.Contains(gyingMessages(partial.Logs.Snapshot("WARNING", "搜索")), "1 个资源详情读取失败") {
 		t.Fatal("missing partial warning")
+	}
+}
+
+func TestGyingSingleTabFailureKeepsLinksWithoutCaching(t *testing.T) {
+	var searches atomic.Int32
+	svc := loggedGyingFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search":
+			searches.Add(1)
+			fmt.Fprint(w, `<script>_obj.search={"l":{"title":["Movie"],"d":["mv"],"i":["one"]}};</script>`)
+		case "/res/downurl/mv/one":
+			if r.URL.Query().Get("tab") == "bt" && searches.Load() == 1 {
+				http.Error(w, "private-password", http.StatusBadGateway)
+				return
+			}
+			writeGyingDetailTabs(t, w, r, `{"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"]}}}`, `{"panlist":{"url":["https://115.com/s/test"]}}`)
+		default:
+			t.Error("意外请求", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	input := GyingSearchInput{CacheKey: "movie:42", OriginalTitle: "Movie", IMDBID: "tt12345"}
+	first, err := svc.Search(context.Background(), input)
+	if err != nil || !first.Partial || first.FailedDetails != 1 || first.CacheExpiresAt != nil || len(first.Items) != 1 || len(first.Items[0].Links) != 1 || first.Items[0].Links[0].Category != "pan" {
+		t.Fatal(first, err)
+	}
+	second, err := svc.Search(context.Background(), input)
+	if err != nil || second.Cached || second.Partial || second.CacheExpiresAt == nil || len(second.Items) != 1 || len(second.Items[0].Links) != 2 || searches.Load() != 2 {
+		t.Fatal(second, err)
+	}
+	if strings.Contains(gyingMessages(svc.Logs.Snapshot("ALL", "搜索")), "private-password") {
+		t.Fatal("日志泄露了上游响应")
 	}
 }
 
@@ -244,7 +289,7 @@ func TestGyingLogsSeedCompatibilityAndCache(t *testing.T) {
 			fmt.Fprint(w, `<script>_obj.search={"l":{"title":["鸭子的天空"],"d":["ac"],"i":["test"]}};</script>`)
 			return
 		}
-		fmt.Fprint(w, `{"panlist":{"url":["https://115.com/s/test"]},"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"],"e":["private-cookie"]}}}`)
+		writeGyingDetailTabs(t, w, r, `{"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"],"e":["private-cookie"]}}}`, `{"panlist":{"url":["https://115.com/s/test"]}}`)
 	})
 	input := GyingSearchInput{CacheKey: "tv:92892", OriginalTitle: "あひるの空", IMDBID: "tt10937602"}
 	result, err := svc.Search(context.Background(), input)
@@ -268,7 +313,7 @@ func TestGyingLogsDetailFieldWithoutRawValues(t *testing.T) {
 			fmt.Fprint(w, `<script>_obj.search={"l":{"title":["test"],"d":["ac"],"i":["test"]}};</script>`)
 			return
 		}
-		fmt.Fprint(w, `{"downlist":{"list":{"m":[{}],"e":["private-cookie"]}}}`)
+		writeGyingDetailTabs(t, w, r, `{"downlist":{"list":{"m":[{}],"e":["private-cookie"]}}}`, `{"panlist":[]}`)
 	})
 	_, err := svc.Search(context.Background(), GyingSearchInput{OriginalTitle: "test", IMDBID: "tt10937602"})
 	if !errors.Is(err, gying.ErrDetailFormat) {

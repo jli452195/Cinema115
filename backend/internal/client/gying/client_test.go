@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -230,6 +231,69 @@ func TestDetailLinksKeepsDownlistWhenPanlistIsEmptyArray(t *testing.T) {
 	}
 }
 
+func writeDetailTabs(t *testing.T, w http.ResponseWriter, r *http.Request, bt, pan string) {
+	t.Helper()
+	switch r.URL.RawQuery {
+	case "tab=bt":
+		fmt.Fprint(w, bt)
+	case "tab=pan":
+		fmt.Fprint(w, pan)
+	default:
+		t.Errorf("详情请求缺少有效分类: %s", r.URL.RequestURI())
+		fmt.Fprint(w, "0")
+	}
+}
+
+func TestDetailTabsMergeAndEmptyResults(t *testing.T) {
+	const bt = `{"code":200,"downlist":{"hex":"ticket","list":{"m":["0123456789abcdef0123456789abcdef01234567"],"u":["Film"],"k":[0]}},"panlist":0}`
+	const pan = `{"code":200,"panlist":{"url":["https://115.com/s/right"],"p":["a1b2"]},"downlist":0}`
+	for _, tc := range []struct {
+		name, bt, pan   string
+		wantBT, wantPan bool
+	}{
+		{"忽略其他分类的异常字段", bt, pan, true, true},
+		{"仅磁力", bt, `{"panlist":[]}`, true, false},
+		{"仅网盘", `{"downlist":null}`, pan, false, true},
+		{"空对象", `{}`, pan, false, true},
+		{"空数组", bt, `[]`, true, false},
+		{"空值", `null`, pan, false, true},
+		{"均为空", `{"downlist":{}}`, `{"panlist":{}}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, r.Method+" "+r.URL.RequestURI())
+				writeDetailTabs(t, w, r, tc.bt, tc.pan)
+			}))
+			defer server.Close()
+			client, err := New(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			detail, err := client.fetchDetail(context.Background(), "mv", "one")
+			if err != nil || detail.partial || strings.Join(calls, ",") != "GET /res/downurl/mv/one?tab=bt,GET /res/downurl/mv/one?tab=pan" {
+				t.Fatal(calls, detail, err)
+			}
+			links := detailLinks(detail)
+			if tc.wantPan {
+				if len(links) == 0 || links[0].URL != "https://115.com/s/right" || links[0].Password != "a1b2" {
+					t.Fatal(links)
+				}
+				links = links[1:]
+			}
+			if tc.wantBT {
+				if len(links) == 0 || links[0].TorrentPath != "/dbt/Film/ticket" {
+					t.Fatal(links)
+				}
+				links = links[1:]
+			}
+			if len(links) != 0 {
+				t.Fatal("混入其他分类的链接", links)
+			}
+		})
+	}
+}
+
 func TestClientSearchKeepsMultipleItems(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -237,9 +301,9 @@ func TestClientSearchKeepsMultipleItems(t *testing.T) {
 		case "/search":
 			_, _ = w.Write([]byte(`<script>_obj.search = {"q":"原名","l":{"title":["第一季","第二季"],"year":[2020,2021],"d":["tv","tv"],"i":["one","two"],"info":["A","B"],"daoyan":["导演A","导演B"],"zhuyan":["主演A","主演B"]}};</script>`))
 		case "/res/downurl/tv/one":
-			_, _ = w.Write([]byte(`{"code":200,"panlist":{"url":["https://115.com/s/one"],"type":[5],"p":["a1b2"]}}`))
+			writeDetailTabs(t, w, r, `{"downlist":[]}`, `{"code":200,"panlist":{"url":["https://115.com/s/one"],"type":[5],"p":["a1b2"]}}`)
 		case "/res/downurl/tv/two":
-			_, _ = w.Write([]byte(`{"code":200,"panlist":{"url":["https://pan.baidu.com/s/two"],"type":[1],"p":["c3d4"]}}`))
+			writeDetailTabs(t, w, r, `{"downlist":[]}`, `{"code":200,"panlist":{"url":["https://pan.baidu.com/s/two"],"type":[1],"p":["c3d4"]}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -301,7 +365,7 @@ func TestSearchByTitleFallsBackToIMDb(t *testing.T) {
 	queries := make([]string, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/res/downurl/") {
-			_, _ = w.Write([]byte(`{"code":200,"panlist":{"url":[]}}`))
+			writeDetailTabs(t, w, r, `{"downlist":null}`, `{"code":200,"panlist":{"url":[]}}`)
 			return
 		}
 		if r.URL.Path != "/search" {
@@ -341,7 +405,7 @@ func TestSearchReportsPartialDetailFailures(t *testing.T) {
 		case "/search":
 			_, _ = w.Write([]byte(`<script>_obj.search = {"q":"测试","l":{"title":["有效","失败"],"year":[2025,2025],"d":["tv","tv"],"i":["ok","failed"]}};</script>`))
 		case "/res/downurl/tv/ok":
-			_, _ = w.Write([]byte(`{"code":200,"panlist":{"url":["https://pan.quark.cn/s/ok"],"type":[2]}}`))
+			writeDetailTabs(t, w, r, `{"downlist":[]}`, `{"code":200,"panlist":{"url":["https://pan.quark.cn/s/ok"],"type":[2]}}`)
 		case "/res/downurl/tv/failed":
 			http.Error(w, "temporary", http.StatusBadGateway)
 		default:
@@ -408,22 +472,24 @@ func TestNewRejectsQueryAndPath(t *testing.T) {
 	}
 }
 
-func TestRemotePoWPostsVerificationToPowEndpoint(t *testing.T) {
+func TestDetailRemotePoWPostsVerificationToPowEndpoint(t *testing.T) {
 	verified := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/" && !verified:
+		case r.URL.RequestURI() == "/res/downurl/mv/one?tab=bt":
+			_, _ = w.Write([]byte(`{"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567"]}}}`))
+		case r.URL.RequestURI() == "/res/downurl/mv/one?tab=pan" && !verified:
 			_, _ = w.Write([]byte(`<html><title>浏览器安全验证</title><script src="powSolve-test.js"></script>安全验证</html>`))
 		case r.URL.Path == "/res/pow" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"N":"11","x":"2","t":1}`))
 		case r.URL.Path == "/res/pow" && r.Method == http.MethodPost:
 			if err := r.ParseForm(); err != nil || r.Form.Get("y") != "4" || r.Form.Get("action") != "" {
-				t.Fatalf("远程 PoW 提交内容错误: %v %#v", err, r.Form)
+				t.Errorf("远程 PoW 提交内容错误: %v %#v", err, r.Form)
 			}
 			verified = true
 			_, _ = w.Write([]byte(`{"success":true}`))
-		case r.URL.Path == "/" && verified:
-			_, _ = w.Write([]byte(`<html>home</html>`))
+		case r.URL.RequestURI() == "/res/downurl/mv/one?tab=pan" && verified:
+			_, _ = w.Write([]byte(`{"panlist":{"url":["https://115.com/s/test"]}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -440,8 +506,9 @@ func TestRemotePoWPostsVerificationToPowEndpoint(t *testing.T) {
 		}
 		progress = append(progress, message)
 	})
-	if err := client.Check(ctx); err != nil {
-		t.Fatal(err)
+	detail, err := client.fetchDetail(ctx, "mv", "one")
+	if err != nil || detail.partial || len(detailLinks(detail)) != 2 {
+		t.Fatal(detail, err)
 	}
 	if !verified {
 		t.Fatal("没有提交远程 PoW")

@@ -15,7 +15,7 @@ func TestTorrentTicketRefreshAndPrivacy(t *testing.T) {
 	detailCalls, torrentCalls := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/res/downurl/mv/Film":
+		case r.URL.RequestURI() == "/res/downurl/mv/Film?tab=bt":
 			detailCalls++
 			_, _ = w.Write([]byte(`{"downlist":{"hex":"` + signature + `","list":{"m":["` + hash + `"],"u":["Torrent"],"k":[0]}}}`))
 		case r.URL.Path == "/dbt/Old/"+signature:

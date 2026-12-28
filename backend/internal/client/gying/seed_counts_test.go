@@ -69,7 +69,7 @@ func TestSeedCountsSearchKeepsMagnetAndPanWithoutIMDBRetry(t *testing.T) {
 			searches++
 			fmt.Fprint(w, `<script>_obj.search={"l":{"title":["鸭子的天空"],"d":["ac"],"i":["test"]}};</script>`)
 		case "/res/downurl/ac/test":
-			fmt.Fprint(w, `{"code":200,"panlist":{"url":["https://115.com/s/test"]},"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567","1123456789abcdef0123456789abcdef01234567"],"e":["34","Cookie: secret-test-value"]}}}`)
+			writeDetailTabs(t, w, r, `{"code":200,"downlist":{"list":{"m":["0123456789abcdef0123456789abcdef01234567","1123456789abcdef0123456789abcdef01234567"],"e":["34","Cookie: secret-test-value"]}}}`, `{"code":200,"panlist":{"url":["https://115.com/s/test"]}}`)
 		default:
 			t.Errorf("意外请求 %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -94,7 +94,7 @@ func TestSeedCountsSearchKeepsMagnetAndPanWithoutIMDBRetry(t *testing.T) {
 
 func TestDetailCriticalFieldsRemainStrict(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"downlist":{"list":{"m":[42],"e":["34"]}}}`)
+		writeDetailTabs(t, w, r, `{"downlist":{"list":{"m":[42],"e":["34"]}}}`, `{"panlist":[]}`)
 	}))
 	defer server.Close()
 	client, err := New(server.URL, nil)
