@@ -34,7 +34,23 @@ const opened = ref(false), dialogId = useId(), titleId = useId()
 const lifecycle = createDialogLifecycle()
 const mobile = window.matchMedia('(max-width: 639px)'), reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 let animation: Animation | undefined
+let iconAnimation: Animation | undefined
 let backdropStarted = false
+
+function closeIconElement() {
+  return closeButton.value?.querySelector('svg') ?? null
+}
+
+function animateLauncherIcon(icon: SVGSVGElement, opening: boolean, fromTransform?: string) {
+  return opening ? icon.animate([
+    { transform: fromTransform ?? 'rotate(0deg)' },
+    { transform: 'rotate(50deg)', offset: .78 },
+    { transform: 'rotate(45deg)' },
+  ], { duration: 310, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'both' }) : icon.animate([
+    { transform: fromTransform ?? 'rotate(45deg)' },
+    { transform: 'rotate(0deg)' },
+  ], { duration: 170, easing: 'cubic-bezier(.4,0,.7,.25)', fill: 'both' })
+}
 
 function openTools(event: MouseEvent) {
   if (opened.value || !dialog.value || !isPortalAdmin.value || !mobile.matches) return
@@ -48,12 +64,22 @@ function openTools(event: MouseEvent) {
   const opening = animateFloatingPanel(panel.value, true, 'bottom')
   animation = opening
   opening.onfinish = () => { if (animation === opening) { animation = undefined; opening.cancel() } }
+  const icon = closeIconElement()
+  if (icon && typeof icon.animate === 'function') {
+    iconAnimation?.cancel()
+    const rotating = animateLauncherIcon(icon, true)
+    iconAnimation = rotating
+    rotating.onfinish = () => { if (iconAnimation === rotating) { iconAnimation = undefined; rotating.cancel() } }
+  }
 }
 
 function dismissTools(returnFocus = true) {
   const current = animation
   animation = undefined
   current?.cancel()
+  const currentIcon = iconAnimation
+  iconAnimation = undefined
+  currentIcon?.cancel()
   if (!opened.value) return
   dialog.value?.close()
   opened.value = false
@@ -67,10 +93,18 @@ async function closeTools() {
   panel.value.inert = true
   closeButton.value?.focus({ preventScroll: true })
   const from = animation ? readFloatingPanelMotion(panel.value) : undefined
+  const icon = closeIconElement()
+  const fromIcon = icon && iconAnimation ? getComputedStyle(icon).transform : undefined
   animation?.cancel()
+  iconAnimation?.cancel()
   const closing = animateFloatingPanel(panel.value, false, 'bottom', from)
   closing.id = 'closing-tools'
   animation = closing
+  if (icon && typeof icon.animate === 'function') {
+    const rotating = animateLauncherIcon(icon, false, fromIcon)
+    rotating.id = 'closing-tools'
+    iconAnimation = rotating
+  }
   try { await closing.finished } catch { return }
   if (animation === closing) dismissTools()
 }
@@ -118,7 +152,7 @@ onBeforeUnmount(() => { mobile.removeEventListener('change', onViewportChange); 
         </a>
       </RouterLink>
     </nav>
-    <button v-if="isPortalAdmin" type="button" class="dock-launcher glass-pill-surface" :class="{ 'is-tool-context': activeTool }" aria-label="打开功能导航" aria-haspopup="dialog" :aria-controls="dialogId" :aria-expanded="opened" @click="openTools">
+    <button v-if="isPortalAdmin" type="button" class="dock-launcher glass-pill-surface" :class="{ 'is-tool-context': activeTool, 'is-covered': opened }" aria-label="打开功能导航" aria-haspopup="dialog" :aria-controls="dialogId" :aria-expanded="opened" @click="openTools">
       <IconPlus :size="26" stroke="1.9" aria-hidden="true" />
     </button>
   </div>
@@ -196,6 +230,8 @@ onBeforeUnmount(() => { mobile.removeEventListener('change', onViewportChange); 
   padding: 0; color: rgb(var(--selection-content)); cursor: pointer; -webkit-tap-highlight-color: transparent;
 }
 .dock-launcher.is-tool-context::before { border-color: color-mix(in srgb, rgb(var(--selection-content)) 35%, var(--glass-edge)); }
+/* 弹窗顶层关闭钮接管位置时隐藏底层入口，避免双层毛玻璃叠影与旋转透出重影，同时保留同步焦点恢复能力。 */
+.dock-launcher.is-covered { opacity: 0; pointer-events: none; }
 .dock-launcher > svg { transition: transform 200ms cubic-bezier(.22, 1, .36, 1); }
 .dock-launcher:active > svg { transform: scale(.86); }
 .dock-tools {

@@ -203,7 +203,7 @@ onBeforeUnmount(() => { fieldsetObserver?.disconnect(); document.removeEventList
           <div v-if="variant !== 'anime'" class="flex w-3 shrink-0 items-center justify-center">
             <span v-if="option.value === modelValue" class="h-1.5 w-1.5 rounded-full bg-selection-content" aria-hidden="true" />
           </div>
-          <span class="select-menu-label">{{ option.label }}</span>
+          <slot name="option" :option="option"><span class="select-menu-label">{{ option.label }}</span></slot>
           <slot name="option-end" :option="option" />
         </button>
       </li>

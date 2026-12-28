@@ -39,9 +39,11 @@ const next = computed(() => [...props.options].reverse().find(option => option.v
 .catalog-season-label { overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 650; color: rgb(var(--content-primary)); font-variant-numeric: tabular-nums; }
 .catalog-current-season { flex: none; border-radius: 5px; padding: 2px 5px; background: rgb(var(--selection-surface)); color: rgb(var(--selection-content)); font-size: 11px; font-weight: 600; line-height: 16px; }
 .catalog-quarter-nav.is-compact { flex: none; }
-.is-compact .catalog-season { flex-basis: 108px; width: 108px; }
-.is-compact .catalog-season :deep(.select-menu-control) { gap: 4px; padding-inline: 8px; border-radius: 999px; background: rgb(var(--selection-surface)); box-shadow: none; }
-.is-compact .catalog-season-label { font-size: 12px; color: rgb(var(--selection-content)); }
+.is-compact .catalog-season { flex: none; width: auto; }
+.is-compact .catalog-season :deep(.select-menu-control) { min-height: 36px; height: 36px; gap: 3px; padding: 0 9px 0 11px; border: 0; border-radius: 999px; background: rgb(148 163 184 / .13); color: rgb(var(--content-primary)); box-shadow: none; }
+.dark .is-compact .catalog-season :deep(.select-menu-control) { background: rgb(148 163 184 / .15); }
+.is-compact .catalog-season :deep(.select-menu-control > svg) { width: 14px; height: 14px; color: rgb(var(--content-secondary)); }
+.is-compact .catalog-season-label { font-size: 12px; font-weight: 600; color: rgb(var(--content-primary)); }
 .is-compact .catalog-season-icon, .is-compact .catalog-season-content .catalog-current-season { display: none; }
 .catalog-current-season-option { margin-inline-start: auto; }
 @media (hover: hover) and (pointer: fine) { .catalog-quarter-step:hover:not(:disabled), .catalog-season :deep(.select-menu-control:hover:not(:disabled)) { transform: translateY(-1px); background: rgb(var(--surface-hover)); box-shadow: 0 3px 0 rgb(148 163 184 / .14), 0 4px 8px rgb(15 23 42 / .04); } }

@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
-import { IconBookmark, IconCalendar, IconChevronLeft, IconChevronRight, IconRefresh, IconSearch, IconSettings, IconX } from '@tabler/icons-vue'
+import { IconBookmark, IconCalendar, IconCheck, IconChevronLeft, IconChevronRight, IconRefresh, IconSearch, IconSettings, IconX } from '@tabler/icons-vue'
 import ManagementLayout from '../components/ManagementLayout.vue'
 import GardenAnimeCard from '../components/GardenAnimeCard.vue'
 import AnibtAnimeCard from '../components/AnibtAnimeCard.vue'
 import MikanAnimeCard from '../components/MikanAnimeCard.vue'
+import AnimeProviderBrand from '../components/AnimeProviderBrand.vue'
 import AnimeProviderButton from '../components/AnimeProviderButton.vue'
 import AnimeCatalogCategories from '../components/AnimeCatalogCategories.vue'
 import AnimeQuarterNavigation from '../components/AnimeQuarterNavigation.vue'
+import SelectMenu from '../components/SelectMenu.vue'
 import { portalToken, portalUser } from '../composables/usePortalAuth'
 import { animeScroll, rememberAnimeQuery, rememberAnimeScroll } from '../composables/useAnimeDiscovery'
 import { catalogCalendarPage, catalogDraft, catalogQuery, catalogSnapshot, catalogSeasonsSnapshot, rememberCatalogCalendarPage, rememberCatalogDraft, rememberCatalogQuery, requestCatalog, requestCatalogSeasons } from '../composables/useAnimeCatalog'
@@ -46,27 +48,50 @@ const season = computed(() => /^(20\d{2}|2100)-(01|04|07|10)$/.test(String(route
 const day = computed(() => route.query.day === 'all' ? 'all' : /^(?:[1-9]|1[0-2])$/.test(String(route.query.day)) && Number(route.query.day) <= labels.value.length ? Number(route.query.day) : season.value === currentSeason.value ? today.value : 'all')
 const page = computed(() => /^\d{1,3}$/.test(String(route.query.page)) ? Math.max(1, Number(route.query.page)) : 1)
 const input = ref(catalogDraft(provider.value as AnimeProviderID) ?? keyword.value), inputError = ref(''), inputElement = ref<HTMLInputElement>()
-const searchOpen = ref(false), searchTrigger = ref<HTMLButtonElement>(), searchForm = ref<HTMLFormElement>()
+const searchOpen = ref(false), searchTrigger = ref<HTMLButtonElement>(), searchForm = ref<HTMLFormElement>(), controlSlot = ref<HTMLElement>(), searchScrim = ref<HTMLElement>()
 const searchVisible = computed(() => !compact.value || searchOpen.value)
 const catalogReturn = computed(() => ({ returnTo: route.fullPath }))
-const searchLabel = computed(() => provider.value === 'garden' ? '搜 Garden' : '搜 ' + providerName.value)
+const providerOptions = animeProviders.map(site => ({ value: site.id, label: site.name, disabled: !site.available }))
+let searchOpenScrollY = 0
 function openSearch() {
-  // 在点按事件内解除 inert 并聚焦，让手机浏览器可以立即唤起键盘。
-  if (searchForm.value) searchForm.value.inert = false
+  if (searchOpen.value) return
+  // 在点按事件内立即聚焦，让手机浏览器同步唤起键盘。
+  searchOpenScrollY = window.scrollY
   searchOpen.value = true
   inputElement.value?.focus({ preventScroll: true })
 }
-async function closeSearch() {
+async function closeSearch(restoreFocus = true) {
+  if (!searchOpen.value) return
   searchOpen.value = false
   inputError.value = ''
+  inputElement.value?.blur()
+  if (!restoreFocus) return
   await nextTick()
   searchTrigger.value?.focus({ preventScroll: true })
 }
 function dismissSearch(event: KeyboardEvent) {
   if (!compact.value || event.isComposing) return
   event.preventDefault()
-  void closeSearch()
+  void closeSearch(true)
 }
+function onSearchOutsidePointer(event: PointerEvent) {
+  if (!compact.value || !searchOpen.value) return
+  if (event.target instanceof Node && (controlSlot.value?.contains(event.target) || searchScrim.value?.contains(event.target))) return
+  void closeSearch(false)
+}
+function onSearchScroll() {
+  if (!compact.value || !searchOpen.value) return
+  if (Math.abs(window.scrollY - searchOpenScrollY) > 16) void closeSearch(false)
+}
+watch(() => compact.value && searchOpen.value, (active, _, onCleanup) => {
+  if (!active) return
+  document.addEventListener('pointerdown', onSearchOutsidePointer, true)
+  window.addEventListener('scroll', onSearchScroll, { passive: true })
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', onSearchOutsidePointer, true)
+    window.removeEventListener('scroll', onSearchScroll)
+  })
+})
 const result = ref<AnimeCatalog>(), loading = ref(false), error = ref('')
 const seasonIndex = ref<AnimeCatalogSeasons>(), seasonsLoading = ref(false), seasonsError = ref('')
 const key = computed(() => `${provider.value}:${mode.value}:${mode.value === 'calendar' ? season.value : keyword.value}`)
@@ -266,27 +291,50 @@ onBeforeUnmount(() => { compactViewport.removeEventListener('change', syncCompac
       <button type="button" class="anime-refresh" :disabled="!available || loading || mode === 'search' && !keyword" aria-label="刷新当前站点" @click="load(true)"><IconRefresh :size="18" aria-hidden="true" :class="{ 'animate-spin motion-reduce:animate-none': loading }" />刷新</button>
     </template>
     <div ref="browserElement" class="anime-browser" :style="viewportMinHeight ? { minHeight: `${viewportMinHeight}px` } : undefined">
-      <div class="catalog-providers" role="group" aria-label="选择订阅站点"><AnimeProviderButton v-for="site in animeProviders" :compact="compact" :pill="compact" :key="site.id" :provider="site.id" :name="site.name" :available="site.available" :selected="provider === site.id" @select="switchProvider(site.id)" /></div>
-      <template v-if="available">
-        <div class="catalog-control-slot">
-          <div v-if="compact" class="catalog-workspace-controls" :inert="searchOpen">
-            <AnimeQuarterNavigation v-if="mode === 'calendar'" compact :model-value="season" :options="seasons" :current-season="currentSeason" :provider-name="providerName" :placeholder="seasonLabel(season)" @change="selectSeason" />
-            <button v-else type="button" class="catalog-calendar-toggle" @click="returnToCalendar"><IconCalendar :size="17" aria-hidden="true" /><span>返回{{ seasonLabel(season) }}</span></button>
-            <button ref="searchTrigger" type="button" class="catalog-search-trigger" :aria-label="`在${providerName}搜索番剧`" :aria-expanded="searchOpen" aria-controls="catalog-site-search" @click="openSearch">
-              <IconSearch :size="17" aria-hidden="true" /><span>{{ searchLabel }}</span>
-            </button>
+      <div v-if="!compact" class="catalog-providers" role="group" aria-label="选择订阅站点"><AnimeProviderButton v-for="site in animeProviders" :key="site.id" :provider="site.id" :name="site.name" :available="site.available" :selected="provider === site.id" @select="switchProvider(site.id)" /></div>
+      <div v-if="compact || available" ref="controlSlot" class="catalog-control-slot" :class="{ 'is-searching': compact && searchOpen }">
+        <div v-if="compact" class="catalog-lead-collapse" :inert="searchOpen || undefined">
+          <div class="catalog-lead-inner">
+            <SelectMenu class="catalog-provider-select" variant="anime" :menu-min-width="184" :model-value="provider as AnimeProviderID" :options="providerOptions" label="选择订阅站点" @change="switchProvider">
+              <template #trigger>
+                <AnimeProviderBrand v-if="available" :provider="provider as AnimeProviderID" compact />
+                <span v-else class="catalog-provider-fallback">选择站点</span>
+              </template>
+              <template #option="{ option }">
+                <AnimeProviderBrand :provider="option.value" compact />
+                <span class="sr-only">{{ option.label }}</span>
+              </template>
+              <template #option-end="{ option }">
+                <IconCheck v-if="option.value === provider" :size="15" class="catalog-provider-check" aria-hidden="true" />
+              </template>
+            </SelectMenu>
+            <template v-if="available">
+              <AnimeQuarterNavigation v-if="mode === 'calendar'" compact :model-value="season" :options="seasons" :current-season="currentSeason" :provider-name="providerName" :placeholder="seasonLabel(season)" @change="selectSeason" />
+              <button v-else type="button" class="catalog-calendar-toggle" @click="returnToCalendar"><IconCalendar :size="15" aria-hidden="true" /><span>返回{{ seasonLabel(season) }}</span></button>
+            </template>
           </div>
-          <form ref="searchForm" id="catalog-site-search" class="anime-search-form catalog-search" :inert="!searchVisible" role="search" :aria-label="`搜索${providerName}番剧`" @submit.prevent="submit" @keydown.esc="dismissSearch">
-            <label for="anime-keyword" class="sr-only">{{ providerName }}番剧名称</label>
-            <div class="anime-search-input">
-              <IconSearch :size="18" aria-hidden="true" />
-              <input id="anime-keyword" ref="inputElement" v-model="input" type="search" :placeholder="compact ? '搜索番剧名称' : `在${providerName}搜索番剧`" enterkeyhint="search" autocomplete="off" :aria-invalid="!!inputError" :aria-describedby="inputError ? 'catalog-input-error' : undefined" />
-              <button v-if="input" type="button" class="anime-input-clear" aria-label="清空输入" @click="clearInput"><IconX :size="17" aria-hidden="true" /></button>
-            </div>
-            <button type="submit" class="anime-search-submit">搜索</button>
-            <button v-if="compact" type="button" class="catalog-search-close" @click="closeSearch">取消</button>
-          </form>
         </div>
+        <form v-if="available" ref="searchForm" id="catalog-site-search" class="anime-search-form catalog-search" role="search" :aria-label="`搜索${providerName}番剧`" @submit.prevent="submit" @keydown.esc="dismissSearch">
+          <label for="anime-keyword" class="sr-only">{{ providerName }}番剧名称</label>
+          <div class="anime-search-input">
+            <IconSearch :size="compact ? 15 : 18" aria-hidden="true" />
+            <input id="anime-keyword" ref="inputElement" v-model="input" type="search" :tabindex="compact && !searchOpen ? -1 : 0" :placeholder="compact ? '搜索番剧…' : `在${providerName}搜索番剧`" enterkeyhint="search" autocomplete="off" :aria-invalid="!!inputError" :aria-describedby="inputError ? 'catalog-input-error' : undefined" @focus="compact && openSearch()" />
+            <button v-if="compact" ref="searchTrigger" type="button" class="catalog-search-trigger" :class="{ 'is-active-search': searchOpen }" :aria-label="`在${providerName}搜索番剧`" :aria-expanded="searchOpen" aria-controls="catalog-site-search" :tabindex="searchOpen ? -1 : 0" @click="openSearch">
+              <span>{{ mode === 'search' && keyword ? keyword : '搜索番剧…' }}</span>
+            </button>
+            <button v-if="input && searchVisible" type="button" class="anime-input-clear" aria-label="清空输入" @pointerdown.prevent @click="clearInput"><IconX :size="compact ? 14 : 17" aria-hidden="true" /></button>
+            <button v-if="compact && searchOpen && input.trim()" type="submit" class="catalog-inline-submit" @pointerdown.prevent>搜索</button>
+          </div>
+          <button v-if="!compact" type="submit" class="anime-search-submit">搜索</button>
+          <div v-if="compact" class="catalog-cancel-expand" :inert="!searchOpen || undefined">
+            <div class="catalog-cancel-inner">
+              <button type="button" class="catalog-search-close" @pointerdown.prevent @click="closeSearch(true)">取消</button>
+            </div>
+          </div>
+        </form>
+      </div>
+      <div v-if="compact" ref="searchScrim" class="catalog-search-scrim" :class="{ 'is-active': searchOpen }" aria-hidden="true" @click.prevent.stop="closeSearch(false)"></div>
+      <template v-if="available">
         <p v-if="inputError && searchVisible" id="catalog-input-error" role="alert" class="anime-context text-red-600">{{ inputError }}</p>
         <div v-if="!compact" class="catalog-controls">
           <AnimeQuarterNavigation v-if="mode === 'calendar'" :model-value="season" :options="seasons" :current-season="currentSeason" :provider-name="providerName" :placeholder="seasonLabel(season)" @change="selectSeason" />
@@ -347,33 +395,196 @@ onBeforeUnmount(() => { compactViewport.removeEventListener('change', syncCompac
 .dark .catalog-range button { color: #93c5fd; }
 .catalog-calendar-toggle:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
 @media (max-width: 639px) {
-  .anime-browser { padding-top: 8px; }
-  .catalog-control-slot { position: relative; display: block; height: 44px; }
-  .catalog-workspace-controls, .catalog-search { position: absolute; inset: 0; height: 44px; }
-  .catalog-workspace-controls[inert], .catalog-search[inert] { opacity: 0; pointer-events: none; }
-  .catalog-search-trigger, .catalog-search-close {
-    display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; gap: 5px;
-    padding-inline: 9px; border-radius: 999px; color: rgb(var(--selection-content)); font-size: 12px; font-weight: 600;
+  .anime-browser { padding-top: 6px; }
+  /* 同一排连续形变容器：搜索展开时左侧站点与季度平滑收缩退让，同一颗胶囊向左伸展。 */
+  .catalog-control-slot { position: relative; z-index: 25; display: flex; align-items: center; height: 40px; margin-bottom: 4px; }
+  .catalog-lead-collapse {
+    display: grid;
+    grid-template-columns: 1fr;
+    flex: none;
+    margin-right: 7px;
+    opacity: 1;
+    transform: translateX(0);
+    transition:
+      grid-template-columns 260ms cubic-bezier(.22, 1, .36, 1),
+      margin-right 260ms cubic-bezier(.22, 1, .36, 1),
+      opacity 170ms ease,
+      transform 260ms cubic-bezier(.22, 1, .36, 1);
   }
+  .catalog-lead-inner { overflow: hidden; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .catalog-control-slot.is-searching .catalog-lead-collapse {
+    grid-template-columns: 0fr;
+    margin-right: 0;
+    opacity: 0;
+    transform: translateX(-10px);
+    pointer-events: none;
+  }
+  /* 站点切换去除外框，仅保留原品牌 Logo 与小箭头，悬停或展开时显露柔底。 */
+  .catalog-provider-select { flex: none; }
+  .catalog-provider-select :deep(.select-menu-control) {
+    min-height: 40px;
+    height: 40px;
+    gap: 3px;
+    padding: 0 4px 0 2px;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    box-shadow: none;
+  }
+  .catalog-provider-select :deep(.select-menu-control:hover:not(:disabled)),
+  .catalog-provider-select :deep(.select-menu-control[aria-expanded=true]) {
+    background: rgb(148 163 184 / .13);
+    box-shadow: none;
+    transform: none;
+  }
+  .catalog-provider-select :deep(.select-menu-control > svg) { width: 14px; height: 14px; color: rgb(var(--content-secondary)); }
+  .catalog-provider-select :deep(.select-menu-panel) {
+    padding: 6px;
+    border-radius: 18px;
+    border-color: var(--glass-edge);
+    background: var(--glass-panel-background);
+    -webkit-backdrop-filter: var(--glass-panel-filter);
+    backdrop-filter: var(--glass-panel-filter);
+  }
+  .catalog-provider-select :deep(.select-menu-option) { min-height: 44px; padding: 6px 10px; border-radius: 12px; }
+  .catalog-provider-check { margin-inline-start: auto; flex: none; color: rgb(var(--selection-content)); }
+  .catalog-provider-fallback { font-size: 13px; font-weight: 600; color: rgb(var(--content-primary)); }
+  .catalog-lead-inner .catalog-calendar-toggle {
+    flex: none;
+    min-height: 36px;
+    height: 36px;
+    gap: 4px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: rgb(148 163 184 / .13);
+    color: rgb(var(--selection-content));
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .dark .catalog-lead-inner .catalog-calendar-toggle { background: rgb(148 163 184 / .15); }
+  .catalog-calendar-toggle > span { overflow: hidden; text-overflow: ellipsis; }
+  .catalog-calendar-toggle > svg { flex: none; }
   .catalog-plan-link { --mobile-header-action-color: rgb(var(--selection-content)); }
-  .catalog-search-trigger { background: rgb(var(--selection-surface)); white-space: nowrap; }
-  .catalog-search-trigger > span, .catalog-calendar-toggle > span { overflow: hidden; text-overflow: ellipsis; }
-  .catalog-search-trigger > svg, .catalog-calendar-toggle > svg { flex: none; }
-  .catalog-search-close:hover { background: rgb(var(--surface-hover)); }
-  .catalog-workspace-controls { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .catalog-workspace-controls .catalog-calendar-toggle { min-width: 44px; white-space: nowrap; color: rgb(var(--selection-content)); }
   .anime-refresh { min-width: 44px; min-height: 44px; padding-inline: 8px; }
-  .catalog-providers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-bottom: 8px; }
-  .catalog-search { gap: 4px; align-items: center; }
-  .catalog-search .anime-search-input { height: 44px; gap: 4px; padding-inline-start: 8px; }
-  .catalog-search input { height: 42px; font-size: 16px; }
-  .catalog-search .anime-input-clear { width: 44px; }
-  .catalog-search .anime-search-submit { min-width: 44px; min-height: 44px; padding-inline: 9px; }
-  .catalog-search-close { flex: none; padding-inline: 5px; color: rgb(var(--content-secondary)); }
+  /* 同一颗 36px 搜索胶囊：常态与展开态同高同圆角，消除突兀跳变。 */
+  .catalog-search { flex: 1 1 auto; min-width: 0; max-width: none; gap: 0; align-items: center; }
+  .catalog-search .anime-search-input {
+    position: relative;
+    height: 36px;
+    gap: 6px;
+    padding: 0 5px 0 11px;
+    border: 0;
+    border-radius: 999px;
+    background: rgb(148 163 184 / .13);
+    box-shadow: 0 0 0 1px transparent;
+    color: rgb(var(--content-secondary));
+    transition: background-color 240ms ease, box-shadow 240ms ease, color 200ms ease;
+  }
+  .dark .catalog-search .anime-search-input { background: rgb(148 163 184 / .15); }
+  .catalog-control-slot.is-searching .catalog-search .anime-search-input {
+    background: rgb(var(--surface-card));
+    box-shadow: 0 1px 2px rgb(15 23 42 / .06), 0 0 0 1px rgb(148 163 184 / .28);
+    color: rgb(var(--content-primary));
+  }
+  .dark .catalog-control-slot.is-searching .catalog-search .anime-search-input {
+    background: rgb(var(--surface-elevated));
+    box-shadow: 0 2px 8px rgb(0 0 0 / .32), 0 0 0 1px rgb(255 255 255 / .15);
+  }
+  .catalog-search .anime-search-input:focus-within { border-color: transparent; }
+  .catalog-search input { height: 34px; font-size: 13.5px; color: rgb(var(--content-primary)); opacity: 0; pointer-events: none; }
+  .catalog-control-slot.is-searching .catalog-search input { opacity: 1; pointer-events: auto; }
+  .catalog-search input::placeholder { color: rgb(var(--content-secondary)); opacity: .85; }
+  /* iOS Safari 输入框维持 16px 防自动缩放，同时保持与其他平台一致的视觉字号。 */
+  @supports (-webkit-touch-callout: none) {
+    .catalog-search input { font-size: 16px; transform: scale(.84375); transform-origin: left center; width: 118.5%; }
+  }
+  .catalog-search-trigger {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 11px 0 32px;
+    border-radius: 999px;
+    background: transparent;
+    color: rgb(var(--content-secondary));
+    font-size: 13.5px;
+    font-weight: 500;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .catalog-search-trigger > span { overflow: hidden; text-overflow: ellipsis; }
+  .catalog-search-trigger.is-active-search { opacity: 0; pointer-events: none; }
+  .catalog-search .anime-input-clear { width: 26px; height: 26px; border-radius: 50%; color: rgb(var(--content-secondary)); }
+  .catalog-search .anime-input-clear:active { background: rgb(var(--surface-hover)); }
+  .catalog-inline-submit {
+    display: inline-flex;
+    flex: none;
+    height: 28px;
+    align-items: center;
+    justify-content: center;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: transparent;
+    color: rgb(var(--selection-content));
+    font-size: 12.5px;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .catalog-inline-submit:active { background: rgb(var(--selection-surface)); }
+  .catalog-cancel-expand {
+    display: grid;
+    grid-template-columns: 0fr;
+    flex: none;
+    margin-left: 0;
+    opacity: 0;
+    transition:
+      grid-template-columns 260ms cubic-bezier(.22, 1, .36, 1),
+      margin-left 260ms cubic-bezier(.22, 1, .36, 1),
+      opacity 180ms ease;
+  }
+  .catalog-cancel-inner { overflow: hidden; display: flex; align-items: center; }
+  .catalog-control-slot.is-searching .catalog-cancel-expand { grid-template-columns: 1fr; margin-left: 6px; opacity: 1; }
+  .catalog-search-close {
+    display: inline-flex;
+    flex: none;
+    min-width: 38px;
+    height: 36px;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 5px;
+    border-radius: 999px;
+    color: rgb(var(--content-secondary));
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .catalog-search-close:active { background: rgb(var(--surface-hover)); }
+  /* 极淡全屏防误触遮罩：层级在搜索栏之下、列表之上，点击任意处安全收起不误触海报。 */
+  .catalog-search-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 24;
+    background: rgb(15 23 42 / .10);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 200ms ease;
+  }
+  .dark .catalog-search-scrim { background: rgb(0 0 0 / .32); }
+  .catalog-search-scrim.is-active { opacity: 1; pointer-events: auto; }
+  #catalog-input-error { position: relative; z-index: 25; }
   .catalog-range { margin-top: 4px; }
   .anime-results-heading { margin-top: 0; column-gap: 8px; }
   .catalog-result-tools { display: flex; align-items: center; }
   .catalog-inline-refresh { margin-right: -6px; }
   .anime-feedback:not(.has-feedback) { min-height: 0; padding-bottom: 0; }
+}
+@media (max-width: 359px) {
+  .catalog-lead-collapse { margin-right: 5px; }
+  .catalog-lead-inner { gap: 5px; }
+  .catalog-search-trigger { font-size: 12.5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .catalog-lead-collapse, .catalog-cancel-expand, .catalog-search .anime-search-input, .catalog-search-scrim { transition: none; }
 }
 </style>

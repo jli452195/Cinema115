@@ -20,7 +20,9 @@ defineProps<{ provider: AnimeProviderID; compact?: boolean }>()
 .provider-brand { display: inline-flex; height: 40px; min-width: 0; align-items: center; justify-content: center; gap: 7px; }
 .provider-brand img { display: block; flex: none; object-fit: contain; }
 .provider-mikan-mascot { width: 36px; height: 36px; }
-.provider-mikan-wordmark { width: 80px; height: 20px; }
+/* 白底黄描边字标在浅色背景补轻暖阴影提升可读性，保留原素材外观。 */
+.provider-mikan-wordmark { width: 80px; height: 20px; filter: drop-shadow(0 .7px .8px rgb(217 119 6 / .48)); }
+.dark .provider-mikan-wordmark { filter: drop-shadow(0 1px 2px rgb(0 0 0 / .35)); }
 .provider-anibt-logo { width: 82px; height: 42px; }
 .provider-garden-logo { width: 28px; height: 28px; }
 .provider-garden-name { display: flex; flex-direction: column; align-items: flex-start; font-size: 12px; font-weight: 700; line-height: 14px; color: #8f405c; letter-spacing: .015em; }
