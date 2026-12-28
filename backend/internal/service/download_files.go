@@ -93,22 +93,33 @@ func (s *DownloadResources) Files(ctx context.Context, in DownloadResourceInput)
 		return DownloadFiles{}, fmt.Errorf("%w：磁力身份无效", ErrOrganizeInput)
 	}
 	read, _, err := s.mikan.read(ctx, endpoint, 30*time.Minute, false, nil, func(body []byte) error {
-		_, err := torrentmeta.Parse(body)
+		_, err := parseDownloadMetadata(body)
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, torrentmeta.ErrInvalid) || errors.Is(err, torrentmeta.ErrUnsupported) {
-			return DownloadFiles{}, fmt.Errorf("%w：种子没有可用的 BT v1 清单，可使用普通离线", ErrOrganizeInput)
+		if errors.Is(err, ErrOrganizeInput) {
+			return DownloadFiles{}, err
 		}
 		return DownloadFiles{}, fmt.Errorf("读取蜜柑种子清单: %w", err)
 	}
 	return downloadTorrentFiles(read.body, hash)
 }
 
-func parseDownloadTorrent(body []byte, hash string) (torrentmeta.Metadata, error) {
+func parseDownloadMetadata(body []byte) (torrentmeta.Metadata, error) {
 	meta, err := torrentmeta.Parse(body)
+	if errors.Is(err, torrentmeta.ErrUnsupported) {
+		return meta, fmt.Errorf("%w：种子不是纯 BT v1 格式（如 BT v2 或混合种子），暂不支持整理，可使用普通离线", ErrOrganizeInput)
+	}
 	if err != nil {
-		return meta, fmt.Errorf("%w：种子没有可用的 BT v1 清单，可使用普通离线", ErrOrganizeInput)
+		return meta, fmt.Errorf("%w：种子文件格式异常或损坏，无法解析清单，可使用普通离线", ErrOrganizeInput)
+	}
+	return meta, nil
+}
+
+func parseDownloadTorrent(body []byte, hash string) (torrentmeta.Metadata, error) {
+	meta, err := parseDownloadMetadata(body)
+	if err != nil {
+		return meta, err
 	}
 	// Recheck each caller, including cache hits and coalesced requests. A filename
 	// or claimed magnet never replaces the identity of the actual info bytes.

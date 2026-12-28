@@ -3,6 +3,7 @@ package btresource
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
@@ -119,6 +120,8 @@ func (f torrentFunc) ReadTorrent(ctx context.Context, p, key, raw string) ([]byt
 
 func TestVerifyActualTorrentNotURLFilenameOrGUID(t *testing.T) {
 	body, hash := testTorrent()
+	body = append(body, '\n')
+	digest := sha256.Sum256(body)
 	post := strings.Repeat("a", 40)
 	row := animefeed.SourceRelease{PostKey: post, Title: "episode", OriginalGUID: strings.Repeat("b", 40), TorrentURL: "https://mikanani.me/Download/20261019/" + post + ".torrent"}
 	reads := 0
@@ -127,8 +130,11 @@ func TestVerifyActualTorrentNotURLFilenameOrGUID(t *testing.T) {
 		return body, nil
 	})
 	v, err := Verify(context.Background(), "mikan", row, reader)
-	if err != nil || !v.Valid() || v.Hash() != hash || v.Hash() == row.PostKey || v.Evidence().Method != "torrent_info" || v.Evidence().MetadataSHA256 == "" {
+	if err != nil || !v.Valid() || v.Hash() != hash || v.Hash() == row.PostKey || v.Evidence().Method != "torrent_info" {
 		t.Fatal("filename/GUID used as hash", err)
+	}
+	if v.Evidence().MetadataSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatal("种子摘要未覆盖含末尾换行的完整响应")
 	}
 	row.MagnetHint = "magnet:?xt=urn:btih:" + strings.Repeat("c", 40)
 	if _, err := Verify(context.Background(), "mikan", row, reader); !errors.Is(err, ErrConflict) {

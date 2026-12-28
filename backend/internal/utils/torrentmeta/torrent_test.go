@@ -94,6 +94,46 @@ func TestParseHashesOriginalInfo(t *testing.T) {
 	}
 }
 
+func TestParseTrailingWhitespace(t *testing.T) {
+	info := multiInfo(fileInfo(1, "01.mkv"), fileInfo(2, "02.mkv"))
+	raw := encode(t, map[string]any{"info": info, "url-list": []string{"https://example.invalid/"}})
+	want, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"\n", "\r\n", "\r", " ", "\t", " \t\r\n"} {
+		got, err := Parse([]byte(string(raw) + suffix))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("尾部 %q 改变了清单或哈希：%+v, %v", suffix, got, err)
+		}
+	}
+}
+
+func TestParseRejectsInvalidWhitespaceAndTrailingData(t *testing.T) {
+	raw := string(torrent(t, singleInfo()))
+	for _, suffix := range []string{"0", "\x00", "x", "i1e", "de", "\n0:\r\n", "\v", "\f", "\u00a0"} {
+		if _, err := Parse([]byte(raw + suffix)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("未拒绝尾部 %q：%v", suffix, err)
+		}
+	}
+	for _, invalid := range []string{
+		" \r\n\t", "\n" + raw,
+		raw[:len(raw)-2] + "\nee", // info 字典闭合前。
+		raw[:len(raw)-1] + "\ne",  // info 与顶层字典的闭合符之间。
+	} {
+		if _, err := Parse([]byte(invalid)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("未拒绝非法空白 %q：%v", invalid, err)
+		}
+	}
+	padded := []byte(raw + strings.Repeat(" ", MaxBytes+1-len(raw)))
+	if _, err := Parse(padded[:MaxBytes]); err != nil {
+		t.Fatalf("达到大小上限的合法种子被拒绝：%v", err)
+	}
+	if _, err := Parse(padded); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("尾部空白绕过大小上限：%v", err)
+	}
+}
+
 func TestParseRejectsInvalidMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -166,21 +206,26 @@ func TestParseRejectsInvalidMetadata(t *testing.T) {
 }
 
 func TestParseUnsupportedVersions(t *testing.T) {
+	check := func(info map[string]any) {
+		t.Helper()
+		raw := torrent(t, info)
+		for _, body := range [][]byte{raw, append(raw, '\n')} {
+			if _, err := Parse(body); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("不支持的版本 %v，种子长度 %d：%v", info["meta version"], len(body), err)
+			}
+		}
+	}
 	for _, version := range []int64{0, 1, 2, 3} {
 		info := singleInfo()
 		info["meta version"] = version
-		if _, err := Parse(torrent(t, info)); !errors.Is(err, ErrUnsupported) {
-			t.Fatalf("hybrid/meta version %d: %v", version, err)
-		}
+		check(info)
 	}
 	info := singleInfo()
 	delete(info, "length")
 	delete(info, "pieces")
 	info["meta version"] = int64(2)
 	info["file tree"] = map[string]any{"a": map[string]any{"": map[string]any{"length": int64(1)}}}
-	if _, err := Parse(torrent(t, info)); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("v2: %v", err)
-	}
+	check(info)
 }
 
 func TestEncodingBounds(t *testing.T) {

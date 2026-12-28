@@ -89,7 +89,7 @@ func testTorrentOrganizeFilesAndWorkerReuse(t *testing.T, site string) {
 	if site == "gying" {
 		var gyingSite *GyingService
 		var gyingReads *atomic.Int32
-		gyingSite, source, gyingReads = gyingOrganizeFixture(t, body, source)
+		gyingSite, source, gyingReads = gyingOrganizeFixture(t, append(body, '\n'), source)
 		s.Resources.(*DownloadResources).Gying = gyingSite
 		readCount = func() int { return int(gyingReads.Load()) }
 	}
@@ -133,8 +133,36 @@ func testTorrentOrganizeFilesAndWorkerReuse(t *testing.T, site string) {
 	}
 }
 
+func TestDownloadTorrentParseErrors(t *testing.T) {
+	valid, source := mikanOrganizeTorrent(t)
+	hybrid := strings.Replace(string(valid), "4:name4:show", "12:meta versioni2e4:name4:show", 1)
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{"混合种子", []byte(hybrid + "\n"), "种子不是纯 BT v1 格式（如 BT v2 或混合种子），暂不支持整理，可使用普通离线"},
+		{"尾部损坏", append(valid, 'x', '\n'), "种子文件格式异常或损坏，无法解析清单，可使用普通离线"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewDownloadResources(nil, NewMikanService(nil, nil), animeClaimTorrentFunc(func(context.Context, string, string, string) ([]byte, error) {
+				return tc.body, nil
+			}))
+			site, gyingSource, _ := gyingOrganizeFixture(t, tc.body, source)
+			s.Gying = site
+			for _, in := range []DownloadResourceInput{source, gyingSource} {
+				_, err := s.Files(context.Background(), in)
+				if !errors.Is(err, ErrOrganizeInput) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s 种子解析错误提示不符：%v", in.Source, err)
+				}
+			}
+		})
+	}
+}
+
 func TestMikanOrganizeRejectsUntrustedSourcesAndCachedHashConflicts(t *testing.T) {
 	body, source := mikanOrganizeTorrent(t)
+	body = append(body, '\n')
 	reads := 0
 	s := NewDownloadResources(nil, NewMikanService(nil, nil), animeClaimTorrentFunc(func(context.Context, string, string, string) ([]byte, error) {
 		reads++
@@ -158,9 +186,12 @@ func TestMikanOrganizeRejectsUntrustedSourcesAndCachedHashConflicts(t *testing.T
 	if _, err := s.Files(context.Background(), source); err != nil || reads != 1 {
 		t.Fatal(err, reads)
 	}
+	if _, err := s.Files(context.Background(), source); err != nil || reads != 1 {
+		t.Fatal("带换行的种子未命中缓存", err, reads)
+	}
 	conflict := source
 	conflict.Magnet = "magnet:?xt=urn:btih:" + strings.Repeat("b", 40)
-	if _, err := s.Files(context.Background(), conflict); !errors.Is(err, ErrOrganizeInput) || reads != 1 {
+	if _, err := s.Files(context.Background(), conflict); !errors.Is(err, ErrOrganizeInput) || !strings.Contains(err.Error(), "种子与磁力身份不一致") || reads != 1 {
 		t.Fatal("cache bypassed per-caller identity validation", err, reads)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

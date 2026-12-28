@@ -41,14 +41,16 @@ func Parse(body []byte) (Metadata, error) {
 	if len(body) == 0 || len(body) > MaxBytes || body[0] != 'd' {
 		return Metadata{}, ErrInvalid
 	}
-	if err := checkEncoding(body); err != nil {
+	// 仅兼容顶层字典闭合后的空白，保留原始响应和 info 字节。
+	trimmed := bytes.TrimRight(body, "\r\n \t")
+	if err := checkEncoding(trimmed); err != nil {
 		return Metadata{}, err
 	}
 	// Decode only info: tracker fields do not affect identity or the manifest.
 	var envelope struct {
 		Info bencode.Bytes `bencode:"info"`
 	}
-	if err := decode(body, &envelope); err != nil {
+	if err := decode(trimmed, &envelope); err != nil {
 		return Metadata{}, err
 	}
 	if err := checkV1Shape(envelope.Info); err != nil {
