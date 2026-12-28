@@ -468,7 +468,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
             </div>
           </section>
           <MediaRecommendations :token="token" :kind="kind" :tmdb-id="tmdbId" />
-          <footer class="mt-12 border-t border-slate-200 dark:border-slate-700 dark:border-slate-800 pt-5 text-[11px] leading-6 detail-muted"><a :href="detail.tmdbUrl" target="_blank" rel="noopener noreferrer" class="hover:text-cyan-600">在 TMDB 查看完整资料 <svg class="inline h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg></a><p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
+          <footer class="mt-12 hidden border-t border-slate-200 pt-5 text-[11px] leading-6 detail-muted dark:border-slate-800 sm:block"><a :href="detail.tmdbUrl" target="_blank" rel="noopener noreferrer" class="hover:text-cyan-600">在 TMDB 查看完整资料 <svg class="inline h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg></a><p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
         </template>
       </div>
     </main>

@@ -11,6 +11,7 @@ import PaginationControl from '../components/PaginationControl.vue'
 import type { MediaCardItem } from '../types/media'
 import { useEmbyLibrary } from '../composables/useEmbyLibrary'
 import { useScrollBoundary } from '../composables/useScrollBoundary'
+import { useScrollCollapse } from '../composables/useScrollCollapse'
 import { cacheGenres, cachedGenres, rememberDashboardPath, rememberedDashboardPaths, type DashboardKind } from '../utils/dashboardPreferences'
 import { dashboardCategoryOptions, dashboardRegions as regions, dashboardSorts as sorts, defaultDashboardRefinements, isDashboardGenreCompatible, readDashboardFilters, type DashboardFilters } from '../utils/dashboardFilters'
 import { cacheDashboard, cachedDashboard, dashboardBrowseScope, dashboardCacheLifetime, dashboardLayoutReady, isDashboardPath, rememberDashboardScroll } from '../utils/dashboardBrowseState'
@@ -22,6 +23,9 @@ const route = useRoute(), router = useRouter()
 const workbenchHeader = ref<InstanceType<typeof WorkbenchHeader>>()
 const categoryAnchor = ref<HTMLElement>()
 const categoriesStuck = useScrollBoundary(categoryAnchor, () => workbenchHeader.value?.element, true)
+const compactViewport = window.matchMedia('(max-width: 639px)')
+const compact = ref(compactViewport.matches)
+function onCompactChange() { compact.value = compactViewport.matches }
 type FilterKey = keyof DashboardFilters | 'page'
 function setFilters(values: Partial<Record<FilterKey, string>>, targetKind = kind.value) {
   const query = targetKind === kind.value ? { ...route.query } : {}
@@ -77,6 +81,11 @@ const sortOptions = sorts.map(({ id, name }) => ({ value: id, label: name }))
 const currentYear = new Date().getFullYear()
 const years = Array.from({ length: 8 }, (_, i) => String(currentYear - i))
 const mobileFiltersOpen = ref(false)
+const { collapsed: categoriesCollapsed, silent: categoriesSilent, syncSilently: syncCategoriesSilently } = useScrollCollapse(compact, { paused: mobileFiltersOpen })
+const filterAbsorbing = ref(false)
+watch(categoriesCollapsed, collapsed => {
+  filterAbsorbing.value = collapsed && !categoriesSilent.value
+})
 const sheetFilters = computed<Record<DashboardKind, DashboardFilters>>(() => {
   const remembered = (target: DashboardKind) => readDashboardFilters(target, router.resolve(rememberedDashboardPaths[target]).query)
   return {
@@ -94,6 +103,16 @@ const activeMobileFilters = computed(() => {
   if (year.value) values.push(year.value)
   if (sort.value !== 'popular') values.push(sorts.find(item => item.id === sort.value)?.name ?? sort.value)
   return values
+})
+const activeCategoryLabel = computed(() =>
+  category.value ? categoryOptions.value.find(item => item.value === category.value)?.label || '' : ''
+)
+const mobileFilterActive = computed(() =>
+  activeMobileFilters.value.length > 0 || (categoriesCollapsed.value && !!category.value)
+)
+const mobileFilterLabel = computed(() => {
+  const count = activeMobileFilters.value.length + (categoriesCollapsed.value && activeCategoryLabel.value ? 1 : 0)
+  return count ? `筛选，已选 ${count} 项` : '筛选'
 })
 let controller: AbortController | undefined
 const genreControllers: Partial<Record<DashboardKind, AbortController>> = {}
@@ -154,9 +173,16 @@ async function loadPage() {
   const requestedPath = route.fullPath, requestedScope = dashboardBrowseScope()
   loading.value = true; error.value = ''
   const requestedPage = page.value, requestedSummary = resultSummary.value
+  let layoutSynced = false
   const ready = async () => {
     await nextTick()
-    if (mounted && controller === current && !current.signal.aborted && dashboardBrowseScope() === requestedScope) dashboardLayoutReady(requestedPath)
+    if (mounted && controller === current && !current.signal.aborted && dashboardBrowseScope() === requestedScope) {
+      if (!layoutSynced) {
+        layoutSynced = true
+        syncCategoriesSilently()
+      }
+      dashboardLayoutReady(requestedPath)
+    }
   }
   const cached = cachedDashboard(requestedPath)
   if (cached) {
@@ -194,11 +220,13 @@ onBeforeRouteLeave(beforeDashboardNavigation)
 onBeforeRouteUpdate(beforeDashboardNavigation)
 function pageHidden() { saveScroll() }
 onMounted(() => {
+  compactViewport.addEventListener('change', onCompactChange)
   window.addEventListener('pagehide', pageHidden)
   void refreshGenres('movie')
   void refreshGenres('tv')
 })
 onBeforeUnmount(() => {
+  compactViewport.removeEventListener('change', onCompactChange)
   window.removeEventListener('pagehide', pageHidden)
   mounted = false
   controller?.abort()
@@ -209,17 +237,17 @@ onBeforeUnmount(() => {
 <template>
   <div class="catalog-home flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
     <WorkbenchHeader ref="workbenchHeader" @logout="emit('logout')" />
-    <main class="catalog-dashboard catalog-filter-theme workbench-content mx-auto w-full max-w-[1600px] min-w-0 flex-1 px-4 pb-6 sm:px-8 lg:px-10 lg:pb-8">
+    <main class="catalog-dashboard catalog-filter-theme workbench-content mx-auto w-full max-w-[1600px] min-w-0 flex-1 px-4 pb-4 sm:px-8 sm:pb-6 lg:px-10 lg:pb-8">
       <h1 class="sr-only">{{ kind === 'movie' ? '电影看板' : '剧集看板' }}</h1>
       <div ref="categoryAnchor" class="catalog-sticky-anchor" aria-hidden="true"></div>
       <section aria-label="看板筛选" class="catalog-filters">
-        <div class="catalog-primary-tools">
-          <div class="catalog-category-pill glass-floating-pill" :data-stuck="categoriesStuck || undefined">
+        <div class="catalog-primary-tools" :class="{ 'is-collapsed': categoriesCollapsed, 'is-silent': categoriesSilent }">
+          <div class="catalog-category-pill glass-floating-pill" :data-stuck="categoriesStuck || undefined" :aria-hidden="categoriesCollapsed || undefined" :inert="categoriesCollapsed || undefined">
             <SegmentedControl v-model="category" :options="categoryOptions" label="影视类别" class="catalog-categories" density="compact" appearance="pwa-pill" />
           </div>
-          <button type="button" class="catalog-filter-trigger glass-floating-pill" :class="{ 'has-filters': activeMobileFilters.length }" :data-stuck="categoriesStuck || undefined" aria-haspopup="dialog" :aria-label="activeMobileFilters.length ? `筛选，已选 ${activeMobileFilters.length} 项` : '筛选'" :aria-expanded="mobileFiltersOpen" @click="mobileFiltersOpen = true">
+          <button type="button" class="catalog-filter-trigger glass-floating-pill" :class="{ 'has-filters': mobileFilterActive, 'is-absorbing': filterAbsorbing }" :data-stuck="categoriesStuck || undefined" aria-haspopup="dialog" :aria-label="mobileFilterLabel" :aria-expanded="mobileFiltersOpen" @animationend="filterAbsorbing = false" @click="mobileFiltersOpen = true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5h17l-6.6 7.8v5.4l-3.8 1.5v-6.9L3.5 5z" /></svg>
-            <span v-if="activeMobileFilters.length" class="catalog-filter-dot" aria-hidden="true"></span>
+            <span v-if="mobileFilterActive" class="catalog-filter-dot" aria-hidden="true"></span>
           </button>
         </div>
         <div class="catalog-desktop-filters">
@@ -249,8 +277,8 @@ onBeforeUnmount(() => {
           <MediaCard v-for="item in items" :key="`${item.kind}-${item.id}`" :item="item" :library="libraryMatches[`${item.kind}:${item.id}`]" :show-kind-badge="false" :title-lines="2" />
         </div>
       </section>
-      <PaginationControl v-if="hasLoaded && pageCount > 1" class="mt-9" :page="loading || error ? loadedPage : page" :pages="pageCount" :disabled="loading || !!error" :label="kind === 'movie' ? '电影分页' : '剧集分页'" @change="changePage" />
-      <footer class="mt-10 border-t border-slate-200 dark:border-slate-800 pt-5 text-xs leading-6 text-slate-400 dark:text-slate-500 dark:text-slate-400 dark:text-slate-500"><a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer" class="font-semibold text-slate-500 dark:text-slate-400 dark:text-slate-500 dark:text-slate-400 dark:text-slate-500">TMDB</a> · 评分为 TMDB 用户评分，地区按出品地筛选。点击海报查看影视详情。<p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
+      <PaginationControl v-if="hasLoaded && pageCount > 1" class="mt-5 sm:mt-9" :page="loading || error ? loadedPage : page" :pages="pageCount" :disabled="loading || !!error" :label="kind === 'movie' ? '电影分页' : '剧集分页'" @change="changePage" />
+      <footer class="mt-10 hidden border-t border-slate-200 pt-5 text-xs leading-6 text-slate-400 dark:border-slate-800 dark:text-slate-500 sm:block"><a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer" class="font-semibold text-slate-500 dark:text-slate-400">TMDB</a> · 评分为 TMDB 用户评分，地区按出品地筛选。点击海报查看影视详情。<p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
     </main>
     <DashboardFilterDialog v-if="mobileFiltersOpen"
       :kind="kind" :initial-filters="sheetFilters" :recent-years="recentFilterYears"
@@ -290,26 +318,56 @@ onBeforeUnmount(() => {
 .catalog-progress::after { content: ''; position: absolute; height: 100%; width: 35%; background: var(--filter-focus); animation: catalog-fetching 1.1s ease-in-out infinite; }
 .catalog-empty { padding: 72px 20px; text-align: center; font-size: 13px; color: var(--filter-muted); }
 @keyframes catalog-fetching { from { transform: translateX(-110%); } to { transform: translateX(390%); } }
+@keyframes catalog-filter-absorb { 0% { transform: scale(1); } 45% { transform: scale(1.07); } 100% { transform: scale(1); } }
 @media (max-width: 639px) {
   .catalog-home { --workbench-toolbar-height: 56px; --workbench-header-height: calc(var(--workbench-toolbar-height) + var(--app-safe-top)); }
   .catalog-dashboard { padding-top: calc(var(--workbench-header-height) + 4px); padding-inline: max(16px, var(--app-safe-left)) max(16px, var(--app-safe-right)); }
   /* 外层吸顶行完全透明，海报从两个独立玻璃控件之间经过。 */
   .catalog-filters { position: sticky; top: var(--workbench-header-height); z-index: 30; padding: 6px 0; border-bottom: 0; background: transparent; pointer-events: none; }
   .catalog-primary-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 0; }
-  .catalog-category-pill { flex: 1 1 auto; height: 44px; border-radius: 999px; pointer-events: auto; }
-  .catalog-categories { display: flex; width: 100%; }
+  /* 使用纯合成层裁剪与位移收进右侧筛选按钮，不改变布局宽度以避免分段滑块重算。 */
+  .catalog-category-pill {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    height: 44px;
+    border-radius: 999px;
+    pointer-events: auto;
+    transform-origin: right center;
+    clip-path: inset(-28px -28px -28px calc(0% - 28px) round 999px);
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+    transition: clip-path 320ms cubic-bezier(.22, 1, .36, 1), transform 320ms cubic-bezier(.22, 1, .36, 1), opacity 220ms ease, box-shadow 220ms ease, background-color 220ms ease;
+    will-change: transform, clip-path, opacity;
+  }
+  .catalog-categories { display: flex; width: 100%; transition: opacity 140ms ease, transform 240ms cubic-bezier(.22, 1, .36, 1); }
+  .catalog-primary-tools.is-collapsed .catalog-category-pill {
+    clip-path: inset(0px 0px 0px calc(100% - 10px) round 999px);
+    transform: translate3d(30px, 0, 0) scale(.92);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .catalog-primary-tools.is-collapsed .catalog-categories { opacity: 0; transform: translate3d(14px, 0, 0); }
+  .catalog-primary-tools.is-silent .catalog-category-pill,
+  .catalog-primary-tools.is-silent .catalog-categories,
+  .catalog-primary-tools.is-silent .catalog-filter-trigger { transition: none !important; animation: none !important; }
   .catalog-category-pill :deep(.segmented-control-pwa-pill) { background: transparent; box-shadow: none; }
   .catalog-category-pill :deep(.segmented-control-pwa-pill .segmented-control-option) { min-height: 42px; }
   .catalog-desktop-filters, .catalog-sort-tools, .catalog-filter-summary, .catalog-filter-reset { display: none; }
   .catalog-result-toolbar { min-height: 36px; gap: 8px; padding: 0 0 8px; }
   .catalog-result-heading { font-size: 13px; }
   .catalog-result-total { color: var(--filter-text); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .catalog-filter-trigger { position: relative; display: inline-flex; flex: 0 0 44px; width: 44px; height: 44px; align-items: center; justify-content: center; padding: 0; border-radius: 50%; color: var(--filter-text); pointer-events: auto; -webkit-tap-highlight-color: transparent; }
+  .catalog-filter-trigger { position: relative; z-index: 2; display: inline-flex; flex: 0 0 44px; width: 44px; height: 44px; align-items: center; justify-content: center; padding: 0; border-radius: 50%; color: var(--filter-text); pointer-events: auto; -webkit-tap-highlight-color: transparent; }
+  .catalog-filter-trigger.is-absorbing { animation: catalog-filter-absorb 280ms cubic-bezier(.22, 1, .36, 1); }
   .catalog-filter-trigger.has-filters { color: rgb(var(--selection-content)); }
   .catalog-filter-trigger:active { opacity: .8; }
   .catalog-filter-dot { position: absolute; top: 8px; right: 8px; width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--selection-content)); }
   .catalog-load-error { align-items: flex-start; padding: 12px; }
 }
 @media (pointer: coarse) { .catalog-row-label { padding-top: 12px; } .catalog-sort :deep(.segmented-control-option) { min-height: 44px; } }
-@media (prefers-reduced-motion: reduce) { .catalog-media-grid { transition: none; } .catalog-progress::after { animation: none; width: 100%; opacity: 0.5; } }
+@media (prefers-reduced-motion: reduce) {
+  .catalog-media-grid, .catalog-category-pill, .catalog-categories { transition: none; }
+  .catalog-filter-trigger.is-absorbing { animation: none; }
+  .catalog-progress::after { animation: none; width: 100%; opacity: 0.5; }
+}
 </style>

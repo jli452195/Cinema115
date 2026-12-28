@@ -132,7 +132,7 @@ onBeforeUnmount(() => {
       <div v-else class="search-grid grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
         <MediaCard v-for="item in items" :key="`${item.kind}:${item.id}`" :item="item" :library="matches[`${item.kind}:${item.id}`]" />
       </div>
-      <nav v-if="!loading && !error && query && (totalPages > 1 || page > 1)" aria-label="搜索分页" class="search-pagination mt-9 flex items-center justify-center gap-4 text-sm">
+      <nav v-if="!loading && !error && query && (totalPages > 1 || page > 1)" aria-label="搜索分页" class="search-pagination mt-6 flex items-center justify-center gap-4 text-sm sm:mt-9">
         <button type="button" :disabled="page <= 1" class="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2 disabled:opacity-40" @click="navigate(scope, page - 1)">上一页</button>
         <span class="search-secondary text-xs">{{ page }} / {{ totalPages }}</span>
         <button type="button" :disabled="page >= totalPages" class="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2 disabled:opacity-40" @click="navigate(scope, page + 1)">下一页</button>
@@ -209,8 +209,7 @@ onBeforeUnmount(() => {
   .search-grid { column-gap: 14px; row-gap: 24px; }
   .search-empty { padding: clamp(32px, 8dvh, 72px) 0 24px; }
   .search-pagination button { min-height: 44px; border: 0; border-radius: 999px; background: rgb(var(--surface-elevated)); color: rgb(var(--content-primary)); }
-  .search-attribution { border: 0; }
-  .search-attribution.is-empty { margin-top: auto; }
+  .search-attribution { display: none; }
   .mobile-search-back:focus-visible, .search-submit:focus-visible, .mobile-search-clear:focus-visible,
   .search-pagination button:focus-visible { outline: 2px solid rgb(var(--focus)); outline-offset: -2px; }
   .mobile-search-back:active, .mobile-search-clear:active, .search-pagination button:not(:disabled):active { background: rgb(var(--surface-hover)); }

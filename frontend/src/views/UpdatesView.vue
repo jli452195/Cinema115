@@ -304,8 +304,7 @@ onBeforeUnmount(() => { mounted = false; controller?.abort(); clearInterval(dayT
   .updates-more .catalog-chip { width: 100%; max-width: 224px; border: 1px solid var(--filter-outline); background: transparent; color: var(--filter-on-tone); font-weight: 600; }
   .updates-more .catalog-chip:active:not(:disabled) { background: var(--filter-tone); }
   .updates-end { margin-top: 18px; }
-  .updates-attribution, .updates-end + .updates-attribution { margin-top: 16px; padding-top: 12px; text-align: center; line-height: 19px; }
-  .updates-attribution p { margin-top: 2px; }
+  .updates-attribution { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .updates-grid, .updates-date-content { transition: none; }

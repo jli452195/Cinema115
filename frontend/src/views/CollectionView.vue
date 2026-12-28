@@ -62,7 +62,7 @@ onBeforeUnmount(() => { controller?.abort(); document.title = previousTitle })
             <div v-else class="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"><MediaCard v-for="item in visibleItems" :key="item.id" :item="item" :library="matches[`movie:${item.id}`]" /></div>
             <div v-if="limit < collection.items.length" class="mt-8 text-center"><button class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-5 py-2.5 text-sm text-slate-600 dark:text-slate-400 dark:text-slate-500" @click="limit += 30">加载更多（剩余 {{ collection.items.length - limit }} 部）</button></div>
           </section>
-          <footer class="mt-10 border-t border-slate-200 dark:border-slate-700 py-5 text-xs leading-6 text-slate-400 dark:text-slate-500">系列信息来自 <a :href="`https://www.themoviedb.org/collection/${collection.id}?language=zh-CN`" target="_blank" rel="noopener noreferrer" class="text-slate-500 dark:text-slate-400 dark:text-slate-500 hover:underline">TMDB</a>，点击海报查看电影详情。<p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
+          <footer class="mt-10 hidden border-t border-slate-200 py-5 text-xs leading-6 text-slate-400 dark:border-slate-700 dark:text-slate-500 sm:block">系列信息来自 <a :href="`https://www.themoviedb.org/collection/${collection.id}?language=zh-CN`" target="_blank" rel="noopener noreferrer" class="text-slate-500 hover:underline dark:text-slate-400">TMDB</a>，点击海报查看电影详情。<p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
         </template>
       </div>
     </main>
