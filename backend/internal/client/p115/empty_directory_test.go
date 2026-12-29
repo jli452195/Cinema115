@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -60,6 +61,46 @@ func TestDeleteEntriesBatchRejectsEntireInvalidBatchBeforeWrite(t *testing.T) {
 	}
 	if err := client.DeleteEntriesBatch(context.Background(), "99", ids, "cookie"); err == nil || calls != 0 {
 		t.Fatal("所有编号必须在首次写入前完成校验", calls, err)
+	}
+}
+
+func TestDeleteInProgressRequiresExplicitRefusal(t *testing.T) {
+	const busy = "删除[Cinema115-临时-4e3da14f540ab3054d5794ad]操作尚未执行完成，请稍后再试！"
+	for _, tc := range []struct {
+		state, message string
+		busy           bool
+	}{
+		{"false", busy, true}, {"0", busy, true},
+		{"false", "当前删除操作正在执行，请稍后再试", false},
+		{"false", "删除操作正在执行，请稍后再试", false},
+		{"false", "删除[]操作尚未执行完成，请稍后再试！", false},
+		{"null", busy, false}, {`"0"`, busy, false}, {"false", "目录不存在", false},
+		{"0", "参数错误", false}, {"false", "删除权限不足，请稍后再试", false},
+		{"false", "删除[操作正在执行，请稍后再试]失败", false},
+	} {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			fmt.Fprintf(w, `{"state":%s,"error":%q}`, tc.state, tc.message)
+		}))
+		client := newTestShareClient()
+		client.WebURL = server.URL
+		client.ReadRetryDelays = []time.Duration{time.Millisecond}
+		ctx := context.Background()
+		for i, err := range []error{
+			client.DeleteDirectory(ctx, "1", "cookie"),
+			client.DeleteEntries(ctx, []string{"1", "2"}, "cookie"),
+			client.DeleteEntriesBatch(ctx, "0", []string{"1", "2"}, "cookie"),
+		} {
+			if err == nil || errors.Is(err, ErrDeleteInProgress) != tc.busy || !strings.Contains(err.Error(), tc.message) {
+				t.Errorf("删除接口 %d 的拒绝识别错误：%v，%v", i, tc, err)
+			}
+		}
+		_, err := client.requestEnvelope(ctx, http.MethodPost, server.URL+"/other", "cookie", nil)
+		server.Close()
+		if errors.Is(err, ErrDeleteInProgress) || calls != 4 {
+			t.Fatal("其他接口误判或写入被重放", calls, err)
+		}
 	}
 }
 

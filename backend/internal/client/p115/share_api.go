@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,12 @@ var ErrShareSnapshotPending = errors.New("115 正在生成文件快照")
 // 只对上游明确声明分享已取消或失效的情况缓存负结论。
 var ErrShareExpired = errors.New("115 分享已失效或已取消")
 var ErrReceiveRejected = errors.New("115 明确拒绝分享转存")
+
+// ErrDeleteInProgress 仅表示 115 因前序删除仍在执行而明确拒绝了本次回收。
+var ErrDeleteInProgress = errors.New("115 前序删除尚未完成")
+
+// 仅识别带目标名的已知拒绝模板，泛指正在执行的提示不能排除本次写入已生效。
+var deleteInProgress = regexp.MustCompile(`^删除\[[^\r\n]+\]操作尚未执行完成[，, ]*请稍后再试[！!。.]?$`)
 
 // ShareClient 只请求固定的 115 API 地址，分享链接不作为网络请求目标。
 type ShareClient struct {
@@ -148,9 +155,14 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 		if req.URL.Path == "/files/shasearch" && playbackSHAMiss(raw) {
 			return raw, nil
 		}
+		rejected := string(envelope.State) == "false" || string(envelope.State) == "0"
 		switch req.URL.Path {
+		case "/rb/delete":
+			if message := envelope.message(); rejected && req.Method == http.MethodPost && deleteInProgress.MatchString(message) {
+				return nil, fmt.Errorf("%w：%s", ErrDeleteInProgress, message)
+			}
 		case "/files/add":
-			if string(envelope.State) == "false" || string(envelope.State) == "0" {
+			if rejected {
 				return nil, ErrDriveRejected
 			}
 		case "/app/chrome/downurl", "/files/get_info", "/files/supervision", "/files/shasearch", "/files/search", "/files":
@@ -172,7 +184,7 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 				}
 			}
 		}
-		if req.URL.Path == "/share/receive" && (string(envelope.State) == "false" || string(envelope.State) == "0") {
+		if req.URL.Path == "/share/receive" && rejected {
 			return nil, fmt.Errorf("%w：%s", ErrReceiveRejected, envelope.message())
 		}
 		return nil, fmt.Errorf("115 拒绝请求：%s", envelope.message())

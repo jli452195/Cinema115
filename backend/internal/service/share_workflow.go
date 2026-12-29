@@ -327,7 +327,7 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	if err := persist("deleting"); err != nil {
 		return result, err
 	}
-	if err := w.Client.DeleteDirectory(ctx, job.DirectoryID, cookie); err != nil {
+	if err := w.deleteReshareDirectory(ctx, job, cookie); err != nil {
 		return result, fmt.Errorf("STRM 已生成，但临时目录清理失败: %w", err)
 	}
 	result.Cleaned = true
@@ -339,6 +339,36 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 		return result, err
 	}
 	return result, nil
+}
+
+// 仅在其他目录的删除占用 115 时退避，等待预算不截断已发出的写请求。
+func (w *ShareWorkflow) deleteReshareDirectory(ctx context.Context, job model.ReshareJob, cookie string) error {
+	delay := min(w.PollInterval, 10*time.Second)
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := w.Client.DeleteDirectory(ctx, job.DirectoryID, cookie)
+		if !errors.Is(err, p115.ErrDeleteInProgress) || strings.Contains(err.Error(), "["+job.DirectoryName+"]") {
+			return err
+		}
+		if attempt >= 10 {
+			return fmt.Errorf("等待 115 回收超时：%w", err)
+		}
+		reportGeneration(ctx, "deleting", fmt.Sprintf("115 上次删除仍在执行，%v 后重试回收本次目录", delay))
+		if waitErr := waitTransfer(waitCtx, delay); waitErr != nil {
+			return fmt.Errorf("等待 115 回收中止：%w，最后一次拒绝：%w", waitErr, err)
+		}
+		if checkErr := checkGenerationAccount(waitCtx); checkErr != nil {
+			return checkErr
+		}
+		delay = min(2*delay, 10*time.Second)
+	}
 }
 
 func (w *ShareWorkflow) until(ctx context.Context, check func(context.Context) error) error {

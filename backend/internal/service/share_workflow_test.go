@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ type transferFake struct {
 	calls              []string
 	newSnapshots       int
 	deleted            bool
+	deleteErr          func() error
 	configuredPassword string
 	listCalls          int
 	driveFileName      string
@@ -134,6 +136,11 @@ func (f *transferFake) DeleteDirectory(_ context.Context, cid, cookie string) er
 	if f.fail == "delete" {
 		return errors.New("清理失败")
 	}
+	if f.deleteErr != nil {
+		if err := f.deleteErr(); err != nil {
+			return err
+		}
+	}
 	f.deleted = true
 	return nil
 }
@@ -226,6 +233,67 @@ func TestShareWorkflowWaitsForSnapshotAndCleansOnlyOwnedDirectory(t *testing.T) 
 	job := jobs[0]
 	if job.Status != "completed" || job.DirectoryID != "999" {
 		t.Fatalf("任务状态错误: %+v", job)
+	}
+}
+
+func TestShareWorkflowDeleteBusy(t *testing.T) {
+	rejected, signedOut := errors.New("目录不存在"), errors.New("账号已失效")
+	for _, tc := range []struct {
+		name        string
+		busy, calls int
+		want        error
+	}{
+		{"重试成功", 2, 3, nil}, {"等待时退出登录", 1, 1, signedOut}, {"等待时取消", 1, 1, context.Canceled},
+		{"本目录正在删除", 1, 1, p115.ErrDeleteInProgress},
+		{"普通拒绝", 0, 1, rejected}, {"写入超时", 0, 1, context.DeadlineExceeded},
+		{"重试时超时", 1, 2, context.DeadlineExceeded}, {"耗尽预算", 20, 11, p115.ErrDeleteInProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &transferFake{}
+			w, in := setupWorkflow(t, f)
+			w.PollInterval = 100 * time.Microsecond
+			calls, waits := 0, 0
+			var accountErr error
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx = context.WithValue(ctx, generationAccountCheckKey{}, func() error { return accountErr })
+			ctx = WithGenerationProgress(ctx, func(p GenerationProgress) {
+				if p.Stage == "deleting" && calls > 0 {
+					waits++
+					w.Cookie = func() string { return "UID=42_B" }
+					switch tc.want {
+					case signedOut:
+						accountErr = signedOut
+					case context.Canceled:
+						cancel()
+					}
+				}
+			})
+			var lastMessage string
+			f.deleteErr = func() error {
+				calls++
+				if calls <= tc.busy {
+					target := fmt.Sprintf("其他目录%d", calls)
+					if tc.name == "本目录正在删除" {
+						target = workflowJobs(t, w)[0].DirectoryName
+					}
+					lastMessage = "删除[" + target + "]操作尚未执行完成，请稍后再试！"
+					return fmt.Errorf("%w：%s", p115.ErrDeleteInProgress, lastMessage)
+				}
+				return tc.want
+			}
+			result, err := w.Generate(ctx, in)
+			job := workflowJobs(t, w)[0]
+			if !errors.Is(err, tc.want) || calls != tc.calls || !job.Finished || result.Cleaned != (err == nil) {
+				t.Fatal(calls, waits, job.Status, err)
+			}
+			if err == nil && (job.Status != "completed" || waits != 2) || err != nil && job.Status != "deleting" {
+				t.Fatal(job.Status, waits)
+			}
+			if tc.want == p115.ErrDeleteInProgress && (waits != calls-1 || !strings.Contains(job.LastError, lastMessage)) {
+				t.Fatal(job.LastError)
+			}
+		})
 	}
 }
 
