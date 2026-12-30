@@ -128,7 +128,13 @@ func coordinateEnd(stem string, end int) bool {
 		return false
 	}
 	if stem[end] == '.' && end+1 < len(stem) && stem[end+1] >= '0' && stem[end+1] <= '9' {
-		return coordinateQuality(stem[end+1:]) || coordinateSceneYear.MatchString(stem[end:])
+		suffix := stem[end+1:]
+		if coordinateQuality(suffix) || coordinateSceneYear.MatchString(stem[end:]) {
+			return true
+		}
+		// 数字紧接汉字可以是分集标题，但“.5话”等仍是小数集号。
+		next, _ := utf8.DecodeRuneInString(strings.TrimLeft(suffix, "0123456789"))
+		return unicode.Is(unicode.Han, next) && !numberingPart.MatchString(suffix)
 	}
 	return true
 }

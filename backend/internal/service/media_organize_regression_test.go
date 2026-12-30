@@ -110,6 +110,7 @@ func newMediaRegressionMetadata() *mediaRegressionMetadata {
 		{detail: tv(204541, "三体", "三体", "2023-01-15", 1)},
 		{detail: tv(196944, "我的幸福婚姻", "わたしの幸せな結婚", "2023-07-05", 0), aliases: []string{"My Happy Marriage"}},
 		{detail: tv(42972, "轮回的拉格朗日", "輪廻のラグランジェ", "2012-01-08", 0, 1, 2)},
+		{detail: tv(31572, "鲁邦三世", "ルパン三世", "1971-10-24", 2)},
 		{detail: animation, aliases: []string{"Kuzu no Honkai"}},
 		{detail: liveAction, aliases: []string{"Kuzu no Honkai"}},
 		{detail: tmdb.Detail{Item: tmdb.Item{ID: 1425518, Kind: "movie", Title: "2025年中央广播电视总台春节联欢晚会", Date: "2025-01-28"}}},

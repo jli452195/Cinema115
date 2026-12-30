@@ -28,6 +28,8 @@ func TestParseStandardCoordinatesPreservesDeclarations(t *testing.T) {
 		{"Show.S01E02+E03", Numbering{1, 2, 3}},
 		{"Show.s01e02v2-E03v3", Numbering{1, 2, 3}},
 		{"Show.S02E04.2026.1080p", Numbering{2, 4, 0}},
+		{"鲁邦三世.1971.S02E141.1980莫斯科默示录", Numbering{2, 141, 0}},
+		{"Show.S01E02.2弹 危险的关系", Numbering{1, 2, 0}},
 		{"Show.S02E04 - 1920x1080", Numbering{2, 4, 0}},
 		{"Show.S02E04-4K", Numbering{2, 4, 0}},
 		{"Show.S02E04.420P", Numbering{2, 4, 0}},
@@ -52,6 +54,7 @@ func TestParseStandardCoordinatesPreservesDeclarations(t *testing.T) {
 func TestParseStandardCoordinatesRejectsInvalidOrCompetingCoordinates(t *testing.T) {
 	for _, stem := range []string{
 		"Show.S01E02 S02E03", "Show.S01E02 E03", "Show E03 S01E02", "Show.S01E02.5", "Show.S01E00.5",
+		"Show.S01E02.5话", "Show.S01E02.5話", "Show.S01E02.5集", "Show.S01E02.5回", "Show.S01E02.5.1080p", "Show.S02E04.420",
 		"Show.S01E02-01", "Show.S01E02-02", "Show.S01E02-E03+05", "Show.S01E02+04", "Show.S01E02/E03",
 		"Show.S01E02A", "Show.S01E02foo", "Show.S01E02-03foo", "Show.S01E", "Show.S01E10001", "Show.S1001E02",
 		"Show.S00001E02", "Show.S01E000002", "Show.S01E02 [03]", "Show.S01E02 - OVA [03.5]", "Show.S01E02 - OVA [03-04]",

@@ -46,7 +46,7 @@ func StandardNumbering(stem string) (numbering Numbering, found bool) {
 		if m[0] > 0 && numberingAlnum(stem[m[0]-1]) {
 			continue
 		}
-		if found || !numberingEnd(stem, m[1]) || numberingContinuation.MatchString(stem[m[1]:]) {
+		if found || !coordinateEnd(stem, m[1]) || numberingContinuation.MatchString(stem[m[1]:]) {
 			return Numbering{}, true
 		}
 		found = true
@@ -98,9 +98,4 @@ func protectNumberingPublishers(stem string) string {
 
 func numberingAlnum(b byte) bool {
 	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
-}
-
-func numberingEnd(value string, end int) bool {
-	return end == len(value) || !numberingAlnum(value[end]) &&
-		(value[end] != '.' || end+1 == len(value) || value[end+1] < '0' || value[end+1] > '9')
 }
