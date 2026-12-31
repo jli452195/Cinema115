@@ -23,7 +23,7 @@ type Service struct {
 var services = []Service{
 	{"tmdb", "TMDB"}, {"github", "GitHub 数据与字幕库"}, {"mikan", "蜜柑"},
 	{"anibt", "AniBT"}, {"garden", "AnimeGarden"}, {"dmhy", "动漫花园"}, {"bangumi", "Bangumi"},
-	{"assrt", "射手网 Assrt"}, {"gying", "观影"}, {"woniu", "蜗牛"},
+	{"assrt", "射手网 Assrt"}, {"gying", "观影"}, {"woniu", "蜗牛"}, {"jying", "聚影"},
 	{"telegram_bot", "Telegram 机器人"},
 	{"telegram_user", "Telegram 用户与频道搜索"},
 }

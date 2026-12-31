@@ -215,6 +215,15 @@ func main() {
 	}
 	woniuService.Logs = generationLogs
 	httpapi.RegisterWoniu(admin, woniuService, tmdbService)
+	jyingStore, err := service.NewSessionStore(filepath.Join(dataDir, "jying-config.enc"), secret)
+	if err != nil {
+		log.Fatal(err)
+	}
+	jyingService, err := service.NewJyingService(jyingStore)
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpapi.RegisterJying(admin, jyingService, tmdbService)
 	nanShareStore, err := service.NewSessionStore(filepath.Join(dataDir, "nanshare-config.enc"), secret)
 	if err != nil {
 		log.Fatal(err)

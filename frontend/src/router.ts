@@ -36,6 +36,7 @@ const FollowManagementView = () => import('./views/FollowManagementView.vue')
 const UpdatesView = () => import('./views/UpdatesView.vue')
 const GyingView = () => import('./views/GyingView.vue')
 const WoniuView = () => import('./views/WoniuView.vue')
+const JyingView = () => import('./views/JyingView.vue')
 const NanShareView = () => import('./views/NanShareView.vue')
 const ResourceConfigView = () => import('./views/ResourceConfigView.vue')
 const SubtitleSettingsView = () => import('./views/SubtitleSettingsView.vue')
@@ -112,6 +113,7 @@ export const router = createRouter({
     { path: '/logs', name: 'logs', component: LogsView, meta: { defaultSidebarCollapsed: false } },
     { path: '/gying', name: 'gying', component: GyingView, meta: { managementSection: '/resources', defaultSidebarCollapsed: false } },
     { path: '/woniu', name: 'woniu', component: WoniuView, meta: { managementSection: '/resources', defaultSidebarCollapsed: false } },
+    { path: '/jying', name: 'jying', component: JyingView, meta: { managementSection: '/resources', defaultSidebarCollapsed: false } },
     { path: '/nanshare', name: 'nanshare', component: NanShareView, meta: { managementSection: '/resources', defaultSidebarCollapsed: false } },
     { path: '/emby', name: 'emby-category', component: HomeView, props: { category: 'emby' }, meta: { categoryPage: true, defaultSidebarCollapsed: false } },
     { path: '/emby/library', name: 'emby', component: EmbyView, meta: { defaultSidebarCollapsed: false } },

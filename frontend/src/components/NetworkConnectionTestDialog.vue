@@ -9,6 +9,7 @@ import gardenLogo from '../assets/anime-providers/garden.svg'
 import telegramLogo from '../assets/telegram/telegram.svg'
 import gyingLogo from '../assets/gying/logo-gying.png'
 import woniuLogo from '../assets/woniu.svg'
+import jyingLogo from '../assets/jying.svg'
 import type { NetworkConnectionTestRequest } from '../composables/useNetworkConnectionTest'
 import {
   networkProxyRequest,
@@ -45,6 +46,7 @@ const serviceLogos: Record<string, string> = {
   telegram_user: telegramLogo,
   gying: gyingLogo,
   woniu: woniuLogo,
+  jying: jyingLogo,
 }
 
 // 状态：输入配置快照、可用服务列表、加载与执行状态

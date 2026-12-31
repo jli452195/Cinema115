@@ -123,6 +123,7 @@ var networkProxyProbeURLs = map[string]string{
 	"assrt":        "https://api.assrt.net/",
 	"gying":        DefaultGyingBaseURL,
 	"woniu":        "https://www.wn4k.com/",
+	"jying":        "https://jying.top/api/read/v1/",
 	"telegram_bot": "https://api.telegram.org/",
 }
 

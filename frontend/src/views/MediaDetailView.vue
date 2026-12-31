@@ -31,6 +31,7 @@ const BotSearchDialog = defineAsyncComponent(() => import('../components/BotSear
 const TelegramChannelSearchDialog = defineAsyncComponent(() => import('../components/TelegramChannelSearchDialog.vue'))
 const GyingSearchDialog = defineAsyncComponent(() => import('../components/GyingSearchDialog.vue'))
 const WoniuSearchDialog = defineAsyncComponent(() => import('../components/WoniuSearchDialog.vue'))
+const JyingSearchDialog = defineAsyncComponent(() => import('../components/JyingSearchDialog.vue'))
 const AnimeResourceSearchDialog = defineAsyncComponent(() => import('../components/AnimeResourceSearchDialog.vue'))
 const RE0SearchDialog = defineAsyncComponent(() => import('../components/RE0SearchDialog.vue'))
 const TMDBEpisodeGroupDialog = defineAsyncComponent(() => import('../components/TMDBEpisodeGroupDialog.vue'))
@@ -42,6 +43,7 @@ const botSearchOpen = ref(false)
 const channelSearchOpen = ref(false)
 const gyingSearchOpen = ref(false)
 const woniuSearchOpen = ref(false)
+const jyingSearchOpen = ref(false)
 const mikanSearchOpen = ref(false)
 const gardenSearchOpen = ref(false)
 const dmhySearchOpen = ref(false)
@@ -53,7 +55,7 @@ watch(() => [props.token, isPortalAdmin.value] as const, ([token, admin], _, onC
   searchOrder.value = [...defaultDetailSearchOrder]
   channelSearchOpen.value = false
   re0SearchOpen.value = false; botSearchOpen.value = false; gyingSearchOpen.value = false
-  woniuSearchOpen.value = false
+  woniuSearchOpen.value = false; jyingSearchOpen.value = false
   mikanSearchOpen.value = false; gardenSearchOpen.value = false; dmhySearchOpen.value = false
   if (!admin || !token) return
   const controller = new AbortController()
@@ -69,7 +71,7 @@ watch(() => [props.token, isPortalAdmin.value] as const, ([token, admin], _, onC
   void loadOrder()
 }, { immediate: true })
 const route = useRoute(), router = useRouter()
-watch(() => [props.kind, props.tmdbId], () => { botSearchOpen.value = false; channelSearchOpen.value = false; gyingSearchOpen.value = false; woniuSearchOpen.value = false; mikanSearchOpen.value = false; gardenSearchOpen.value = false; dmhySearchOpen.value = false; re0SearchOpen.value = false })
+watch(() => [props.kind, props.tmdbId], () => { botSearchOpen.value = false; channelSearchOpen.value = false; gyingSearchOpen.value = false; woniuSearchOpen.value = false; jyingSearchOpen.value = false; mikanSearchOpen.value = false; gardenSearchOpen.value = false; dmhySearchOpen.value = false; re0SearchOpen.value = false })
 const emit = defineEmits<{ logout: [] }>()
 const { media: embyMedia, episodes: embyEpisodes, error: embyError, refresh: refreshEmbyMedia, lastReadSucceeded: embyReadSucceeded } = useEmbyMedia(() => props.token, () => props.kind, () => props.tmdbId)
 watch(() => `${embyMedia.value?.state || ''}|${embyMedia.value?.items.map(item => [item.id, item.season, item.episode, item.endEpisode].join(':')).sort().join('|') || ''}`, () => versionCache.clear())
@@ -91,7 +93,7 @@ const canSearchAnimeResources = computed(() => isPortalAdmin.value && isAnimatio
 const visibleSearchSources = computed(() => isPortalAdmin.value ? visibleDetailSearchSources(searchOrder.value, searchConfigured.value, isAnimation.value) : [])
 function openResourceSearch(id: DetailSearchSourceID) {
   if (!visibleSearchSources.value.some(source => source.id === id)) return
-  const dialogs = { re0: re0SearchOpen, bot: botSearchOpen, channels: channelSearchOpen, gying: gyingSearchOpen, mikan: mikanSearchOpen, garden: gardenSearchOpen, dmhy: dmhySearchOpen, woniu: woniuSearchOpen }
+  const dialogs = { re0: re0SearchOpen, bot: botSearchOpen, channels: channelSearchOpen, gying: gyingSearchOpen, mikan: mikanSearchOpen, garden: gardenSearchOpen, dmhy: dmhySearchOpen, woniu: woniuSearchOpen, jying: jyingSearchOpen }
   dialogs[id].value = true
 }
 watch(canSearchAnimeResources, allowed => { if (!allowed) { mikanSearchOpen.value = false; gardenSearchOpen.value = false } })
@@ -363,6 +365,7 @@ watch(() => [detail.value?.id, props.kind, route.query.botSearch, isPortalAdmin.
     <RE0SearchDialog v-if="isPortalAdmin && searchConfigured.re0Providers?.length && re0SearchOpen && detail" :providers="searchConfigured.re0Providers" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :year="detail.date?.slice(0, 4)" :theme-colors="mediaColorStyle" @close="re0SearchOpen = false" />
     <GyingSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.gying && gyingSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :imdb-id="detail.imdbId" :date="detail.date" :seasons="detail.seasons" :theme-colors="mediaColorStyle" @close="gyingSearchOpen = false" />
     <WoniuSearchDialog :animation-library="isAnimation" v-if="isPortalAdmin && searchConfigured.woniu && woniuSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :original-title="detail.originalTitle" :theme-colors="mediaColorStyle" @close="woniuSearchOpen = false" />
+    <JyingSearchDialog v-if="isPortalAdmin && searchConfigured.jying && jyingSearchOpen && detail" :token="token" :kind="kind" :tmdb-id="tmdbId" :title="detail.title" :theme-colors="mediaColorStyle" @close="jyingSearchOpen = false" />
     <AnimeResourceSearchDialog :animation-library="isAnimation" v-if="detail && (isPortalAdmin && dmhySearchOpen || canSearchAnimeResources && (mikanSearchOpen || gardenSearchOpen))" :key="dmhySearchOpen ? 'dmhy' : gardenSearchOpen ? 'garden' : 'mikan'" :provider="dmhySearchOpen ? 'dmhy' : gardenSearchOpen ? 'garden' : 'mikan'" :token="token" :title="detail.title" :original-title="detail.originalTitle" :tmdb-id="detail.id" :kind="detail.kind" :date="detail.date" :seasons="detail.seasons" :theme-colors="mediaColorStyle" @close="mikanSearchOpen = false; gardenSearchOpen = false; dmhySearchOpen = false" />
     <WorkbenchHeader tonal-surface :over-backdrop="!!heroImage && loadedHeroImage === heroImage" :detail-navigation="detailNavigation" @logout="emit('logout')" />
     <main class="detail-page relative min-w-0 flex-1">

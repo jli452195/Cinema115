@@ -9,6 +9,8 @@ import re0Logo from '../assets/re0/logo-re0-square.webp'
 import { gyingRequest, type GyingConfigView } from '../types/gying'
 import { woniuRequest, type WoniuConfigView } from '../types/woniu'
 import woniuLogo from '../assets/woniu.svg'
+import { jyingRequest, type JyingConfigView } from '../types/jying'
+import jyingLogo from '../assets/jying.svg'
 import { configuredRE0Providers } from '../lib/tgtodrive-api'
 import { telegramUserRequest, type TelegramChannelConfig } from '../types/telegramUser'
 import { resourceSources as sources } from '../utils/managementFeatures'
@@ -21,7 +23,7 @@ defineEmits<{ logout: [] }>()
 type Source = typeof sources[number]['id']
 type Summary = { label: string; tone: 'neutral' | 'success' | 'warning'; loading: boolean }
 const initial = (): Summary => ({ label: '读取中', tone: 'neutral', loading: true })
-const summaries = reactive<Record<Source, Summary>>({ gying: initial(), woniu: initial(), re0: initial(), telegram: initial(), subtitles: initial(), search: { label: '调整搜索按钮顺序', tone: 'neutral', loading: false }, network: initial(), cd2: initial() })
+const summaries = reactive<Record<Source, Summary>>({ gying: initial(), woniu: initial(), jying: initial(), re0: initial(), telegram: initial(), subtitles: initial(), search: { label: '调整搜索按钮顺序', tone: 'neutral', loading: false }, network: initial(), cd2: initial() })
 const groups = [
   { title: '资源来源', sources: sources.filter(source => source.id !== 'network' && source.id !== 'cd2') },
   { title: '服务连接', sources: sources.filter(source => source.id === 'network' || source.id === 'cd2') },
@@ -47,6 +49,9 @@ async function load(source: Source) {
         : { label: '未配置', tone: 'neutral' }
     } else if (source === 'woniu') {
       const config = await woniuRequest<WoniuConfigView>(props.token, 'config', signal)
+      summary = config.configured ? { label: '已配置', tone: 'success' } : { label: '未配置', tone: 'neutral' }
+    } else if (source === 'jying') {
+      const config = await jyingRequest<JyingConfigView>(props.token, 'config', signal)
       summary = config.configured ? { label: '已配置', tone: 'success' } : { label: '未配置', tone: 'neutral' }
     } else if (source === 're0') {
       const providers = await configuredRE0Providers(props.token, signal)
@@ -91,6 +96,7 @@ onBeforeUnmount(() => lifecycle.abort())
         <template #icon>
           <img v-if="source.id === 'telegram'" :src="telegramIcon" alt="" class="h-6 w-6 object-contain" draggable="false" />
           <img v-else-if="source.id === 'woniu'" :src="woniuLogo" alt="" class="h-8 w-8 object-contain" draggable="false" />
+          <img v-else-if="source.id === 'jying'" :src="jyingLogo" alt="" class="h-8 w-8 object-contain" draggable="false" />
           <img v-else-if="source.id === 'gying'" :src="gyingLogo" alt="" class="h-8 w-8 object-contain" draggable="false" />
           <img v-else-if="source.id === 're0'" :src="re0Logo" alt="" class="h-8 w-8 object-contain" draggable="false" />
           <IconSubtitles v-else-if="source.id === 'subtitles'" :size="28" aria-hidden="true" />

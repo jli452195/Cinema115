@@ -4,6 +4,7 @@ import type { RE0Provider } from '../types/tgtoDrive'
 import { telegramUserRequest, type TelegramUserStatus, type TelegramChannelConfig } from '../types/telegramUser'
 import { gyingRequest, type GyingConfigView } from '../types/gying'
 import { woniuRequest, type WoniuConfigView } from '../types/woniu'
+import { jyingRequest, type JyingConfigView } from '../types/jying'
 import type { DetailSearchAvailability, DetailSearchSourceID } from '../utils/detailSearchSources'
 
 // 只读取已保存的配置，不登录来源、不启动搜索；未知或失败的来源不出现在预览和详情页。
@@ -33,6 +34,7 @@ export function useDetailSearchAvailability(token: () => string, enabled: () => 
     void check('channels', telegramUserRequest<TelegramChannelConfig>(value, 'channels', signal).then(config => ({ configured: config.account.hasSession && config.channels.length > 0 })))
     void check('gying', gyingRequest<GyingConfigView>(value, 'config', signal))
     void check('woniu', woniuRequest<WoniuConfigView>(value, 'config', signal))
+    void check('jying', jyingRequest<JyingConfigView>(value, 'config', signal))
   }, { immediate: true })
   return availability
 }

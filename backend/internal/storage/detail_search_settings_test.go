@@ -17,7 +17,7 @@ func TestDetailSearchSettingsReopenAndCancelledSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	order := model.DetailSearchSettings{Order: []string{"woniu", "garden", "dmhy", "gying", "bot", "mikan", "channels", "re0"}}
+	order := model.DetailSearchSettings{Order: []string{"woniu", "jying", "garden", "dmhy", "gying", "bot", "mikan", "channels", "re0"}}
 	if _, err := db.SaveDetailSearchSettings(ctx, order); err != nil {
 		db.Close()
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestDetailSearchSettingsIncludeNewSourcesWithoutChangingSavedOrder(t *testi
 		t.Fatal(err)
 	}
 	settings, err := db.DetailSearchSettings(ctx)
-	want := []string{"woniu", "garden", "gying", "bot", "mikan", "channels", "re0", "dmhy"}
+	want := []string{"woniu", "garden", "gying", "bot", "mikan", "channels", "re0", "dmhy", "jying"}
 	if err != nil || !reflect.DeepEqual(settings.Order, want) {
 		t.Fatalf("新来源没有补齐或覆盖了原排序: %v %v", settings.Order, err)
 	}
