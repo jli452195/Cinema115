@@ -9,7 +9,7 @@ import (
 )
 
 func TestReceiveShareRejectedOrUncertain(t *testing.T) {
-	for _, raw := range []string{`{"state":false,"error":"文件不支持转存"}`, `{"state":0}`, `{"state":`, `{}`} {
+	for _, raw := range []string{`{"state":false,"error":"文件不支持转存"}`, `{"state":false,"error":"OOM command not allowed when used memory > 'maxmemory'."}`, `{"state":0}`, `{"state":`, `{}`} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(raw)) }))
 		client := newTestShareClient()
 		client.WebURL = server.URL
@@ -152,6 +152,32 @@ func TestSharePermanentIsExplicitAndVerified(t *testing.T) {
 				t.Fatal("有效期核实不正确", err)
 			}
 		})
+	}
+}
+
+func TestVerifyShareConfigurationRequiresExplicitMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		data     string
+		mismatch bool
+	}{
+		{`{"share_duration":15,"receive_code":"abcd"}`, true},
+		{`{"share_duration":-1,"receive_code":"old1"}`, true},
+		{`{"share_duration":-1}`, false},
+		{`{"receive_code":"abcd"}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" {
+				t.Error(r.Method)
+			}
+			w.Write([]byte(`{"state":true,"data":` + tc.data + `}`))
+		}))
+		c := newTestShareClient()
+		c.WebURL = server.URL
+		err := c.VerifyShareConfiguration(context.Background(), &ShareInfo{Code: "own"}, "abcd", "cookie")
+		server.Close()
+		if err == nil || errors.Is(err, ErrShareConfigurationMismatch) != tc.mismatch {
+			t.Fatal(tc.data, err)
+		}
 	}
 }
 

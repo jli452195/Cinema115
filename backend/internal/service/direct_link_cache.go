@@ -92,7 +92,6 @@ func (c *DirectLinkCache) Clear() {
 func (c *DirectLinkCache) Remove(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.generation++
 	delete(c.flights, key)
 	delete(c.entries, key)
 }
@@ -161,7 +160,7 @@ func (c *DirectLinkCache) Get(ctx context.Context, key string, ttl time.Duration
 	if ttl > 0 {
 		expires = time.Now().Add(ttl)
 	}
-	if err == nil && ttl > 0 && generation == c.generation {
+	if err == nil && ttl > 0 && generation == c.generation && c.flights[key] == flight {
 		if c.entries == nil {
 			c.entries = make(map[string]directLinkEntry)
 		}

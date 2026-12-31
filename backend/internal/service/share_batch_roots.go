@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"strm115/backend/internal/client/p115"
@@ -12,45 +11,95 @@ import (
 // 根条目范围仅在服务内部传递，审核重试单独持久化这组新分享 ID。
 type generationRootIDsKey struct{}
 
-// 按名称、类型、大小和目录树匹配来源，使用新分享实际返回的 ID 生成播放入口。
-func (w *ShareWorkflow) matchSharedRoots(ctx context.Context, item preparedShare, roots []p115.ShareFile, used map[string]bool, snapshot generationSnapshot) ([]string, error) {
-	ids := make([]string, 0, len(item.roots))
-	for _, original := range item.roots {
-		matched := ""
-		for _, candidate := range roots {
-			// 115 的分享快照在“原分享”和“新分享”接口中可能返回不同的
-			// size（有时新分享暂时返回 0）。名称和目录类型才是稳定身份；
-			// 仅当两边都提供明确大小且确实冲突时才排除候选。
-			if used[candidate.ID] || strings.TrimSpace(candidate.Name) != strings.TrimSpace(original.Name) || candidate.Directory != original.Directory ||
-				!original.Directory && original.Size > 0 && candidate.Size > 0 && candidate.Size != original.Size {
-				continue
+type shareTreeEntry struct {
+	path, sha string
+	dir       bool
+}
+type shareTrees map[string][]shareTreeEntry
+
+// 两边都提供大小或摘要时不得冲突。目录按相对路径核对子文件，不依赖分页顺序。
+func sharedRootMatch(a, b p115.ShareFile, left, right []shareTreeEntry) (compatible, exact bool) {
+	if strings.TrimSpace(a.Name) != strings.TrimSpace(b.Name) || a.Directory != b.Directory || len(left) != len(right) {
+		return false, false
+	}
+	if !a.Directory {
+		if a.Size > 0 && b.Size > 0 && a.Size != b.Size {
+			return false, false
+		}
+		if a.SHA1 == "" || b.SHA1 == "" {
+			return true, false
+		}
+		return strings.EqualFold(a.SHA1, b.SHA1), true
+	}
+	complete := true
+	for i, child := range left {
+		other := right[i]
+		if child.path != other.path {
+			return false, false
+		}
+		if child.dir {
+			continue
+		}
+		if child.sha == "" || other.sha == "" {
+			complete = false
+			continue
+		}
+		if !strings.EqualFold(child.sha, other.sha) {
+			return false, false
+		}
+		exact = true
+	}
+	return true, exact && complete
+}
+
+// 先跨来源分配有摘要证据的条目，再匹配剩余唯一候选。全部对应后才能开始写 STRM。
+func matchSharedRoots(ctx context.Context, items []preparedShare, snapshot generationSnapshot) error {
+	trees := make(shareTrees)
+	_, _, _, err := scanShareTree(ctx, "0", "正在复用已读取的分享目录", func(_ context.Context, id string, offset int) (*p115.SharePage, error) {
+		page := snapshot.Pages[generationSnapshotPageKey{CID: id, Offset: offset}]
+		if page == nil {
+			return nil, fmt.Errorf("已确认快照缺少目录页 %s/%d", id, offset)
+		}
+		return page, nil
+	}, trees)
+	if err != nil {
+		return err
+	}
+	used := make(map[string]bool, len(snapshot.Roots))
+	for _, exact := range []bool{true, false} {
+		for i := range items {
+			item := &items[i]
+			if exact {
+				item.ids = make([]string, len(item.roots))
 			}
-			if original.Directory {
-				children, _, err := w.snapshotFromCaptured(ctx, candidate.ID, snapshot)
-				if err != nil {
-					return nil, err
-				}
-				expected := make([]string, 0)
-				for _, entry := range item.manifest {
-					// 根名称可能带有 115 返回的首尾换行/空格；目录树比较
-					// 只需要比较根目录下的相对路径，不应依赖根名称字节完全一致。
-					if index := strings.Index(entry[1:], "/"); index >= 0 {
-						expected = append(expected, entry[index+1:])
-					}
-				}
-				sort.Strings(expected)
-				if compareManifest(expected, children) != nil {
+			for j, root := range item.roots {
+				if item.ids[j] != "" {
 					continue
 				}
+				for _, candidate := range snapshot.Roots {
+					if used[candidate.ID] {
+						continue
+					}
+					ok, hashed := sharedRootMatch(root, candidate, item.trees[root.ID], trees[candidate.ID])
+					if !ok || hashed != exact {
+						continue
+					}
+					if item.ids[j] != "" {
+						return fmt.Errorf("新分享存在多个匹配条目，无法确定来源：%s", root.Name)
+					}
+					item.ids[j] = candidate.ID
+					// 同名同摘要文件内容一致，按快照顺序逐个分配。
+					if exact && !root.Directory {
+						break
+					}
+				}
+				if id := item.ids[j]; id != "" {
+					used[id] = true
+				} else if !exact {
+					return fmt.Errorf("新分享无法对应原始条目：%s", root.Name)
+				}
 			}
-			matched = candidate.ID
-			break
 		}
-		if matched == "" {
-			return nil, fmt.Errorf("新分享无法对应原始条目：%s", original.Name)
-		}
-		used[matched] = true
-		ids = append(ids, matched)
 	}
-	return ids, nil
+	return nil
 }

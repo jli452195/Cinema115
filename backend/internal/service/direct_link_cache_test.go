@@ -131,14 +131,37 @@ func TestFriendLinkScopeAndFileRetention(t *testing.T) {
 	if err := s.put(entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.TouchDirectLink(context.Background(), report.FileCacheKey, report.FileCacheID); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, err := s.acquirePlayback(ctx, "other-uid")
+	if err != nil {
 		t.Fatal(err)
+	}
+	err = s.TouchDirectLink(ctx, report.FileCacheKey, report.FileCacheID)
+	release()
+	if err != nil {
+		t.Fatal("无关 UID 阻塞了缓存刷新", err)
 	}
 	if time.Since(s.Status().Entries[0].LastUsed) > time.Minute {
 		t.Fatal("cache use did not refresh retention")
 	}
-	if err := s.Forget(context.Background(), report.FileCacheKey); err != nil {
+	release, err = s.acquirePlayback(ctx, entry.UID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	waiter := &joiningCacheContext{Context: ctx, joined: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- s.TouchDirectLink(waiter, report.FileCacheKey, report.FileCacheID) }()
+	select {
+	case <-waiter.joined:
+	case <-ctx.Done():
+		release()
+		t.Fatal("未等待同 UID 写入")
+	}
+	err = s.ForgetLocked(report.FileCacheKey)
+	release()
+	if err != nil || !errors.Is(<-done, ErrPlaybackCopyChanged) {
+		t.Fatal("等待期间删除的副本被重新写入", err)
 	}
 	if err := s.TouchDirectLink(context.Background(), report.FileCacheKey, report.FileCacheID); err == nil {
 		t.Fatal("forgotten file link accepted")
@@ -246,6 +269,29 @@ func TestDirectLinkCacheConcurrentFetchAndCancelledWaiter(t *testing.T) {
 	wg.Wait()
 	if calls.Load() != 1 || c.Status().Hits != 12 {
 		t.Fatal("duplicate fetch", calls.Load(), c.Status().Hits)
+	}
+}
+
+func TestDirectLinkRemoveIsolatesFlights(t *testing.T) {
+	var c DirectLinkCache
+	get := func(key string, fetch func(context.Context) (DirectLinkValue, error)) string {
+		v, _, _, err := c.Get(context.Background(), key, time.Minute, DirectLinkCacheEntry{}, fetch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.URL
+	}
+	get("other", func(context.Context) (DirectLinkValue, error) {
+		get("key", func(context.Context) (DirectLinkValue, error) {
+			c.Remove("key")
+			get("key", func(context.Context) (DirectLinkValue, error) { return DirectLinkValue{URL: "new"}, nil })
+			return DirectLinkValue{URL: "old"}, nil
+		})
+		return DirectLinkValue{URL: "other"}, nil
+	})
+	miss := func(context.Context) (DirectLinkValue, error) { return DirectLinkValue{}, errors.New("重复取链") }
+	if get("key", miss) != "new" || get("other", miss) != "other" {
+		t.Fatal("旧请求覆盖了新直链")
 	}
 }
 

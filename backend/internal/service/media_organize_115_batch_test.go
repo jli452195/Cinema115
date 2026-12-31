@@ -253,6 +253,18 @@ func TestMedia115BatchStopsOnCancellationCheckpointAndIdentityFailure(t *testing
 	}
 }
 
+func TestMedia115BatchDuplicateRequests(t *testing.T) {
+	s, d, files, run := newMedia115BatchTest(t, 3)
+	files.rule.DeleteDuplicates, run.Rule.DeleteDuplicates = true, true
+	for i, entry := range run.Entries {
+		d.dirs["20"] = append(d.dirs["20"], p115.ShareFile{ID: fmt.Sprint(900 + i), Name: entry.Relative, SHA1: entry.File.SHA1, Size: entry.File.Size})
+	}
+	runMedia115BatchTest(t, s, d, files, run)
+	if d.reads["10"] != 2 || d.reads["20"] != 1 || len(d.batches) != 1 || len(d.deleted) != 3 || len(d.dirs["20"]) != 3 {
+		t.Fatal("应共用目录核验，批量回收后只重读来源", d.reads, d.batches)
+	}
+}
+
 func TestMedia115BatchSpecialCollisionsKeepSingleDuplicateSemantics(t *testing.T) {
 	for _, sameHash := range []bool{true, false} {
 		t.Run(fmt.Sprint(sameHash), func(t *testing.T) {

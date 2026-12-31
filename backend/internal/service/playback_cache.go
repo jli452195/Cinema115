@@ -518,18 +518,21 @@ func (s *PlaybackCache) TouchDirectLink(ctx context.Context, key, fileID string)
 	if key == "" {
 		return nil
 	}
-	release, err := s.acquirePlayback(ctx, "")
+	entry, ok := s.entryByKey(key)
+	if !ok || entry.UID == "" {
+		return ErrPlaybackCopyChanged
+	}
+	release, err := s.acquirePlayback(ctx, entry.UID)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if e, ok := s.entryByKey(key); ok {
-		if e.Status == "ready" && e.File.ID == fileID {
-			e.LastUsed = time.Now().UTC()
-			return s.put(e)
-		}
+	e, ok := s.entryByKey(key)
+	if !ok || e.Key != key || e.UID != entry.UID || e.Status != "ready" || e.File.ID != fileID {
+		return ErrPlaybackCopyChanged
 	}
-	return ErrPlaybackCopyChanged
+	e.LastUsed = time.Now().UTC()
+	return s.put(e)
 }
 
 func (s *PlaybackCache) Resolve(ctx context.Context, selection *PlaybackCacheSelection, share *p115.ShareInfo, fileID, sourceCookie, ua string) (string, error) {

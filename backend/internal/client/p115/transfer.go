@@ -156,6 +156,9 @@ func (c *ShareClient) SetSharePermanent(ctx context.Context, share *ShareInfo, c
 // 设置请求已成功，后续只允许再次读取设置，不能把回读限流视为写请求未发送。
 var ErrShareConfigurationUnverified = errors.New("分享设置尚未核实")
 
+// 仅在回读字段完整且明确不符时，允许未确认提交过的任务补设一次。
+var ErrShareConfigurationMismatch = errors.New("分享设置与目标不符")
+
 // ConfigureShare 设置并回读长期有效和指定密码，只有核实一致后才能生成与清理。
 func (c *ShareClient) ConfigureShare(ctx context.Context, share *ShareInfo, password, cookie string) error {
 	if share == nil || share.Code == "" {
@@ -195,11 +198,15 @@ func (c *ShareClient) VerifyShareConfiguration(ctx context.Context, share *Share
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return fmt.Errorf("解析分享有效期: %w", err)
 	}
-	if info.Duration.String() != "-1" {
-		return fmt.Errorf("115 未确认长期有效，已停止后续生成和清理")
+	duration, err := info.Duration.Int64()
+	if err != nil || duration < -1 || password != "" && info.Password == "" {
+		return errors.New("115 返回的分享设置不完整")
+	}
+	if duration != -1 {
+		return fmt.Errorf("%w：115 未确认长期有效，已停止后续生成和清理", ErrShareConfigurationMismatch)
 	}
 	if password != "" && info.Password != password {
-		return fmt.Errorf("115 未确认指定分享密码，已停止后续生成和清理")
+		return fmt.Errorf("%w：115 未确认指定分享密码，已停止后续生成和清理", ErrShareConfigurationMismatch)
 	}
 	return nil
 }

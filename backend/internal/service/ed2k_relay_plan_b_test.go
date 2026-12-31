@@ -17,15 +17,17 @@ import (
 
 type batchRelayStub struct {
 	*relayStub
-	mu             sync.Mutex
-	taskMap        map[string]map[string]p115.ED2KTaskObservation
-	singleCalls    int
-	listCalls      int
-	batchDel       int
-	deletedHash    []string
-	entryDeletes   [][]string
-	entryDeleteErr error
-	uploadOverride func(context.Context, *p115.DownloadInfo, string, string, string) (*p115.InstantUploadResult, error)
+	mu                 sync.Mutex
+	taskMap            map[string]map[string]p115.ED2KTaskObservation
+	singleCalls        int
+	listCalls          int
+	batchDel           int
+	failDeleteAt       int
+	timeoutAfterDelete int
+	deletedHash        []string
+	entryDeletes       [][]string
+	entryDeleteErr     error
+	uploadOverride     func(context.Context, *p115.DownloadInfo, string, string, string) (*p115.InstantUploadResult, error)
 }
 
 func newBatchRelayStub(t *testing.T) (*ED2KRelayService, *batchRelayStub) {
@@ -90,10 +92,16 @@ func (b *batchRelayStub) DeleteTasksKeepFiles(_ context.Context, cookie string, 
 		b.t.Fatal("不得误删主账号任务")
 	}
 	b.batchDel++
+	if b.batchDel == b.failDeleteAt {
+		return context.DeadlineExceeded
+	}
 	for _, h := range hashes {
 		delete(b.taskMap[uid], h)
 		b.deletedHash = append(b.deletedHash, h)
 		b.removed++
+	}
+	if b.batchDel == b.timeoutAfterDelete {
+		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -725,6 +733,145 @@ func TestED2KRelayBatchSubmitAndCleanup(t *testing.T) {
 	}
 }
 
+func TestED2KRelayFinalCleanupCheckpointsChunks(t *testing.T) {
+	s, b, jobs := setupRelaySubmitBatch(t, 41, 50)
+	ctx := context.Background()
+	for range 3 {
+		runRelaySubmitRound(t, s, jobs)
+	}
+	d, err := s.store.GetED2KRelayDir(ctx, jobs[0].TempDirGroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.failDeleteAt = 2
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.CleanupState != "attention" || len(b.deletedHash) != 40 || b.deleted != 0 {
+		t.Fatal("第二包失败时应保存首包并保留目录", d, b.batchDel, err)
+	}
+	hash := b.deletedHash[0]
+	b.taskMap["2"][hash] = p115.ED2KTaskObservation{Present: true, Hash: hash, TargetCID: "999"}
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.State != "closed" || len(b.deletedHash) != 41 || b.taskMap["2"][hash].TargetCID != "999" {
+		t.Fatal("重试误删同哈希的新任务", b.deletedHash, err)
+	}
+}
+
+func TestED2KRelayFinalCleanupLostResponseProtectsNewTask(t *testing.T) {
+	s, b, jobs := setupRelaySubmitBatch(t, 41, 50)
+	ctx := context.Background()
+	for range 3 {
+		runRelaySubmitRound(t, s, jobs)
+	}
+	d, err := s.store.GetED2KRelayDir(ctx, jobs[0].TempDirGroupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.timeoutAfterDelete = 1
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.CleanupState != "attention" || len(b.deletedHash) != 40 {
+		t.Fatal("首包实际删除后丢失回执", err, d)
+	}
+	hash := b.deletedHash[0]
+	next := submitRelayNamedHash(t, s, "new.mkv", hash, "new")
+	// 从选号检查点恢复，模拟新任务已完成秒传前置检查。
+	next.Status, next.Stage = "running", "select_account"
+	if err := s.save(ctx, &next); err != nil {
+		t.Fatal(err)
+	}
+	relayUntil(t, s, &next, "relay_wait")
+	cid := next.Attempt.TempDirCID
+	if cid == d.DirCID || b.taskMap["2"][hash].TargetCID != cid || cid == "" {
+		t.Fatal("同哈希任务未投至新目录")
+	}
+	if err := s.cleanupSharedDir(ctx, &d); err != nil || d.State != "closed" || b.taskMap["2"][hash].TargetCID != cid || b.inspections != 0 {
+		t.Fatal("旧清理重试误删新任务或增加精查", d, err)
+	}
+}
+
+func TestED2KRelayReuseChecksDirectoryAndAvailableQuota(t *testing.T) {
+	for _, collision := range []bool{false, true} {
+		s, b, jobs := setupRelaySubmitBatch(t, 4, 4)
+		runRelaySubmitRound(t, s, jobs[:2])
+		cid := jobs[0].Attempt.TempDirCID
+		if collision {
+			b.files[cid] = append(b.files[cid], p115.ShareFile{ID: "998", Name: relayNormalizedFileName(jobs[2].Name), Size: 100})
+		}
+		runRelaySubmitRound(t, s, jobs[2:])
+		if b.creates != 1 || b.temps != 1 || jobs[2].Attempt.FreshDirectory || jobs[2].Attempt.TargetWasEmpty {
+			t.Fatal("复用目录应读一次列表且无新建空目录证据", b.temps, jobs[2])
+		}
+		if collision {
+			if len(b.packets) != 1 || jobs[2].Status != "attention" {
+				t.Fatal("已存在同名文件仍提交")
+			}
+		} else if len(b.packets) != 2 || len(b.packets[1]) != 2 || jobs[2].Stage != "relay_wait" || !jobs[2].Attempt.TargetNameAbsent {
+			t.Fatal("已扣款的在途任务重复占用余量", jobs[2])
+		}
+	}
+}
+
+func TestED2KRelayDeferredKeepsPoolAndRename(t *testing.T) {
+	until := time.Now().Add(time.Minute)
+	for _, cause := range []error{&p115.CloudRequestDeferredError{RetryAt: until}, &p115.HTTPError{Status: 405, RetryAfter: time.Minute}, &p115.HTTPError{Status: 429, RetryAfter: time.Minute}} {
+		s, b, jobs := setupRelaySubmitBatch(t, 2, 4)
+		b.response = func([]string) ([]p115.CloudURLAddResult, error) { return nil, cause }
+		runRelaySubmitRound(t, s, jobs)
+		j := &jobs[0]
+		if j.Stage != "relay_ready" || j.NextRunAt < until.UnixMilli() || j.Attempt.ExecutorUID != "2" || len(j.Attempt.TriedUIDs) != 0 {
+			t.Fatal("短冷却应保留原小号并延期", j)
+		}
+		if err := s.members.accounts.Update("a", j.Attempt.ExecutorRevision, "新的显示名", nil); err != nil {
+			t.Fatal(err)
+		}
+		relayUntil(t, s, j, "completed")
+		if !slices.Equal(b.sent, []string{"2"}) {
+			t.Fatal("改名导致在途任务换号", b.sent)
+		}
+	}
+}
+
+func TestED2KRelayDeferredResumesOneBatch(t *testing.T) {
+	s, b, jobs := setupRelaySubmitBatch(t, 40, 50)
+	b.response = func([]string) ([]p115.CloudURLAddResult, error) {
+		return nil, &p115.CloudRequestDeferredError{RetryAt: time.Now().Add(time.Minute)}
+	}
+	runRelaySubmitRound(t, s, jobs)
+	for i := range jobs {
+		jobs[i].NextRunAt = 0
+	}
+	for _, id := range []string{"main", "a"} {
+		a, _ := s.members.accounts.Get(id)
+		if err := s.members.accounts.Update(id, a.Revision, "改名"+id, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.response = nil
+	runRelaySubmitRound(t, s, jobs)
+	if b.temps != 1 || len(b.packets) != 2 || len(b.packets[1]) != 40 || b.singleCalls != 0 || b.creates != 1 {
+		t.Fatal("冷却后未按原目录批量恢复", b.temps, len(b.packets), b.singleCalls, b.creates)
+	}
+	for range 2 {
+		runRelaySubmitRound(t, s, jobs)
+	}
+	ctx := context.Background()
+	d, err := s.store.GetED2KRelayDir(ctx, jobs[0].TempDirGroupID)
+	if err != nil || s.cleanupSharedDir(ctx, &d) != nil || d.State != "closed" {
+		t.Fatal("改名后无法完成原目录清理", d, err)
+	}
+}
+
+func TestED2KRelayGrantCannotResumeRevokedAttempt(t *testing.T) {
+	s, b := newRelayTest(t)
+	j := relayJob(t, s, "renew")
+	relayUntil(t, s, &j, "relay_ready")
+	for _, enabled := range []bool{false, true} {
+		if err := s.members.SetED2KRelay(context.Background(), j.Attempt.ExecutorAccountID, enabled, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	relayUntil(t, s, &j, "attention")
+	if len(b.sent) != 0 {
+		t.Fatal("重新授权不能恢复旧尝试")
+	}
+}
+
 func TestED2KRelaySharedDirReuseWindow(t *testing.T) {
 	ctx := context.Background()
 	s, b := newBatchRelayStub(t)
@@ -970,6 +1117,50 @@ func TestED2KRelayBatchLinkNameConflictsWithSibling(t *testing.T) {
 	}
 }
 
+func TestED2KRelayAnonymousReceiptSettlesOnce(t *testing.T) {
+	s, b, jobs := setupRelaySubmitBatch(t, 3, 12)
+	old := jobs[0].ED2KHash
+	b.taskMap["2"][old] = p115.ED2KTaskObservation{Present: true, Hash: old, TargetCID: "101", State: "downloading"}
+	b.response = func(links []string) ([]p115.CloudURLAddResult, error) {
+		return []p115.CloudURLAddResult{{Confirmed: true}, {URL: links[1], Confirmed: true}}, nil
+	}
+	runRelaySubmitRound(t, s, jobs)
+	if q := s.members.AccountOptions()[0].ED2KRelayQuota; q.Surplus != 11 {
+		t.Fatal("匿名回执不应立即扣款", q)
+	}
+	for hash, task := range b.taskMap["2"] {
+		task.State = "downloading"
+		b.taskMap["2"][hash] = task
+	}
+	for range 2 {
+		runRelaySubmitRound(t, s, jobs)
+		if q := s.members.AccountOptions()[0].ED2KRelayQuota; q.Surplus != 10 || jobs[0].Attempt.QuotaDebited || !jobs[1].Attempt.QuotaDebited || b.listCalls != 2 || b.inspections != 0 {
+			t.Fatal("补扣应复用轮询结果，仅结算本次匿名受理项一次", q, b.listCalls, b.inspections)
+		}
+	}
+}
+
+func TestED2KRelayResultOnlySettlesAfterVerification(t *testing.T) {
+	s, b, jobs := setupRelaySubmitBatch(t, 2, 12)
+	b.response = func([]string) ([]p115.CloudURLAddResult, error) {
+		return []p115.CloudURLAddResult{{Confirmed: true}, {Confirmed: true}}, nil
+	}
+	runRelaySubmitRound(t, s, jobs)
+	for i, j := range jobs {
+		task := b.taskMap["2"][j.ED2KHash]
+		task.TargetCID, task.ResultID = "", b.files[task.TargetCID][i].ID
+		b.taskMap["2"][j.ED2KHash] = task
+	}
+	runRelaySubmitRound(t, s, jobs)
+	if !jobs[0].Attempt.QuotaPending || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 12 {
+		t.Fatal("仅有结果编号时不应提前补扣")
+	}
+	runRelaySubmitRound(t, s, jobs)
+	if q := s.members.AccountOptions()[0].ED2KRelayQuota; q.Surplus != 10 || !jobs[0].Attempt.QuotaDebited || jobs[0].Attempt.QuotaPending || b.listCalls != 2 || b.inspections != 0 {
+		t.Fatal("应复用目录核验结果补扣", q, b.listCalls, b.inspections)
+	}
+}
+
 func TestED2KRelayBatchSubmitReceipts(t *testing.T) {
 	for _, tc := range []string{"混合", "单项列表已满", "整包未知", "发包前撤权", "整包拒绝", "建目录拒绝", "建目录延后", "余额为零", "余量不足", "已有任务"} {
 		t.Run(tc, func(t *testing.T) {
@@ -1010,7 +1201,7 @@ func TestED2KRelayBatchSubmitReceipts(t *testing.T) {
 			runRelaySubmitRound(t, s, jobs)
 			switch tc {
 			case "混合":
-				if jobs[0].Stage != "relay_wait" || jobs[1].Status != "attention" || jobs[2].Stage != "relay_wait" || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 10 {
+				if jobs[0].Stage != "relay_wait" || jobs[1].Stage != "relay_wait" || jobs[1].Attempt.ExecutorUID != "2" || jobs[2].Stage != "relay_wait" || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 11 {
 					t.Fatal("错配乱序或无身份回执", jobs)
 				}
 			case "单项列表已满":
@@ -1029,8 +1220,8 @@ func TestED2KRelayBatchSubmitReceipts(t *testing.T) {
 						t.Fatal("未原地核对", j)
 					}
 				}
-				if len(b.packets) != 1 || b.singleCalls != 0 || b.listCalls != 2 || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 12 {
-					t.Fatal("未知提交重投、重复查询或误扣")
+				if len(b.packets) != 1 || b.singleCalls != 0 || b.listCalls != 2 || s.members.AccountOptions()[0].ED2KRelayQuota.Surplus != 9 {
+					t.Fatal("未知提交重投、重复查询或未按核对结果补扣")
 				}
 			case "余量不足":
 				if len(b.packets) != 1 || len(b.packets[0]) != 2 || b.singleCalls != 0 || jobs[2].Stage != "select_account" || jobs[2].Attempt.ExecutorUID != "" {
@@ -1048,6 +1239,10 @@ func TestED2KRelayBatchSubmitReceipts(t *testing.T) {
 					if tc == "发包前撤权" || tc == "建目录拒绝" {
 						if j.Status != "attention" || j.Stage != "select_account" {
 							t.Fatal("未安全停止", j)
+						}
+					} else if tc == "建目录延后" {
+						if j.NextRunAt <= time.Now().UnixMilli() || len(j.Attempt.TriedUIDs) != 0 || j.Stage != "select_account" {
+							t.Fatal("短冷却不应永久排除小号", j)
 						}
 					} else if j.Stage != "select_account" || j.Status != "running" || j.TempDirGroupID != "" || len(j.Attempt.TriedUIDs) != 1 {
 						t.Fatal("明确拒绝未重新选号", j)
@@ -1107,7 +1302,7 @@ func TestED2KRelayTwoWayRangeOverlapReleasesPrimaryWriteLock(t *testing.T) {
 	j2 := submitRelayNamedHash(t, s, "pipe-2.mkv", fmt.Sprintf("%032x", 802), "pipe-2")
 	for _, j := range []*model.ED2KRelayJob{&j1, &j2} {
 		j.Status, j.Stage = "running", "relay_verify"
-		j.Attempt = model.ED2KRelayAttempt{ExecutorKind: "pool", ExecutorAccountID: "a", ExecutorUID: "2", ExecutorRevision: 1, ExecutorCredentialScope: ed2kCredentialScope(poolTestAccount("a", "2")), ExpectedSHA1: relaySHA, TempFileID: "88", TempDirCID: "101", ResultID: "88"}
+		j.Attempt = model.ED2KRelayAttempt{RelayGrant: s.members.AccountOptions()[0].relayGrant, ExecutorKind: "pool", ExecutorAccountID: "a", ExecutorUID: "2", ExecutorRevision: 1, ExecutorCredentialScope: ed2kCredentialScope(poolTestAccount("a", "2")), ExpectedSHA1: relaySHA, TempFileID: "88", TempDirCID: "101", ResultID: "88"}
 		if err := s.save(ctx, j); err != nil {
 			t.Fatal(err)
 		}

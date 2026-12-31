@@ -12,17 +12,7 @@ type directoryMissingClient interface {
 	DirectoryMissing(context.Context, string, string) (bool, error)
 }
 
-func (s *FolderMonitorService) directoryMissing(ctx context.Context, id, cookie string) (bool, error) {
-	client, ok := s.Client.(directoryMissingClient)
-	if !ok {
-		return false, fmt.Errorf("当前客户端无法精确核对目录是否删除")
-	}
-	return client.DirectoryMissing(ctx, id, cookie)
-}
-
-// Recover only removes empty, recorded staging directories. Nonempty batches
-// and ambiguous upstream results stay available for manual recovery. It shares
-// the worker claim, so cloud I/O never runs while holding the service lock.
+// 仅回收本批已登记的空目录，与后台任务共用执行占位。
 func (s *FolderMonitorService) Recover(ctx context.Context, id, expectedTaskID string) (model.FolderMonitor, error) {
 	s.mu.Lock()
 	value, err := s.Store.GetFolderMonitor(ctx, id)
@@ -62,13 +52,11 @@ func (s *FolderMonitorService) Recover(ctx context.Context, id, expectedTaskID s
 		return value, generationInputError("原批次主账号已变化或未登录，保留目录，请检查账号配置")
 	}
 	parent := s.sharedParentCID(&value)
-	entries, err := s.listRootEntries(ctx, parent, account.Cookie)
-	if err != nil {
-		return value, fmt.Errorf("核对临时目录位置: %w", err)
-	}
-	present := false
-	recoveryMessage := ""
 	if value.BatchCreationPending && value.BatchDirectoryID == "" {
+		entries, err := s.listRootEntries(ctx, parent, account.Cookie)
+		if err != nil {
+			return value, fmt.Errorf("核对临时目录位置: %w", err)
+		}
 		matches := 0
 		for _, entry := range entries {
 			if entry.Name == value.BatchDirectoryName {
@@ -81,7 +69,7 @@ func (s *FolderMonitorService) Recover(ctx context.Context, id, expectedTaskID s
 		if matches != 1 || value.BatchDirectoryID == "" {
 			return value, generationInputError("创建结果尚未确认：未找到唯一匹配的临时目录，不会重新创建或删除")
 		}
-		// This exact random name was persisted and checked absent before creation.
+		// 随机名称已在创建前保存并确认未被使用。
 		value.BatchCreationPending = false
 		if err := s.checkpoint(ctx, &value); err != nil {
 			return value, err
@@ -90,55 +78,43 @@ func (s *FolderMonitorService) Recover(ctx context.Context, id, expectedTaskID s
 	if value.BatchDirectoryID == "" || value.BatchDirectoryID == "0" || value.BatchDirectoryID == parent || value.BatchDirectoryID == value.SourceCID {
 		return value, generationInputError("临时目录归属无效，未执行清理")
 	}
-	for _, entry := range entries {
-		if entry.ID == value.BatchDirectoryID && entry.Directory {
-			present = true
-		}
-	}
+	dir, empty, err := s.Client.ProbeEmptyDirectory(ctx, value.BatchDirectoryID, account.Cookie)
+	present := err == nil
+	recoveryMessage := "失败批次的空临时目录已移入回收站，已解除占用；未删除原文件。"
 	if !present {
-		missing, err := s.directoryMissing(ctx, value.BatchDirectoryID, account.Cookie)
-		if err != nil {
-			return value, err
-		}
-		if !missing {
-			return value, generationInputError("目录可能已被移动，不能确认删除；保留批次")
+		missing, missErr := s.Client.DirectoryMissing(ctx, value.BatchDirectoryID, account.Cookie)
+		if missErr != nil || !missing {
+			return value, fmt.Errorf("核对临时目录失败: %w", err)
 		}
 		recoveryMessage = "本批临时目录已确认不存在，已结束失败批次；未将任务标记为已分享。"
-	} else {
-		contents, err := s.listRootEntries(ctx, value.BatchDirectoryID, account.Cookie)
-		if err != nil {
-			return value, fmt.Errorf("核对临时目录内容: %w", err)
-		}
-		if len(contents) != 0 {
-			return value, generationInputError("临时目录仍有文件，已保留；可继续原任务或结束任务后自行整理")
-		}
-		recoveryMessage = "失败批次的空临时目录已移入回收站，已解除占用；未删除原文件。"
-	}
-	// CAS retirement prevents a generator/retry from racing the deletion.
-	value.Stage, value.TaskPending = "recovering", false
-	if err := s.checkpoint(ctx, &value); err != nil {
-		return value, err
+	} else if dir.CID != value.BatchDirectoryID || dir.ParentCID != parent || dir.Name != value.BatchDirectoryName || dir.Name == "" {
+		return value, generationInputError("临时目录归属已变化，未执行清理")
+	} else if !empty {
+		return value, generationInputError("临时目录仍有文件，已保留；可继续原任务或结束任务后自行整理")
 	}
 	if err := s.retireBatchTask(ctx, value); err != nil {
 		return value, err
 	}
 	if present {
-		atParent, err := s.driveRootContains(ctx, parent, value.BatchDirectoryID, account.Cookie)
-		if err != nil || !atParent {
-			return value, generationInputError("清理前临时目录位置发生变化或无法确认，已保留目录")
-		}
-		contents, err := s.listRootEntries(ctx, value.BatchDirectoryID, account.Cookie)
-		if err != nil || len(contents) != 0 {
-			return value, generationInputError("清理前目录内容发生变化或无法读取，已保留目录")
+		// 停用关联任务或上次搬运结果不明时，删除前再排除迟到文件。
+		if value.GenerationTaskID != "" || value.Stage == "moving" && value.BatchMoveIndex < len(value.BatchIDs) {
+			current, empty, err := s.Client.ProbeEmptyDirectory(ctx, value.BatchDirectoryID, account.Cookie)
+			if err != nil || current != dir || !empty {
+				return value, generationInputError("无法确认原临时目录仍为空，已保留，请重新核对")
+			}
 		}
 		if err := s.Accounts.ValidatePrimary(value.AccountID); err != nil {
+			return value, err
+		}
+		value.Stage, value.TaskPending = "recovering", false
+		if err := s.checkpoint(ctx, &value); err != nil {
 			return value, err
 		}
 		if err := s.Client.DeleteEntries(ctx, []string{value.BatchDirectoryID}, account.Cookie); err != nil {
 			return value, fmt.Errorf("回收空临时目录: %w", err)
 		}
-		stillPresent, err := s.driveRootContains(ctx, parent, value.BatchDirectoryID, account.Cookie)
-		if err != nil || stillPresent {
+		missing, err := s.Client.DirectoryMissing(ctx, value.BatchDirectoryID, account.Cookie)
+		if err != nil || !missing {
 			return value, generationInputError("清理响应已收到，但目录移除结果尚未确认，请再次核对残留")
 		}
 		value.CleanupIndex = 1

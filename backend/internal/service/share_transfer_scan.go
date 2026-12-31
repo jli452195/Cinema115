@@ -93,7 +93,7 @@ func (w *ShareWorkflow) transferPages(list transferPageLister, verified ...map[s
 					var probeErr error
 					first, probeErr = w.probeTransferDirectory(ctx, cid, lastCount, list)
 					if probeErr != nil {
-						return nil, errors.Join(probeErr, err)
+						return nil, probeErr
 					}
 				}
 			}

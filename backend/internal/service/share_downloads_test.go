@@ -22,6 +22,8 @@ type downloadShareFake struct {
 	shares                   map[string][]p115.ShareFile
 	sends, configures, reads int
 	sendErr, configureErr    error
+	verifyErr                error
+	verifies                 int
 	configuredPassword       string
 	pending, review          bool
 }
@@ -60,6 +62,14 @@ func (f *downloadShareFake) ConfigureShare(_ context.Context, share *p115.ShareI
 		share.Password = password
 	}
 	return f.configureErr
+}
+
+func (f *downloadShareFake) VerifyShareConfiguration(_ context.Context, share *p115.ShareInfo, password, _ string) error {
+	f.verifies++
+	if share.Code != "ownedabc" || password != f.configuredPassword {
+		return errors.New("核对了错误的分享或提取码")
+	}
+	return f.verifyErr
 }
 
 func (f *downloadShareFake) List(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
@@ -204,7 +214,7 @@ func TestDownloadShareReviewAndGenerationRetryReuseLink(t *testing.T) {
 			job := completeDownloadShare(t, s, in)
 			client.pending = mode == "pending"
 			if mode == "configure" {
-				client.configureErr = errors.New("unavailable")
+				client.configureErr = p115.ErrShareConfigurationUnverified
 			}
 			if mode == "generate" {
 				tasks.Generator = generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
@@ -251,10 +261,57 @@ func TestDownloadShareReviewAndGenerationRetryReuseLink(t *testing.T) {
 			if record.Status != "success" || client.sends != 1 || client.renames != 1 || client.moves != 1 {
 				t.Fatal(record, client)
 			}
-			if mode != "configure" && client.configures != 1 {
+			if client.configures != 1 {
 				t.Fatal("reconfigured an already confirmed share")
 			}
 		})
+	}
+}
+
+func TestDownloadShareConfigRecoveryReadsBeforeWriting(t *testing.T) {
+	for _, tc := range []struct {
+		configure, verify error
+		legacy            bool
+		writes            int
+		success           bool
+	}{
+		{context.DeadlineExceeded, nil, true, 1, true},
+		{context.DeadlineExceeded, p115.ErrShareConfigurationMismatch, true, 1, false},
+		{context.DeadlineExceeded, p115.ErrShareConfigurationMismatch, false, 1, false},
+		{&p115.CloudRequestDeferredError{}, p115.ErrShareConfigurationMismatch, false, 2, true},
+		{p115.ErrRateQueueFull, context.DeadlineExceeded, false, 1, false},
+		{errors.Join(p115.ErrShareConfigurationUnverified, p115.ErrRateQueueFull), p115.ErrShareConfigurationMismatch, false, 1, false},
+	} {
+		s, tasks, db, client, in := downloadShareFixture(t)
+		job := completeDownloadShare(t, s, in)
+		client.configureErr = tc.configure
+		ctx := context.Background()
+		if err := tasks.retryDue(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		record, err := db.GetShareTask(ctx, job.ID)
+		var req shareTaskRequest
+		attempted := tc.configure == context.DeadlineExceeded || errors.Is(tc.configure, p115.ErrShareConfigurationUnverified)
+		if err != nil || json.Unmarshal(record.Request, &req) != nil || req.Download.ConfigSubmitted == nil || *req.Download.ConfigSubmitted != attempted {
+			t.Fatal(record.Status, err)
+		}
+		if tc.legacy {
+			req.Download.ConfigSubmitted = nil
+			if err := tasks.save(ctx, &record, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		client.configureErr, client.verifyErr = nil, tc.verify
+		if result, err := tasks.RetryTasks(ctx, []string{job.ID}); err != nil || !result[0].Accepted {
+			t.Fatal(result, err)
+		}
+		if err := tasks.retryDue(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		record, err = db.GetShareTask(ctx, job.ID)
+		if err != nil || (record.Status == "success") != tc.success || client.sends != 1 || client.configures != tc.writes || client.verifies != 1 {
+			t.Fatal(tc, record.Status, client.configures, client.verifies, err)
+		}
 	}
 }
 
@@ -377,9 +434,10 @@ func (s downloadShareFailStore) SaveShareTask(ctx context.Context, task model.Sh
 	if req.Download != nil {
 		beforeSend := req.Download.Attempted && req.Input.URL == ""
 		afterSend := req.Input.URL != "" && !req.Download.Configured
+		beforeConfig := afterSend && req.Download.ConfigSubmitted != nil && *req.Download.ConfigSubmitted
 		beforeCleanup := req.Download.Generated != nil && !req.Download.Generated.Cleaned
 		afterCleanup := req.Download.Generated != nil && req.Download.Generated.Cleaned
-		if s.stage == "before-send" && beforeSend || s.stage == "after-send" && afterSend || s.stage == "before-cleanup" && beforeCleanup || s.stage == "after-cleanup" && afterCleanup {
+		if s.stage == "before-send" && beforeSend || s.stage == "after-send" && afterSend || s.stage == "before-config" && beforeConfig || s.stage == "before-cleanup" && beforeCleanup || s.stage == "after-cleanup" && afterCleanup {
 			return errors.New("checkpoint unavailable")
 		}
 	}
@@ -387,7 +445,7 @@ func (s downloadShareFailStore) SaveShareTask(ctx context.Context, task model.Sh
 }
 
 func TestDownloadShareDurableBoundariesAndRestart(t *testing.T) {
-	for _, stage := range []string{"before-send", "after-send"} {
+	for _, stage := range []string{"before-send", "after-send", "before-config"} {
 		t.Run(stage, func(t *testing.T) {
 			s, tasks, db, client, in := downloadShareFixture(t)
 			job := completeDownloadShare(t, s, in)
@@ -403,7 +461,12 @@ func TestDownloadShareDurableBoundariesAndRestart(t *testing.T) {
 				t.Fatal(record)
 			}
 			reason := tasks.RetryReason(record)
-			if stage == "before-send" {
+			if stage == "before-config" {
+				var req shareTaskRequest
+				if reason != "" || client.sends != 1 || json.Unmarshal(record.Request, &req) != nil || req.Download.ConfigSubmitted == nil || *req.Download.ConfigSubmitted {
+					t.Fatal(reason, record.Status)
+				}
+			} else if stage == "before-send" {
 				if reason != "" || client.sends != 0 {
 					t.Fatal(reason, client.sends)
 				}

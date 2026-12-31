@@ -63,6 +63,7 @@ type PlaybackPoolAssignment struct {
 }
 
 type PlaybackPoolAccount struct {
+	ED2KRelayGrant   uint64 `json:"ed2kRelayGrant,omitempty"`
 	ED2KRelayEnabled bool   `json:"ed2kRelayEnabled,omitempty"`
 	ED2KRelayUID     string `json:"ed2kRelayUid,omitempty"`
 	ED2KRelayEpoch   uint64 `json:"ed2kRelayEpoch,omitempty"`

@@ -72,6 +72,93 @@ func TestPoolUserTargetCapacityAndConcurrentAllocation(t *testing.T) {
 	}
 }
 
+func TestPoolRetryRejectsRecreatedBinding(t *testing.T) {
+	s, _, id, alt := bindingFixture(t)
+	ctx := context.Background()
+	memberTestPool(t, s)
+	bindingMust(t, s.SetSource(ctx, id, "assigned", ""))
+	r := s.record(id)
+	_, err := s.BindEmbyAccount(ctx, id, alt, false, false)
+	bindingMust(t, err)
+	req := WithPoolAttempts(WithPoolRequest(ctx, PoolRequest{Session: "session", Item: "movie"}), 2)
+	first, err := s.BeginMediaAuthorization(req, r.EmbyURL, alt, false, nil)
+	bindingMust(t, err)
+	bindingMust(t, first.Close())
+	_, err = s.ChangeEmbyBinding(ctx, id, r.ServerID, alt, nil)
+	bindingMust(t, err)
+	_, err = s.BindEmbyAccount(ctx, id, alt, false, false)
+	bindingMust(t, err)
+	if _, err := s.BeginMediaAuthorization(req, r.EmbyURL, alt, false, nil); !errors.Is(err, ErrAccountChanged) {
+		t.Fatal("重试沿用了已重新创建的关联", err)
+	}
+}
+
+func TestPoolRefreshKeepsIssuedLeaseUntilSwitchCommits(t *testing.T) {
+	p, store := poolTest(t)
+	ctx := context.Background()
+	p.doc.Settings.MaxSessions = 1
+	accounts := []P115Account{poolTestAccount("a", "1"), poolTestAccount("b", "2"), poolTestAccount("c", "3")}
+	acquire := func(key string) *PoolLease {
+		t.Helper()
+		l, err := p.Acquire(ctx, key, "user", accounts, poolProbe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	issue := func(key string) *PoolLease {
+		t.Helper()
+		l := acquire(key)
+		defer l.Close()
+		if err := l.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	first := issue("old")
+	next := issue("new")
+	// 让新默认账号也有空位，验证刷新仍保留已签发的目标。
+	p.doc.Settings.MaxSessions = 2
+	if refresh := issue("old"); refresh.Record.Generation != first.Record.Generation || p.doc.Assignments["user"].UID != next.Account.UID {
+		t.Fatal("刷新旧会话时改了目标或用户默认分配")
+	}
+	if err := p.SetMode(ctx, first.Account.ID, "disabled"); err != nil {
+		t.Fatal(err)
+	}
+	old := p.doc.Leases["old"]
+	switching := acquire("old")
+	store.fail = true
+	if err := switching.Commit(ctx); err == nil || p.doc.Leases["old"] != old {
+		t.Fatal("切换失败提前修改了旧租约")
+	}
+	store.fail = false
+	if err := switching.Close(); err != nil || len(p.doc.Leases) != 2 || store.doc.Leases["old"] != old {
+		t.Fatal("清理预占后旧租约未保留", err)
+	}
+	replacement := issue("old")
+	if replacement.Record.Key != "old" || p.AccountStatus(first.Account).Residual != 1 || p.doc.Leases["old"].UID != replacement.Account.UID {
+		t.Fatal("成功切换没有正确交接旧租约")
+	}
+}
+
+func TestPoolProbeSharesUIDThrottleAndResetsNetworkFailures(t *testing.T) {
+	p, _ := poolTest(t)
+	ctx := context.Background()
+	now := time.Now()
+	p.now = func() time.Time { return now }
+	a := poolTestAccount("a", "1")
+	if err := p.report(ctx, a, p115.ErrShareThrottled); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.beginProbe(poolTestAccount("alias", a.UID), true); !errors.Is(err, ErrPoolCooling) {
+		t.Fatal("同 UID 另一配置绕过了冷却", err)
+	}
+	now = time.UnixMilli(p.doc.Health[a.ID].Until)
+	if err := p.report(ctx, a, context.DeadlineExceeded); err != nil || p.canSwitchAccount(a) || p.doc.Health[a.ID].Failures != 1 {
+		t.Fatal("限流不计入连续网络故障", err)
+	}
+}
+
 func TestPoolTimeoutDedupRecoveryAndTransactionalFailover(t *testing.T) {
 	p, store := poolTest(t)
 	ctx := context.Background()

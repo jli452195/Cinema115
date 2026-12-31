@@ -229,6 +229,8 @@ func (s *MediaOrganizer) execute115Batch(ctx context.Context, files *mediaOrgani
 			return nil, s.fail115Batch(work, run, valid, err, files.cookie)
 		}
 	}
+	recycle, canRecycle := files.drive.(organizeRecycleBatchDrive)
+	var duplicates []*MediaOrganizeEntry
 	items := make([]int, 0, len(valid))
 	renames := make([]p115.RenameTarget, 0, len(valid))
 	occupied := make(map[string]bool, len(valid))
@@ -261,6 +263,11 @@ func (s *MediaOrganizer) execute115Batch(ctx context.Context, files *mediaOrgani
 			continue
 		}
 		key := strings.ToLower(name)
+		if same := target.names[key]; canRecycle && files.rule.DeleteDuplicates && len(same) == 1 && media115SameSHA1(*entry, same[0]) {
+			entry.P115Move = nil
+			duplicates = append(duplicates, entry)
+			continue
+		}
 		if target.collision(name, entry.File.ID) || source.collision(name, entry.File.ID) || occupied[key] {
 			// 完整来源仍在且原目标未命中，旧意图未完成；交给精确单项去重或冲突处理。
 			entry.P115Move = nil
@@ -286,6 +293,12 @@ func (s *MediaOrganizer) execute115Batch(ctx context.Context, files *mediaOrgani
 	}
 	if err := s.checkpoint(run); err != nil {
 		return nil, err
+	}
+	if len(duplicates) > 0 {
+		files.recycle115Duplicates(work, drive, recycle, duplicates, sourcePath)
+		if err := s.checkpoint(run); err != nil {
+			return nil, err
+		}
 	}
 	if len(items) == 0 {
 		return fallback, work.Err()

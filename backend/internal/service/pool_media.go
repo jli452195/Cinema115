@@ -41,13 +41,26 @@ type poolAttemptsKey struct{}
 // Request-local, shared by sequential probe and target-read attempts.
 // It must never be shared between concurrent requests.
 type PoolAttempts struct {
-	remaining int
-	excluded  map[string]bool
+	remaining     int
+	excluded      map[string]bool
+	actor         playbackActor
+	source        string
+	proxyRevision uint64
 }
 
 func WithPoolAttempts(ctx context.Context, limit int) context.Context {
 	return context.WithValue(ctx, poolAttemptsKey{}, &PoolAttempts{remaining: limit, excluded: make(map[string]bool)})
 }
+
+// 首次查询 Emby 前固定已知主体和来源，尚未发现的用户在首次授权时补齐。
+func (s *MemberPlaybackService) WithRedirectPoolAttempts(ctx context.Context, server, id string, limit int) (context.Context, bool) {
+	r, actor := s.currentPlaybackActor(s.endpoint(server).ServerID, id)
+	ctx = WithPoolAttempts(ctx, limit)
+	a := ctx.Value(poolAttemptsKey{}).(*PoolAttempts)
+	a.actor, a.source, a.proxyRevision = actor, r.Source, r.ProxyPlaybackRevision
+	return ctx, r.Source == "assigned"
+}
+
 func PoolCanRetry(ctx context.Context) bool {
 	a, _ := ctx.Value(poolAttemptsKey{}).(*PoolAttempts)
 	return ctx.Err() == nil && a != nil && a.remaining > 0
@@ -237,13 +250,15 @@ func (a *MediaAuthorization) Commit(ctx context.Context) error {
 	if err := a.Revalidate(ctx); err != nil {
 		return err
 	}
-	if a.userLease != nil && a.poolLease != nil && a.poolLease.Record.SlotKey != "" {
-		return a.commitDevicePlayback(ctx)
-	}
-	if a.userLease != nil && a.userLease.policyMode == DevicePolicyHeartbeat {
-		if a.poolLease != nil {
+	if a.userLease != nil && a.poolLease != nil {
+		if a.poolLease.Record.SlotKey == "" && a.userLease.policyMode == DevicePolicyHeartbeat {
 			return ErrPlaybackDeviceIdentity
 		}
+		if a.poolLease.Record.SlotKey != "" || a.userLease.handoff == nil {
+			return a.commitDevicePlayback(ctx)
+		}
+	}
+	if a.userLease != nil && a.userLease.policyMode == DevicePolicyHeartbeat {
 		return a.commitNonPoolDevicePolicy(ctx)
 	}
 	if a.userLease != nil && a.userLease.handoff != nil {
@@ -260,9 +275,7 @@ func (a *MediaAuthorization) Commit(ctx context.Context) error {
 		return nil
 	}
 	if a.poolLease != nil {
-		if err := a.poolLease.Commit(ctx); err != nil {
-			return err
-		}
+		return a.poolLease.Commit(ctx)
 	}
 	if a.userLease != nil {
 		return a.userLease.commitTarget(ctx, a.playbackTarget())

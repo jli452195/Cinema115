@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"strm115/backend/internal/model"
 )
@@ -62,9 +63,19 @@ func (l *PoolLease) assignmentCurrent(d model.PlaybackPoolDocument) bool {
 	return !l.trackAssignment || current == l.assignment || l.assignment.UID == "" && current.AccountID == l.Account.ID && current.UID == l.Account.UID
 }
 
-func (l *PoolLease) commitAssignment(d *model.PlaybackPoolDocument) error {
+func (l *PoolLease) commitAssignment(d *model.PlaybackPoolDocument, lease *model.PlaybackPoolLease) error {
 	if !l.assignmentCurrent(*d) {
 		return ErrAccountChanged
+	}
+	if l.sessionKey != "" && lease.Key != l.sessionKey {
+		if old, ok := d.Leases[l.sessionKey]; ok {
+			old.Stopped = true
+			old.ExpiresAt = min(old.ExpiresAt, l.pool.now().Add(2*time.Minute).UnixMilli())
+			d.Leases[fmt.Sprintf("residual:%s:%d", old.Key, old.Generation)] = old
+		}
+		delete(d.Leases, lease.Key)
+		lease.Key = l.sessionKey
+		d.Leases[lease.Key] = *lease
 	}
 	if !l.trackAssignment || l.Record.Issued {
 		// An already issued old session may reuse its own full slot. Refreshing

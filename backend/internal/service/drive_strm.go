@@ -557,11 +557,7 @@ func (s *DriveSTRMService) next(ctx context.Context) (model.DriveSTRM, context.C
 		if !value.Queued && !retry && !treeDue && !fullDue {
 			continue
 		}
-		if treeDue || fullDue {
-			value.FullScan = value.FullScan || fullDue
-			// Frequent life events must not postpone periodic reconciliation.
-			value.PendingDirectories = nil
-		}
+		value.FullScan = value.FullScan || fullDue
 		if s.metadataActive == value.ID {
 			// Finish the accepted file before replacing this mapping's snapshot.
 			// Canceling on every life event would repeatedly fetch slow files.
@@ -578,7 +574,7 @@ func (s *DriveSTRMService) next(ctx context.Context) (model.DriveSTRM, context.C
 		value.Stats = model.DriveSTRMStats{}
 		if snapshot.FullScan {
 			value.Mode, snapshot.Mode = "full", "full"
-		} else if len(snapshot.PendingDirectories) == 0 {
+		} else if treeDue || len(snapshot.PendingDirectories) == 0 {
 			value.Mode, snapshot.Mode = "tree", "tree"
 		} else {
 			value.Mode, snapshot.Mode = "changes", "changes"

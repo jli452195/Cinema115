@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
 
 	"strm115/backend/internal/client/p115"
@@ -19,6 +17,7 @@ type BatchOutcome struct {
 	// 保留旧批次的目录范围；新批次使用根条目 ID 限定来源，避免重复生成。
 	RetryCID     string
 	RetryRootIDs []string
+	merged       bool
 }
 
 type BatchGenerator interface {
@@ -26,13 +25,15 @@ type BatchGenerator interface {
 }
 
 type preparedShare struct {
-	index    int
-	input    GenerateInput
-	share    *p115.ShareInfo
-	roots    []p115.ShareFile
-	files    []p115.ShareFile
-	manifest []string
-	name     string
+	index   int
+	input   GenerateInput
+	share   *p115.ShareInfo
+	roots   []p115.ShareFile
+	files   []p115.ShareFile
+	entries int
+	trees   shareTrees
+	ids     []string
+	name    string
 }
 
 func (w *ShareWorkflow) receiveRoots(ctx context.Context, share *p115.ShareInfo, roots []p115.ShareFile, cid, cookie string) error {
@@ -65,7 +66,7 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 	prepared := make([]preparedShare, 0, len(inputs))
 	for i, input := range inputs {
 		if err := ctx.Err(); err != nil {
-			return outcomes, err
+			return outcomes, sourceReadError(err)
 		}
 		if err := ValidateGenerationOptions(w.Root, input); err != nil {
 			outcomes[i].Err = err
@@ -95,10 +96,7 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			return w.Client.ListForTransfer(ctx, share, cid, offset, cookie)
 		}))
 		if err != nil {
-			if errors.Is(err, p115.ErrShareUnderReview) {
-				err = errors.Join(err, errSourceShareReview)
-			}
-			outcomes[i].Err = err
+			outcomes[i].Err = sourceReadError(err)
 			continue
 		}
 		first, own, err := w.inspectSource(ctx, share, input.CID, cookie)
@@ -116,46 +114,51 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 		}
 		// 仅限制当前非自有来源的核验，后续自有分享仍可直扫。
 		scanCtx, stopScan := context.WithTimeout(ctx, ShareGenerationTimeout)
-		manifest, roots, files, err := w.scanDirectory(context.WithValue(scanCtx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, fmt.Sprintf("正在检查批次原分享 %d/%d", i+1, len(inputs)), w.sourcePages(share, input.CID, cookie, first))
+		trees := make(shareTrees)
+		manifest, roots, files, err := scanShareTree(context.WithValue(scanCtx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, fmt.Sprintf("正在检查批次原分享 %d/%d", i+1, len(inputs)), w.sourcePages(share, input.CID, cookie, first), trees)
 		stopScan()
 		if err != nil {
 			if errors.Is(err, p115.ErrShareUnderReview) {
-				err = errors.Join(err, errSourceShareReview)
 				logGeneration(ctx, "INFO", fmt.Sprintf("批次第 %d 条原分享审核中，已移出合并转存，按审核重试设置处理", i+1))
 			}
-			outcomes[i].Err = fmt.Errorf("读取原分享: %w", err)
+			outcomes[i].Err = sourceReadError(err)
 			continue
 		}
 		if len(roots) == 0 || len(roots) > 1000 {
-			outcomes[i].Err = generationInputError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
+			outcomes[i].Err = shareRangeError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
 			continue
 		}
-		prepared = append(prepared, preparedShare{index: i, input: input, share: share, roots: roots, files: files, manifest: manifest, name: fmt.Sprintf("来源-%03d-%s", i+1, share.Code)})
+		prepared = append(prepared, preparedShare{index: i, input: input, share: share, roots: roots, files: files, entries: len(manifest), trees: trees, name: fmt.Sprintf("来源-%03d-%s", i+1, share.Code)})
 	}
 	if len(prepared) == 0 {
 		return outcomes, nil
-	}
-	if len(prepared) > 1000 {
-		return outcomes, generationInputError("单个合并分享最多包含 1000 个来源")
 	}
 	password, err := newSharePassword(settings.FixedSharePassword)
 	if err != nil {
 		return outcomes, err
 	}
-	manifest := make([]string, 0)
-	sourceFiles := make([]p115.ShareFile, 0)
+	transferCtx, stopTransfer := context.WithTimeout(ctx, ShareGenerationTimeout)
+	defer stopTransfer()
+	if len(prepared) == 1 {
+		item := prepared[0]
+		out := &outcomes[item.index]
+		out.RetryCID = "0"
+		out.Result, out.Err = w.reshareSingle(transferCtx, settings, item, cookie, password)
+		return outcomes, nil
+	}
+	entries, roots := len(prepared), 0
+	var sourceFiles []p115.ShareFile
 	for _, item := range prepared {
-		prefix := "/" + strconv.Quote(item.name)
-		manifest = append(manifest, prefix+":true:0")
-		for _, entry := range item.manifest {
-			manifest = append(manifest, prefix+entry)
-		}
+		entries += item.entries
+		roots += len(item.roots)
 		sourceFiles = append(sourceFiles, item.files...)
 	}
-	if len(manifest) > 20000 {
-		return outcomes, generationInputError("合并分享超过 20000 个条目，请分批发送")
+	if roots > 1000 {
+		return outcomes, shareRangeError("合并分享最多包含 1000 个顶层条目，请分批发送")
 	}
-	sort.Strings(manifest)
+	if entries > 20000 {
+		return outcomes, shareRangeError("合并分享超过 20000 个条目，请分批发送")
+	}
 	logGeneration(ctx, "INFO", fmt.Sprintf("合并 %d 个正常来源，统一转存并创建一个长期分享", len(prepared)))
 	jobInput := prepared[0].input
 	// 转存记录保留全部原链接，任务列表仍按来源分别保存。
@@ -164,29 +167,21 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 		links = append(links, item.input.URL)
 	}
 	jobInput.URL = strings.Join(links, "\n")
-	generationFailed := false
-	transferCtx, stopTransfer := context.WithTimeout(ctx, ShareGenerationTimeout)
-	defer stopTransfer()
-	combined, batchErr := w.resharePrepared(transferCtx, settings, jobInput, cookie, password, manifest, sourceFiles,
-		func(ctx context.Context, directories []p115.ShareFile, verified map[string][]p115.ShareFile) ([]p115.ShareFile, []string, error) {
-			files := make([]p115.ShareFile, 0)
-			expected := make([]string, 0)
+	combined, batchErr := w.resharePrepared(transferCtx, settings, jobInput, cookie, password, sourceFiles,
+		func(ctx context.Context, directories []p115.ShareFile, verified map[string][]p115.ShareFile) ([]p115.ShareFile, error) {
+			files := make([]p115.ShareFile, 0, roots)
 			for _, directory := range directories {
 				roots, ok := verified[directory.ID]
 				if !ok {
-					return nil, nil, fmt.Errorf("已核验目录缺少来源 %s，停止分享", directory.ID)
+					return nil, fmt.Errorf("已核验目录缺少来源 %s，停止分享", directory.ID)
 				}
 				files = append(files, roots...)
 			}
 			reportGeneration(ctx, "sharing", "复用已核验的来源目录条目，不再扫描子目录")
 			if len(files) == 0 || len(files) > 1000 {
-				return nil, nil, generationInputError("合并分享需要 1 至 1000 个顶层条目")
+				return nil, generationInputError("合并分享需要 1 至 1000 个顶层条目")
 			}
-			for _, item := range prepared {
-				expected = append(expected, item.manifest...)
-			}
-			sort.Strings(expected)
-			return files, expected, nil
+			return files, nil
 		},
 		func(ctx context.Context, parent string) error {
 			seen := map[string]bool{parent: true, settings.ParentCID: true, "0": true, "": true}
@@ -209,30 +204,29 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			}
 			return nil
 		}, func(ctx context.Context, own *p115.ShareInfo, snapshot generationSnapshot) (*GenerationResult, error) {
-			roots := snapshot.Roots
-			used := make(map[string]bool, len(roots))
+			if err := matchSharedRoots(ctx, prepared, snapshot); err != nil {
+				return nil, err
+			}
 			total := &GenerationResult{}
 			var failed error
 			for _, item := range prepared {
-				ids, err := w.matchSharedRoots(ctx, item, roots, used, snapshot)
-				if err != nil {
-					return total, err
-				}
 				input := item.input
 				input.URL, input.Password, input.CID, input.Mode = own.URL, own.Password, "0", "direct"
-				result, err := w.Generator.Generate(context.WithValue(ctx, generationRootIDsKey{}, ids), input)
-				if result == nil && err == nil {
-					err = errors.New("生成器未返回结果")
+				result, err := w.Generator.Generate(context.WithValue(ctx, generationRootIDsKey{}, item.ids), input)
+				if err == nil && incompleteShareGeneration(result) {
+					err = errors.New("本来源 STRM 或元数据未全部生成成功")
 				}
-				outcomes[item.index] = BatchOutcome{Result: result, Err: err, RetryRootIDs: ids}
+				outcomes[item.index] = BatchOutcome{Result: result, Err: err, RetryRootIDs: item.ids}
 				addBatchResult(total, result)
 				failed = errors.Join(failed, err)
 			}
-			generationFailed = failed != nil
 			return total, failed
 		})
+	var failure *reshareFailure
+	generationFailed := errors.As(batchErr, &failure) && failure.job.Status == "generating"
 	for _, item := range prepared {
 		out := &outcomes[item.index]
+		out.merged = true
 		if combined != nil {
 			if out.Result == nil {
 				out.Result = &GenerationResult{}
@@ -240,12 +234,15 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			out.Result.ReshareURL, out.Result.TempDirectoryID, out.Result.Cleaned = combined.ReshareURL, combined.TempDirectoryID, combined.Cleaned
 		}
 		if batchErr != nil {
-			if generationFailed && out.Err == nil && len(out.RetryRootIDs) > 0 {
-				// 本来源已生成，其他来源失败只影响共同目录的清理，不重试成功来源。
+			if generationFailed && len(out.RetryRootIDs) > 0 {
+				// 仅保留本来源的错误，避免同批审核状态触发其他来源的自动重试。
+				if out.Err != nil {
+					out.Err = &reshareFailure{error: out.Err, job: failure.job}
+				}
 				continue
 			}
 			// 合并目录只有整体成功才清理；成功生成的来源也展示批次清理失败原因。
-			out.Err = errors.Join(out.Err, batchErr)
+			out.Err = batchErr
 		}
 	}
 	return outcomes, nil

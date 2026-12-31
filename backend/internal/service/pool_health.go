@@ -119,6 +119,16 @@ func poolProbeJitter(id string) time.Duration {
 	return time.Duration(h.Sum32()%15000) * time.Millisecond
 }
 
+func poolThrottledUIDs(d model.PlaybackPoolDocument, now int64) map[string]bool {
+	cooling := make(map[string]bool)
+	for _, h := range d.Health {
+		if h.State == "throttled" && h.Until > now {
+			cooling[h.UID] = true
+		}
+	}
+	return cooling
+}
+
 // No probe queue: one per UID, at most one global background probe/minute.
 // Manual calls have a 15-second server-side debounce, including failed calls.
 func (p *DynamicPool) beginProbe(a P115Account, background bool) (uint64, func(), error) {
@@ -137,7 +147,7 @@ func (p *DynamicPool) beginProbe(a P115Account, background bool) (uint64, func()
 		return 0, nil, ErrPoolBusy
 	}
 	h := p.doc.Health[a.ID]
-	if h.Revision == a.Revision && h.State == "throttled" && h.Until > now.UnixMilli() {
+	if poolThrottledUIDs(p.doc, now.UnixMilli())[a.UID] {
 		return 0, nil, ErrPoolCooling
 	}
 	if background && (now.Sub(p.lastBackgroundProbe) < time.Minute || (len(p.busy) > 0 || p.waiting > 0) && now.Sub(p.lastBackgroundProbe) < 5*time.Minute) {
@@ -192,9 +202,11 @@ func (s *MemberPlaybackService) refreshPoolHealth(ctx context.Context) {
 		saveErr = s.Pool.save(ctx, d)
 	}
 	var candidate *P115Account
+	now := s.Pool.now().UnixMilli()
+	uidCooling := poolThrottledUIDs(d, now)
 	for _, a := range accounts {
 		h := d.Health[a.ID]
-		if d.Modes[a.ID] == "disabled" || h.Revision == a.Revision && (h.Until > s.Pool.now().UnixMilli() || h.NextProbe > s.Pool.now().UnixMilli()) {
+		if d.Modes[a.ID] == "disabled" || uidCooling[a.UID] || h.Revision == a.Revision && (h.Until > now || h.NextProbe > now) {
 			continue
 		}
 		if candidate == nil || h.CheckedAt < d.Health[candidate.ID].CheckedAt {

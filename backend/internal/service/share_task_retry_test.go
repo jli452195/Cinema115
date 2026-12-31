@@ -9,7 +9,19 @@ import (
 	"time"
 
 	"strm115/backend/internal/client/p115"
+	"strm115/backend/internal/model"
 )
+
+func TestShareTerminalErrorOverridesReuse(t *testing.T) {
+	for _, cause := range []error{p115.ErrShareExpired, p115.ErrSharePassword, errShareRange, errTransferCountExceeded} {
+		req := shareTaskRequest{Input: GenerateInput{Mode: "reshare"}}
+		job := model.ReshareJob{Status: "waiting_snapshot", ShareURL: "https://115.com/s/own"}
+		req.planRetry(&model.ShareTask{ShareURL: job.ShareURL}, &GenerationResult{ReshareURL: job.ShareURL}, &reshareFailure{error: cause, job: job})
+		if req.RetrySafe || req.BlockReason == "" || req.Input.Mode == "direct" {
+			t.Fatal(cause, req)
+		}
+	}
+}
 
 func TestManualRetryBypassesScheduleAndAutomaticLimits(t *testing.T) {
 	for _, disabled := range []bool{false, true} {

@@ -40,6 +40,23 @@ func (f *confirmationFake) FindPlaybackFileBySHA1(ctx context.Context, hash, coo
 	return &file, nil
 }
 
+func TestPlaybackNotSubmittedAllowsImmediateRetry(t *testing.T) {
+	for _, cause := range []error{p115.ErrRateQueueFull, p115.ErrPlaybackRangeUnavailable} {
+		s, base, selected := setupFastCache(t)
+		f := &confirmationFake{fastCacheFake: base, accountCookie: selected.cookie}
+		s.client = f
+		f.uploadErr = errors.Join(p115.ErrInstantNotSubmitted, cause)
+		_, _, err := s.ResolvePickCodeWithReport(context.Background(), selected, "pickaaa", "src", "player")
+		if !errors.Is(err, cause) || f.queries != 1 || len(s.Status().Entries) != 0 {
+			t.Fatal("未提交的秒传不应保留意图或追加确认", err, f.queries)
+		}
+		f.uploadErr = nil
+		if _, _, err := s.ResolvePickCodeWithReport(context.Background(), selected, "pickaaa", "src", "player"); err != nil || f.uploads != 2 || f.queries != 2 {
+			t.Fatal("未提交后应允许立即重试", err, f.uploads, f.queries)
+		}
+	}
+}
+
 func TestUncertainUploadConfirmationDoesNotReplayWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name               string

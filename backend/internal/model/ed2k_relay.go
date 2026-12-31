@@ -12,6 +12,9 @@ type ED2KRelayBlocker struct {
 }
 
 type ED2KRelayAttempt struct {
+	RelayGrant              uint64   `json:"relayGrant,omitempty"`
+	QuotaPending            bool     `json:"quotaPending,omitempty"`
+	QuotaDebited            bool     `json:"quotaDebited,omitempty"`
 	NoPrimaryFallback       bool     `json:"noPrimaryFallback,omitempty"`
 	MissingTaskChecks       int      `json:"missingTaskChecks,omitempty"`
 	AbandonRequested        bool     `json:"abandonRequested,omitempty"`

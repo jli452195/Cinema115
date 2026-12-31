@@ -152,7 +152,7 @@ func TestFolderMonitorRetryRetainsBatchAndPinnedSettings(t *testing.T) {
 	tasks := directorySharedTasks(t, svc, generator, value)
 	shared := AutomationSettings{AccountID: value.AccountID, ParentCID: "0", FixedSharePassword: "abcd", Generation: svc.generationInput(value, "")}
 	svc.SetSharedSettings(func() AutomationSettings { return shared })
-	client.configureErr = errors.New("temporary configure failure")
+	client.configureErr = p115.ErrShareConfigurationUnverified
 	client.onShare = func() {
 		shared.FixedSharePassword = "efgh"
 		shared.Generation.OutputDir = "changed"
@@ -164,7 +164,7 @@ func TestFolderMonitorRetryRetainsBatchAndPinnedSettings(t *testing.T) {
 		t.Fatal("expected configure failure")
 	}
 	failed := loadMonitor(t, svc, value.ID)
-	if failed.Stage != "configuring" || failed.BatchDirectoryID != "900" || failed.TaskPending {
+	if failed.Stage != "configuring" || failed.ConfigSubmitted == nil || !*failed.ConfigSubmitted || failed.BatchDirectoryID != "900" || failed.TaskPending {
 		t.Fatalf("failed=%+v", failed)
 	}
 	if failed.SharePassword != "abcd" {
@@ -193,7 +193,7 @@ func TestFolderMonitorRetryRetainsBatchAndPinnedSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	value = loadMonitor(t, svc, value.ID)
-	if value.Stage != "completed" || value.Enabled || len(client.createdNames) != 1 || len(client.moveCalls) != 1 || len(client.shareCalls) != 1 {
+	if value.Stage != "completed" || value.Enabled || len(client.createdNames) != 1 || len(client.moveCalls) != 1 || len(client.shareCalls) != 1 || client.configures != 1 || client.verifies != 1 {
 		t.Fatalf("retry=%+v create=%d move=%d share=%d", value, len(client.createdNames), len(client.moveCalls), len(client.shareCalls))
 	}
 	if len(value.RecentRuns) != 1 || value.RecentRuns[0].GenerationTaskID == "" || generator.calls != 0 {

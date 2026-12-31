@@ -216,7 +216,7 @@ func (a *MediaAuthorization) commitHandoff(ctx context.Context) error {
 			h := model.PlaybackPoolHealth{Revision: lease.Revision, UID: lease.UID, State: "ready", CheckedAt: now.UnixMilli(), Sequence: health.Sequence + 1, NextProbe: now.Add(5*time.Minute + poolProbeJitter(lease.AccountID)).UnixMilli()}
 			p.recordHealthEvent(&pd, lease.AccountID, health, h)
 		}
-		if err := a.poolLease.commitAssignment(&pd); err != nil {
+		if err := a.poolLease.commitAssignment(&pd, &lease); err != nil {
 			return err
 		}
 		if err := a.service.db.SavePlaybackState(ctx, d, pd); err != nil {

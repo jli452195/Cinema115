@@ -51,7 +51,7 @@ func resolveSharePath(ctx context.Context, input GenerateInput, list func(contex
 			}
 			pages++
 			if pages > maxPages || offset > maxOffset {
-				return input, generationInputError("分享路径目录过大，请缩小范围")
+				return input, shareRangeError("分享路径目录过大，请缩小范围")
 			}
 			page, err := list(ctx, cid, offset)
 			if err != nil {

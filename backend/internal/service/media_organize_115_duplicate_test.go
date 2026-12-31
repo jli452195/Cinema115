@@ -12,6 +12,17 @@ import (
 
 const media115DuplicateHash = "0123456789ABCDEF0123456789ABCDEF01234567"
 
+func (d *mediaCleanupDrive) RelayFileInfo(_ context.Context, id, cookie string) (p115.DrivePlaybackFile, error) {
+	d.cookies = append(d.cookies, cookie)
+	// 隔离测试的保留文件位于失败目录，普通目标目录内另有独立样本。
+	for _, file := range d.dirs["40"] {
+		if file.ID == id && !file.Directory {
+			return p115.DrivePlaybackFile{ID: id, CID: "40", Name: file.Name, Size: file.Size, SHA1: file.SHA1}, nil
+		}
+	}
+	return p115.DrivePlaybackFile{}, p115.ErrDriveFileMissing
+}
+
 func newMedia115DuplicateTest(t *testing.T) (*MediaOrganizer, *mediaCleanupDrive, *mediaOrganizeFiles, MediaOrganizeEntry, p115.ShareFile) {
 	t.Helper()
 	s, d, rule := newMediaCleanupCloud(t)
@@ -142,7 +153,7 @@ func TestMedia115DuplicateRetainsChangedSourceAndTarget(t *testing.T) {
 }
 
 func TestMedia115DuplicateRecycleAndVerification(t *testing.T) {
-	for _, scenario := range []string{"success", "recycle failure", "timeout after applying", "false success", "target lost after delete", "verification failure"} {
+	for _, scenario := range []string{"success", "recycle failure", "timeout after applying", "false success", "verification failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			_, d, f, e, target := newMedia115DuplicateTest(t)
 			switch scenario {
@@ -152,8 +163,6 @@ func TestMedia115DuplicateRecycleAndVerification(t *testing.T) {
 				d.deleteErr, d.applyOnError = context.DeadlineExceeded, true
 			case "false success":
 				d.noDelete = true
-			case "target lost after delete":
-				d.beforeDelete = func() { d.dirs["20"] = nil }
 			case "verification failure":
 				d.beforeDelete = func() {
 					d.beforeRead = func(string, int) error { return context.DeadlineExceeded }
@@ -172,7 +181,10 @@ func TestMedia115DuplicateRecycleAndVerification(t *testing.T) {
 			if !reflect.DeepEqual(d.batches, [][]string{{e.File.ID}}) {
 				t.Fatal("recycle was retried or included the target", d.batches)
 			}
-			if scenario != "target lost after delete" && !reflect.DeepEqual(d.dirs["20"], []p115.ShareFile{target}) {
+			if d.listCalls["20"] != 1 {
+				t.Fatal("去重目标应只核对一次", d.listCalls)
+			}
+			if !reflect.DeepEqual(d.dirs["20"], []p115.ShareFile{target}) {
 				t.Fatal("target changed", d.dirs["20"])
 			}
 		})

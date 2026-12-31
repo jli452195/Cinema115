@@ -188,6 +188,7 @@ func (s *MemberPlaybackService) UsePersonalDrive(ctx context.Context, id string)
 }
 
 type PoolAccountView struct {
+	relayGrant                uint64
 	ED2KRelayCleanupAttention int               `json:"ed2kRelayCleanupAttention,omitempty"`
 	ED2KRelayEnabled          bool              `json:"ed2kRelayEnabled"`
 	ED2KRelayEligible         bool              `json:"ed2kRelayEligible"`

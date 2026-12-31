@@ -133,9 +133,11 @@ type shareReplyRecorder struct {
 	replies []ShareTelegramReply
 	manual  []int
 	errs    []error
+	results []*GenerationResult
 }
 
-func (n *shareReplyRecorder) NotifyShareReply(_ context.Context, reply ShareTelegramReply, _ string, manual int, _ GenerateInput, _ *GenerationResult, err error) error {
+func (n *shareReplyRecorder) NotifyShareReply(_ context.Context, reply ShareTelegramReply, _ string, manual int, _ GenerateInput, result *GenerationResult, err error) error {
+	n.results = append(n.results, result)
 	n.replies = append(n.replies, reply)
 	n.manual = append(n.manual, manual)
 	n.errs = append(n.errs, err)

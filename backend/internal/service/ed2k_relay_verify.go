@@ -167,7 +167,9 @@ func (s *ED2KRelayService) verifyRelayEntry(ctx context.Context, j *model.ED2KRe
 		return p115.ShareFile{}, false, p115.ErrInstantSourceConflict
 	}
 	fresh := a.FreshDirectory && a.TargetWasEmpty
-	if a.ResultID != entry.ID && !directoryResultMatches(j, a, entry, fresh) {
+	// 复用目录仅能认领提交前确认不存在的链接名，不能凭任意离线别名或唯一等大文件认领。
+	absent := a.TempDirGroupID != "" && a.TargetNameAbsent && a.ResultID == dir.CID && relayLinkNameMatches(j.Name, entry.Name)
+	if a.ResultID != entry.ID && !absent && !directoryResultMatches(j, a, entry, fresh) {
 		// 旧任务可能没有记录落盘名。只有独占的新建空目录才能按唯一等大、同后缀文件认领。
 		if !soleFile || !fresh || a.ResultID != a.TempDirCID || !strings.EqualFold(path.Ext(entry.Name), path.Ext(j.Name)) {
 			return p115.ShareFile{}, false, nil
@@ -190,12 +192,14 @@ func (s *ED2KRelayService) instantSource(j *model.ED2KRelayJob, primary P115Acco
 		return nil
 	}
 	entries := s.cache.entriesByHash(sha)
+	grants := make(map[string]uint64)
 	sel := &PlaybackCacheSelection{uid: primary.UID}
 	accounts := s.members.accounts
 	for _, v := range s.members.AccountOptions() {
 		a, err := accounts.Get(v.ID)
 		if err == nil && v.ED2KRelayEnabled && v.ED2KRelayEligible && v.Revision == a.Revision && v.UID == a.UID && relayAdmin(a) && a.UID != primary.UID {
 			sel.donors = append(sel.donors, a)
+			grants[a.ID] = v.relayGrant
 		}
 	}
 	m := PlaybackMaterial{SHA1: sha, Name: j.Name, Size: j.Size}
@@ -209,12 +213,12 @@ func (s *ED2KRelayService) instantSource(j *model.ED2KRelayJob, primary P115Acco
 		}
 		for _, donor := range sel.donors {
 			current, err := accounts.Get(donor.ID)
-			if err != nil || current.UID != donor.UID || current.Revision != donor.Revision || ed2kCredentialScope(current) != ed2kCredentialScope(donor) {
+			if err != nil || current.UID != donor.UID || ed2kCredentialScope(current) != ed2kCredentialScope(donor) {
 				return ErrAccountChanged
 			}
 			var v PoolAccountView
 			s.members.relayView(&v, current, primary)
-			if !v.ED2KRelayEnabled || !v.ED2KRelayEligible {
+			if !v.ED2KRelayEnabled || !v.ED2KRelayEligible || v.relayGrant != grants[donor.ID] {
 				return ErrAccountChanged
 			}
 		}
@@ -247,6 +251,9 @@ func (s *ED2KRelayService) verifyRelay(ctx context.Context, j *model.ED2KRelayJo
 			return s.attention(ctx, j, "缺少本次新建空目录的记录，请人工核对原离线文件，未交付或删除")
 		}
 		return s.attention(ctx, j, "中转目录或文件身份不符")
+	}
+	if err := s.settleRelayQuota(ctx, j, account); err != nil {
+		return err
 	}
 	if !s.authorized(j, account) {
 		return s.attention(ctx, j, "中转授权或策略已变化，已停止取链")
@@ -466,7 +473,8 @@ func (s *ED2KRelayService) verifyPrimary(ctx context.Context, j *model.ED2KRelay
 	// 旧检查点可能只凭同名取过链。事后得到的哈希不能补作离线任务的关联证据。
 	a := j.Attempt
 	if a.ExecutorKind == "pool" && !hasPriorRelaySHA(j, a) &&
-		(a.ResultID == "" || a.TempFileID == "" || a.ResultID != a.TempFileID && !(a.FreshDirectory && a.TargetWasEmpty)) {
+		(a.ResultID == "" || a.TempFileID == "" || a.ResultID != a.TempFileID && !(a.FreshDirectory && a.TargetWasEmpty) &&
+			!(a.TempDirGroupID != "" && a.TargetNameAbsent && a.ResultID == a.TempDirCID)) {
 		return s.attention(ctx, j, "原中转文件缺少独立关联证据，请人工核对")
 	}
 	// 即使精查请求超时也留下次数，重启不能把未知写入变成无限等待或再次投递。

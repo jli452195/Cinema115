@@ -120,6 +120,10 @@ func (s *DriveSTRMService) scanDirectoryTree(ctx context.Context, value model.Dr
 		directories[item.Path] = item.FileID
 	}
 	wanted := make(map[string]bool)
+	// 同路径替换不会体现在目录树中，启动前的变更目录与缺失输出一并核验。
+	for _, cid := range value.PendingDirectories {
+		wanted[cid] = true
+	}
 	seen := make(map[string]bool)
 	rootName := root.Name
 	if rootName == "" {
@@ -165,6 +169,9 @@ func (s *DriveSTRMService) scanDirectoryTree(ctx context.Context, value model.Dr
 	})
 	if err != nil {
 		return stats, nil, err
+	}
+	if wanted[value.SourceCID] {
+		return stats, []string{value.SourceCID}, nil
 	}
 	cids := make([]string, 0, len(wanted))
 	for cid := range wanted {

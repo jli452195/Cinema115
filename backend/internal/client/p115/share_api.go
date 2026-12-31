@@ -103,6 +103,9 @@ func (c *ShareClient) requestEnvelopeOnce(ctx context.Context, method, endpoint,
 func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoint, cookie string, form url.Values, userAgent string) (json.RawMessage, error) {
 	ctx = budgetEndpointContext(ctx, endpoint)
 	if err := WaitRequestBudget(ctx, cookie); err != nil {
+		if endpoint == c.WebURL+"/share/updateshare" {
+			return nil, &CloudRequestDeferredError{cause: err}
+		}
 		return nil, err
 	}
 	var body io.Reader
@@ -158,8 +161,12 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 		rejected := string(envelope.State) == "false" || string(envelope.State) == "0"
 		switch req.URL.Path {
 		case "/rb/delete":
-			if message := envelope.message(); rejected && req.Method == http.MethodPost && deleteInProgress.MatchString(message) {
-				return nil, fmt.Errorf("%w：%s", ErrDeleteInProgress, message)
+			if rejected && req.Method == http.MethodPost {
+				for _, message := range envelope.messages() {
+					if deleteInProgress.MatchString(message) {
+						return nil, fmt.Errorf("%w：%s", ErrDeleteInProgress, message)
+					}
+				}
 			}
 		case "/files/add":
 			if rejected {
@@ -171,18 +178,15 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 		if req.URL.Path == sharePlaybackPath {
 			return nil, shareDownloadError(envelope)
 		}
-		if envelope.underReview() {
-			return nil, ErrShareUnderReview
-		}
-		if req.URL.Path == "/share/snap" && strings.TrimSpace(envelope.message()) == "正在生成文件快照" {
-			return nil, ErrShareSnapshotPending
-		}
 		if req.URL.Path == "/share/snap" || req.URL.Path == "/share/receive" {
-			for _, hint := range []string{"分享链接不存在", "分享已取消", "分享已失效", "分享已过期", "分享链接已失效", "分享链接已过期", "分享链接已取消", "分享不存在", "分享已被取消", "分享已被删除"} {
-				if strings.Contains(envelope.message(), hint) {
-					return nil, ErrShareExpired
+			if err := shareAccessError(envelope, req.URL.Path); err != nil {
+				if req.URL.Path == "/share/receive" && rejected && err != ErrShareExpired && err != ErrShareUnderReview {
+					return nil, fmt.Errorf("%w：%w", ErrReceiveRejected, err)
 				}
+				return nil, err
 			}
+		} else if envelope.underReview() {
+			return nil, ErrShareUnderReview
 		}
 		if req.URL.Path == "/share/receive" && rejected {
 			return nil, fmt.Errorf("%w：%s", ErrReceiveRejected, envelope.message())

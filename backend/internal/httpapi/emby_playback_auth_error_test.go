@@ -77,9 +77,9 @@ func deferredAuthProxy(t *testing.T, source string) (*embyProxyHandler, *deferre
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/" + uid:
-			fmt.Fprintf(w, `{"Id":%q,"Policy":{"EnableMediaPlayback":true,"EnableVideoPlaybackTranscoding":false,"EnableAudioPlaybackTranscoding":false,"EnablePlaybackRemuxing":false,"EnableSyncTranscoding":false,"EnableMediaConversion":false}}`, uid)
+			fmt.Fprintf(w, `{"Id":%q,"Policy":{"EnableMediaPlayback":true,"EnableContentDownloading":true,"EnableVideoPlaybackTranscoding":false,"EnableAudioPlaybackTranscoding":false,"EnablePlaybackRemuxing":false,"EnableSyncTranscoding":false,"EnableMediaConversion":false}}`, uid)
 		case "/emby/Users/" + uid + "/Items/movie":
-			fmt.Fprint(w, `{"Id":"movie","PlayAccess":"Full","MediaSources":[{"Id":"src","Path":"http://nas/api/share115/abc/0123456789ABCDEF0123456789ABCDEF01234567/pass/123","SupportsDirectPlay":true}]}`)
+			fmt.Fprint(w, `{"Id":"movie","PlayAccess":"Full","CanDownload":true,"MediaSources":[{"Id":"src","Path":"http://nas/api/share115/abc/0123456789ABCDEF0123456789ABCDEF01234567/pass/123","SupportsDirectPlay":true}]}`)
 		default:
 			w.WriteHeader(404)
 		}
@@ -99,7 +99,7 @@ func deferredAuthProxy(t *testing.T, source string) (*embyProxyHandler, *deferre
 	must(db.SaveEmbyProfile(ctx, model.PortalUser{ID: owner, ServerID: "server", EmbyID: uid, Username: "viewer"}))
 	record := model.MemberPlayback{UserID: owner, ServerID: "server", EmbyURL: upstream.URL, EmbyID: uid, Source: source, Stage: "ready", Provisioned: true}
 	must(db.SaveMemberPlayback(ctx, record))
-	must(db.SaveMemberPlaybackSettings(ctx, model.MemberPlaybackSettings{Enabled: true, ServerID: "server", EmbyURL: upstream.URL}))
+	must(db.SaveMemberPlaybackSettings(ctx, model.MemberPlaybackSettings{Enabled: true, AllowDownload: true, ServerID: "server", EmbyURL: upstream.URL}))
 	if source == "personal" {
 		record, err = accounts.BindMember(ctx, record, "viewer", "UID=456_B; SEID=friend-private", 0)
 		must(err)
@@ -145,6 +145,73 @@ func deferredAuthProxy(t *testing.T, source string) (*embyProxyHandler, *deferre
 		return "", nil
 	}
 	return h, drive
+}
+
+func TestPoolDownloadRetrySurvivesPlaybackPause(t *testing.T) {
+	h, drive := deferredAuthProxy(t, "assigned")
+	drive.failNext = true
+	drive.cancel = func() {
+		drive.cancel = nil
+		owner := fmt.Sprintf("%x", sha256.Sum256([]byte("server\x00"+proxyPlaybackTestUser)))
+		if _, err := h.cache.Members.SetMemberProxyPlayback(context.Background(), owner, false, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	w := proxyPlaybackCall(h, "/Items/movie/Download?MediaSourceId=src&api_key=token", "player")
+	if w.Code != 302 || drive.checks != 2 || len(drive.attempts) != 2 || drive.attempts[0] == drive.attempts[1] || drive.sourceReads != 0 {
+		t.Fatal("暂停播放误拦下载重试", w.Code, w.Body.String(), drive.checks, drive.attempts)
+	}
+}
+
+func TestPoolRejectsSourceChangeDuringFirstEmbyQuery(t *testing.T) {
+	h, drive := deferredAuthProxy(t, "assigned")
+	transport := h.http.Transport
+	defer func() { h.http.Transport = transport }()
+	checks := -1
+	h.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if checks < 0 {
+			owner := fmt.Sprintf("%x", sha256.Sum256([]byte("server\x00"+proxyPlaybackTestUser)))
+			if err := h.cache.Members.SetSource(r.Context(), owner, "primary", ""); err != nil {
+				t.Fatal(err)
+			}
+			checks = drive.checks
+		}
+		return transport.RoundTrip(r)
+	})
+	w := proxyPlaybackCall(h, "/cinema115/play?ItemId=movie&MediaSourceId=src&api_key=token", "player")
+	if w.Code != 403 || checks != drive.checks || len(drive.attempts) != 0 || drive.sourceReads != 0 || w.Header().Get("Location") != "" {
+		t.Fatal("首轮查询期间切换来源仍尝试网盘访问", w.Code, checks, drive.checks, drive.attempts)
+	}
+}
+
+func TestPoolRetryRejectsSourceChanges(t *testing.T) {
+	for _, change := range []string{"primary", "credentials"} {
+		t.Run(change, func(t *testing.T) {
+			h, drive := deferredAuthProxy(t, "assigned")
+			drive.targetErr, drive.checkErr = p115.ErrShareNotReadable, p115.ErrShareLoginRequired
+			checks := 0
+			drive.cancel = func() {
+				drive.cancel = nil
+				if change == "primary" {
+					owner := fmt.Sprintf("%x", sha256.Sum256([]byte("server\x00"+proxyPlaybackTestUser)))
+					if err := h.cache.Members.SetSource(context.Background(), owner, "primary", ""); err != nil {
+						t.Error(err)
+					}
+				} else {
+					a, _ := h.accounts.Get(h.accounts.PrimaryID())
+					cookie := "UID=123_A; SEID=changed"
+					if err := h.accounts.Update(a.ID, a.Revision, a.Name, &cookie); err != nil {
+						t.Error(err)
+					}
+				}
+				checks = drive.checks
+			}
+			w := proxyPlaybackCall(h, "/cinema115/play?ItemId=movie&MediaSourceId=src&PlaySessionId=session&api_key=token", "player")
+			if w.Code != 403 || w.Header().Get("Location") != "" || checks == 0 || drive.checks != checks || len(drive.attempts) != 1 || drive.sourceReads != 0 {
+				t.Fatal("来源变化后仍尝试网盘访问", w.Code, w.Body.String(), checks, drive.checks, drive.attempts)
+			}
+		})
+	}
 }
 
 func TestDeferredDriveAuthorizationFailure(t *testing.T) {

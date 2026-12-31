@@ -61,12 +61,16 @@ type shareResponse struct {
 	ErrorMsg json.RawMessage `json:"error_msg"`
 }
 
+func (response shareResponse) messages() []string {
+	return []string{responseMessage(response.Error), responseMessage(response.Message), responseMessage(response.Msg), responseMessage(response.ErrorMsg)}
+}
+
 func (response shareResponse) underReview() bool {
 	if snapshotUnderReview(response.Data) {
 		return true
 	}
-	for _, value := range []json.RawMessage{response.Error, response.Message, response.Msg, response.ErrorMsg} {
-		if reviewMessage(responseMessage(value)) {
+	for _, message := range response.messages() {
+		if reviewMessage(message) {
 			return true
 		}
 	}
@@ -114,8 +118,8 @@ func (response shareResponse) ownedBy(cookie string) bool {
 }
 
 func (response shareResponse) message() string {
-	for _, value := range []json.RawMessage{response.Error, response.Message, response.Msg, response.ErrorMsg} {
-		if message := responseMessage(value); message != "" {
+	for _, message := range response.messages() {
+		if message != "" {
 			return message
 		}
 	}

@@ -234,6 +234,16 @@ func (s *Store) RelayResourceAttention(ctx context.Context, key, except string) 
 	return s.listRelay(ctx, `WHERE resource_key=? AND id!=? AND status='attention' ORDER BY rowid`, key, except)
 }
 
+// 预检在同一 UID 和哈希锁内确认已无记录，旧目录不能再按哈希删除新任务。
+func (s *Store) ReleaseMissingRelayTask(ctx context.Context, uid, hash string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE ed2k_relay_jobs
+		SET attempt_json=json_set(attempt_json,'$.taskRemoved',json('true')),revision=revision+1
+		WHERE ed2k_hash=? AND status IN ('completed','failed','cancelled')
+		AND temp_dir_group_id IN (SELECT id FROM ed2k_relay_dirs WHERE uid=? AND state!='closed')
+		AND json_extract(attempt_json,'$.executorUid')=? AND NOT coalesce(json_extract(attempt_json,'$.taskRemoved'),0)`, hash, uid, uid)
+	return err
+}
+
 // 同时检查历史单任务目录、清理队列以及共享目录，不能只查同一个哈希。
 func (s *Store) RelayDirectoryJobs(ctx context.Context, uid, cid string) ([]model.ED2KRelayJob, error) {
 	return s.listRelay(ctx, `WHERE (json_extract(attempt_json,'$.executorUid')=? AND json_extract(attempt_json,'$.tempDirCid')=?)

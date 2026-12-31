@@ -19,7 +19,8 @@ var ErrAccountChanged = errors.New("账号配置已发生变化，请刷新后�
 var ErrAccountInput = errors.New("账号配置无效")
 
 type P115Account struct {
-	RecycleClean P115RecycleClean `json:"recycleClean,omitempty"`
+	RecycleClean       P115RecycleClean `json:"recycleClean,omitempty"`
+	CredentialRevision uint64           `json:"credentialRevision,omitempty"`
 	// 清除凭据或更换身份时推进，防止重新登录同一 UID 后恢复旧中转授权。
 	RelayEpoch        uint64            `json:"relayEpoch,omitempty"`
 	Summary           model.P115Summary `json:"summary"`
@@ -34,6 +35,23 @@ type P115Account struct {
 	Cookie            string            `json:"cookie"`
 	Revision          uint64            `json:"revision"`
 }
+
+// 旧配置沿用原版本。管理编辑始终推进版本，改名时保留运行中任务绑定的凭据版本。
+func (a P115Account) credentialRevision() uint64 {
+	if a.CredentialRevision != 0 {
+		return a.CredentialRevision
+	}
+	return a.Revision
+}
+
+func (a *P115Account) advanceRevision(credentialsChanged bool) {
+	a.CredentialRevision = a.credentialRevision()
+	a.Revision++
+	if credentialsChanged {
+		a.CredentialRevision = a.Revision
+	}
+}
+
 type P115AccountView struct {
 	RecycleClean      *P115RecycleCleanView `json:"recycleClean,omitempty"`
 	Summary           model.P115Summary     `json:"summary"`
@@ -271,8 +289,8 @@ func (s *P115Accounts) updateWithSummary(id string, revision uint64, name string
 		if a.Revision != revision {
 			return ErrAccountChanged
 		}
+		a.advanceRevision(cookie != nil && *cookie != a.Cookie)
 		a.Name = name
-		a.Revision++
 		if cookie != nil {
 			previous := a.Summary
 			a.Summary = model.P115Summary{}
@@ -348,8 +366,8 @@ func (s *P115Accounts) UpdatePlaybackDirectory(id string, revision uint64, cid s
 		if cid != "" && a.Cookie == "" {
 			return fmt.Errorf("%w：请先登录该账号", ErrAccountInput)
 		}
+		a.advanceRevision(a.PlaybackParentCID != cid)
 		a.PlaybackParentCID = cid
-		a.Revision++
 		value.Accounts[i] = a
 		return s.commit(value)
 	}

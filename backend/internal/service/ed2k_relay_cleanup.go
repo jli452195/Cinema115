@@ -269,7 +269,7 @@ func (s *ED2KRelayService) sharedDirExecutor(d model.ED2KRelayDir) (P115Account,
 	v, err := s.members.accounts.Get(d.AccountID)
 	primary, _ := s.members.accounts.Get(s.members.accounts.PrimaryID())
 	return v, err == nil && relayAdmin(v) && v.UID != primary.UID && v.UID != "" &&
-		v.UID == d.UID && v.Revision == d.Revision && p115.CookieUserID(v.Cookie) == v.UID &&
+		v.UID == d.UID && v.credentialRevision() == d.Revision && p115.CookieUserID(v.Cookie) == v.UID &&
 		ed2kCredentialScope(v) == d.CredentialScope && validShortRelayDirName(d.DirName)
 }
 
@@ -384,7 +384,7 @@ func (s *ED2KRelayService) cleanupEarlyEntries(ctx context.Context, d model.ED2K
 		entries[f.ID] = f
 	}
 	var selected []*model.ED2KRelayJob
-	var ids, hashes []string
+	var ids []string
 	for i := range jobs {
 		j := &jobs[i]
 		a := j.Attempt
@@ -405,40 +405,14 @@ func (s *ED2KRelayService) cleanupEarlyEntries(ctx context.Context, d model.ED2K
 		if id != "" && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
-		if !a.TaskRemoved && !slices.Contains(hashes, j.ED2KHash) {
-			hashes = append(hashes, j.ED2KHash)
-		}
 		selected = append(selected, j)
 	}
 	if len(selected) == 0 {
 		return nil
 	}
 	defer s.invalidateSharedDirCache(d.UID, d.DirCID)
-	if len(hashes) > 0 {
-		const taskDeleteChunkSize = 40
-		for start := 0; start < len(hashes); start += taskDeleteChunkSize {
-			if _, ok := s.sharedDirExecutor(d); !ok {
-				return nil
-			}
-			chunk := hashes[start:min(start+taskDeleteChunkSize, len(hashes))]
-			if err := s.deleteTasksBatch(ctx, account.Cookie, chunk); err != nil {
-				return nil
-			}
-			s.invalidateTaskCache(d.UID)
-			// 按已成功分包保存任务已移除检查点，后续分包或删文件失败时不重删前序哈希。
-			var updated []*model.ED2KRelayJob
-			for _, j := range selected {
-				if !j.Attempt.TaskRemoved && slices.Contains(chunk, j.ED2KHash) {
-					j.Attempt.TaskRemoved = true
-					updated = append(updated, j)
-				}
-			}
-			if len(updated) > 0 {
-				if err := s.saveRelayBatch(ctx, updated); err != nil {
-					return err
-				}
-			}
-		}
+	if ok, err := s.removeSharedTasks(ctx, d, selected); !ok {
+		return err
 	}
 	if len(ids) > 0 {
 		batch, canBatch := s.drive.(relayBatchDeleteDrive)
@@ -463,6 +437,71 @@ func (s *ED2KRelayService) cleanupEarlyEntries(ctx context.Context, d model.ED2K
 		j.CleanupState, j.CleanupMessage, j.CleanupNextAt = "done", "临时文件已提前清理", 0
 	}
 	return s.saveRelayBatch(ctx, selected)
+}
+
+// 每次上游删除成功后立即记录对应哈希，后续失败重试不再触碰已释放的任务。
+func (s *ED2KRelayService) removeSharedTasks(ctx context.Context, d model.ED2KRelayDir, jobs []*model.ED2KRelayJob) (bool, error) {
+	var resources []p115.CloudResource
+	for _, j := range jobs {
+		if !j.Attempt.TaskRemoved {
+			resources = append(resources, p115.CloudResource{Protocol: "ed2k", Hash: j.ED2KHash})
+		}
+	}
+	if len(resources) == 0 {
+		return true, nil
+	}
+	release, err := s.coordinator.acquireResources(ctx, d.UID, resources)
+	if err != nil {
+		return false, nil
+	}
+	defer release()
+	// 规划后可能已有新任务预检并释放旧记录，锁内重读本地清理权。
+	current, err := s.store.ListED2KRelayJobsByDirGroup(ctx, d.ID)
+	if err != nil {
+		return false, err
+	}
+	revisions := make(map[string]int64, len(current))
+	for _, j := range current {
+		revisions[j.ID] = j.Revision
+	}
+	var hashes []string
+	for _, j := range jobs {
+		if revisions[j.ID] != j.Revision {
+			return false, nil
+		}
+		if !j.Attempt.TaskRemoved && !slices.Contains(hashes, j.ED2KHash) {
+			hashes = append(hashes, j.ED2KHash)
+		}
+	}
+	limit := 40
+	if _, ok := s.cloud.(relayBatchCloud); !ok {
+		limit = 1
+	}
+	for len(hashes) > 0 {
+		n := min(len(hashes), limit)
+		chunk := hashes[:n]
+		hashes = hashes[n:]
+		account, ok := s.sharedDirExecutor(d)
+		if !ok {
+			return false, nil
+		}
+		err := s.deleteTasksBatch(ctx, account.Cookie, chunk)
+		s.invalidateTaskCache(d.UID)
+		if err != nil {
+			return false, nil
+		}
+		updated := make([]*model.ED2KRelayJob, 0, len(chunk))
+		for _, j := range jobs {
+			if !j.Attempt.TaskRemoved && slices.Contains(chunk, j.ED2KHash) {
+				j.Attempt.TaskRemoved = true
+				updated = append(updated, j)
+			}
+		}
+		if err := s.saveRelayBatch(ctx, updated); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (s *ED2KRelayService) cleanupAbandonedEntry(ctx context.Context, d model.ED2KRelayDir, j *model.ED2KRelayJob) (bool, error) {
@@ -636,10 +675,10 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 	expectedIDs := make(map[string]model.ED2KRelayJob, len(jobs))
 	expectedResultDirs := make(map[string]model.ED2KRelayJob)
 	expectedNames := make(map[string]int64, len(jobs)*2)
-	hashesToDelete := make([]string, 0, len(jobs))
-	seenHash := make(map[string]struct{}, len(jobs))
+	submitted := make([]*model.ED2KRelayJob, 0, len(jobs))
 
-	for _, j := range jobs {
+	for i := range jobs {
+		j := jobs[i]
 		// 放弃项独立精查过离线记录，历史取消记录不能据此认领未知文件。
 		if j.Attempt.AbandonCleanup {
 			continue
@@ -661,9 +700,8 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 			if j.Attempt.TempFileID == "" {
 				addRelayFileNames(expectedNames, j)
 			}
-			if _, ok := seenHash[j.ED2KHash]; !ok && !j.Attempt.TaskRemoved {
-				seenHash[j.ED2KHash] = struct{}{}
-				hashesToDelete = append(hashesToDelete, j.ED2KHash)
+			if !j.Attempt.TaskRemoved {
+				submitted = append(submitted, &jobs[i])
 			}
 		}
 	}
@@ -695,14 +733,12 @@ func (s *ED2KRelayService) cleanupSharedDir(parent context.Context, d *model.ED2
 		return markAttention("临时目录存在未知文件，未自动删除")
 	}
 
-	if !d.TasksRemoved && len(hashesToDelete) > 0 {
-		if _, ok := s.sharedDirExecutor(*d); !ok {
-			return markAttention("删除任务前小号凭据已变化")
-		}
-		if err := s.deleteTasksBatch(ctx, account.Cookie, hashesToDelete); err != nil {
+	if !d.TasksRemoved && len(submitted) > 0 {
+		if ok, err := s.removeSharedTasks(ctx, *d, submitted); err != nil {
+			return err
+		} else if !ok {
 			return markAttention("批量删除小号离线任务记录未确认，将重试")
 		}
-		s.invalidateTaskCache(d.UID)
 		d.TasksRemoved = true
 		if err := s.saveRelayDir(parent, d); err != nil {
 			return err

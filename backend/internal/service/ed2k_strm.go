@@ -114,7 +114,7 @@ func ed2kResourceKey(hash string, size int64) string {
 	return strings.ToLower(hash) + ":" + strconv.FormatInt(size, 10)
 }
 func ed2kCredentialScope(a P115Account) string {
-	return DirectLinkKey("ed2k-strm", a.ID, a.UID, strconv.FormatUint(a.Revision, 10), a.Cookie)
+	return DirectLinkKey("ed2k-strm", a.ID, a.UID, strconv.FormatUint(a.credentialRevision(), 10), a.Cookie)
 }
 
 func parseED2KImport(raw string) (strm.ED2K, error) {
@@ -548,7 +548,7 @@ func (s *ED2KSTRMService) advance(ctx context.Context, v *model.ED2KSTRMResource
 		return s.saveCacheProblem(ctx, *v, ed2kStepFailure("核验缓存", errED2KNoMaterial))
 	}
 	if v.SHA1 != "" {
-		file, err := s.findCurrent(ctx, *v, a)
+		file, _, err := s.findCurrent(ctx, *v, a)
 		if err != nil {
 			if errors.Is(err, ErrGenerationInput) {
 				v.Status = "blocked"
@@ -684,27 +684,27 @@ func ed2kLink(v model.ED2KSTRMResource) string {
 	return "ed2k://|file|" + url.PathEscape(v.Name) + "|" + strconv.FormatInt(v.Size, 10) + "|" + v.Hash + "|/"
 }
 
-func (s *ED2KSTRMService) findCurrent(ctx context.Context, v model.ED2KSTRMResource, a P115Account) (*p115.DrivePlaybackFile, error) {
+func (s *ED2KSTRMService) findCurrent(ctx context.Context, v model.ED2KSTRMResource, a P115Account) (*p115.DrivePlaybackFile, *p115.DownloadInfo, error) {
 	if v.FileID != "" && v.PickCode != "" {
 		info, err := s.Client.PickCodeInstantInfoForFile(ctx, p115.DrivePlaybackFile{ID: v.FileID, PickCode: v.PickCode, SHA1: v.SHA1, Size: v.Size, Name: v.Name}, a.Cookie)
 		if err == nil {
 			if info.FileID != v.FileID || info.Size != v.Size || !strings.EqualFold(info.SHA1, v.SHA1) {
-				return nil, generationInputError("缓存身份与首次记录冲突")
+				return nil, nil, generationInputError("缓存身份与首次记录冲突")
 			}
-			return &p115.DrivePlaybackFile{ID: v.FileID, PickCode: v.PickCode, SHA1: info.SHA1, Size: info.Size, Name: info.Name, CID: v.CacheCID}, nil
+			return &p115.DrivePlaybackFile{ID: v.FileID, PickCode: v.PickCode, SHA1: info.SHA1, Size: info.Size, Name: info.Name, CID: v.CacheCID}, info, nil
 		}
 		if !errors.Is(err, p115.ErrDriveFileMissing) {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	f, err := s.Client.FindPlaybackFileBySHA1Quick(ctx, v.SHA1, a.Cookie)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if f != nil && (f.Size != v.Size || !strings.EqualFold(f.SHA1, v.SHA1)) {
-		return nil, generationInputError("查询文件与首次内容身份冲突")
+		return nil, nil, generationInputError("查询文件与首次内容身份冲突")
 	}
-	return f, nil
+	return f, nil, nil
 }
 
 func (s *ED2KSTRMService) ready(ctx context.Context, v *model.ED2KSTRMResource, a P115Account, f p115.DrivePlaybackFile) error {

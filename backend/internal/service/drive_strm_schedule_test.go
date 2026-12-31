@@ -214,11 +214,18 @@ func TestDriveSTRMDueReconciliationWinsOverQueuedEvents(t *testing.T) {
 	if err := s.NotifyDirectories(context.Background(), value.AccountID, []string{"200"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := driveSTRMTestAttempt(t, s); err != nil {
-		t.Fatal(err)
+	client.files["200"][0] = driveSTRMTestVideo("8", "E01.mkv")
+	client.files["200"][0].PickCode = "ecjq9ichcb40lzlvz"
+	client.onStart = func() {
+		if err := s.NotifyDirectories(context.Background(), value.AccountID, []string{"100"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stats, err := driveSTRMTestAttempt(t, s); err != nil || stats.Written != 1 {
+		t.Fatal("本轮未处理启动前的同路径替换", stats, err)
 	}
 	saved, _ := db.GetDriveSTRM(context.Background(), value.ID)
-	if saved.Mode != "tree" || len(client.exportCalls) == 0 {
+	if saved.Mode != "tree" || len(client.exportCalls) == 0 || !saved.Queued || len(saved.PendingDirectories) != 1 || saved.PendingDirectories[0] != "100" {
 		t.Fatalf("queued event starved due tree: %+v", saved)
 	}
 	saved.Schedule.FullScanEnabled = true
@@ -269,11 +276,14 @@ func TestDriveSTRMUnsupportedTreeRecordsCompletedFullFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	driveSTRMTreeDue(t, db, value.ID)
+	if err := s.NotifyDirectories(context.Background(), value.AccountID, []string{value.SourceCID}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := driveSTRMTestAttempt(t, s); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ := db.GetDriveSTRM(context.Background(), value.ID)
-	if saved.Mode != "full" || time.Since(saved.LastFullScanAt) > time.Minute {
+	if saved.Queued || len(saved.PendingDirectories) != 0 || saved.Mode != "full" || time.Since(saved.LastFullScanAt) > time.Minute {
 		t.Fatalf("fallback wasn't checkpointed: %+v", saved)
 	}
 }

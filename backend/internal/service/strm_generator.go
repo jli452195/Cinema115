@@ -430,7 +430,7 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 	var walk func(string, string, int) error
 	walk = func(folderID, parent string, depth int) error {
 		if depth > 20 {
-			return fmt.Errorf("分享目录层级超过 20 层，请缩小生成范围")
+			return shareRangeError("分享目录层级超过 20 层，请缩小生成范围")
 		}
 		if visited[folderID] {
 			return fmt.Errorf("分享中出现重复目录，已停止生成，请重试")
@@ -445,7 +445,7 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 			}
 			pages++
 			if pages > maxPages {
-				return fmt.Errorf("分享扫描超过 %d 页，请缩小生成范围", maxPages)
+				return fmt.Errorf("%w：分享扫描超过 %d 页，请缩小生成范围", errShareRange, maxPages)
 			}
 			var page *p115.SharePage
 			var err error
@@ -477,7 +477,7 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 				}
 				entries++
 				if entries > maxEntries {
-					return fmt.Errorf("分享超过 %d 个条目，请缩小生成范围", maxEntries)
+					return fmt.Errorf("%w：分享超过 %d 个条目，请缩小生成范围", errShareRange, maxEntries)
 				}
 				key := strconv.FormatBool(file.Directory) + ":" + file.ID
 				if file.ID == "" || seen[key] {
@@ -546,7 +546,7 @@ func (g *STRMGenerator) Generate(ctx context.Context, input GenerateInput) (outp
 					continue
 				}
 				if result.FileCount >= maxVideos {
-					return fmt.Errorf("单次生成最多支持 %d 个视频，请缩小范围", maxVideos)
+					return fmt.Errorf("%w：单次生成最多支持 %d 个视频，请缩小范围", errShareRange, maxVideos)
 				}
 				relativeURL, err := strm.SharePath(strm.Share{Code: share.Code, SHA1: file.SHA1, Password: share.Password, FileID: file.ID})
 				if err != nil {

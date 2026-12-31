@@ -101,10 +101,11 @@ func (s *ShareTasks) executePreparedBatch(ctx context.Context, tasks []*model.Sh
 				out.Err = errors.New("合并转存未返回本来源结果")
 			}
 		}
-		requests[i].Merged, requests[i].OwnShareCID = true, out.RetryCID
+		requests[i].Merged = out.merged || len(out.RetryRootIDs) > 0 || out.RetryCID != "" && out.RetryCID != "0"
+		requests[i].OwnShareCID = out.RetryCID
 		requests[i].OwnRootIDs = out.RetryRootIDs
-		if out.Result != nil && out.Result.ReshareURL != "" {
-			tasks[i].Note = "本来源已纳入 TG 合并分享，和同批正常来源共用一个长期分享链接。"
+		if requests[i].Merged && out.Result != nil && out.Result.ReshareURL != "" {
+			tasks[i].Note = "本来源已纳入合并分享，和同批正常来源共用一个长期分享链接。"
 			if !out.Result.Cleaned {
 				tasks[i].Note += "共同临时目录尚未清理，请核对转存任务记录。"
 			}

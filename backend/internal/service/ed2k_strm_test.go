@@ -518,6 +518,21 @@ func (f *ed2kSTRMFixture) knownResource(t *testing.T) model.ED2KSTRMResource {
 	return v
 }
 
+func TestED2KSTRMResolveKnownSourceOnce(t *testing.T) {
+	f := newED2KSTRMFixture(t)
+	v := f.knownResource(t)
+	v.FileID, v.PickCode = "123", "abc12345"
+	if err := f.service.save(context.Background(), v); err != nil {
+		t.Fatal(err)
+	}
+	info := &p115.DownloadInfo{FileID: v.FileID, Size: v.Size, SHA1: v.SHA1}
+	f.client.info = func(string, string) (*p115.DownloadInfo, error) { return info, nil }
+	got, err := f.service.ResolveSource(context.Background(), strm.ED2K{Hash: v.Hash, Name: v.Name, Size: v.Size, SHA1: v.SHA1}, false)
+	if err != nil || got != info || !slices.Equal(f.client.calls, []string{"info"}) {
+		t.Fatal("已知文件应复用本次核验结果", f.client.calls, err)
+	}
+}
+
 func (f *ed2kSTRMFixture) restart(t *testing.T) {
 	t.Helper()
 	root, downloads := f.service.Root, f.service.Downloads

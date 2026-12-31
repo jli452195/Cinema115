@@ -6,8 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"path"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,10 +93,7 @@ func (w *ShareWorkflow) Generate(ctx context.Context, input GenerateInput) (resu
 		return w.Client.ListForTransfer(ctx, share, cid, offset, cookie)
 	}))
 	if err != nil {
-		if errors.Is(err, p115.ErrShareUnderReview) {
-			err = errors.Join(err, errSourceShareReview)
-		}
-		return nil, err
+		return nil, sourceReadError(err)
 	}
 	first, own, err := w.inspectSource(ctx, share, input.CID, cookie)
 	if err != nil {
@@ -114,29 +112,39 @@ func (w *ShareWorkflow) Generate(ctx context.Context, input GenerateInput) (resu
 	ctx, cancel := context.WithTimeout(ctx, ShareGenerationTimeout)
 	defer cancel()
 	reportGeneration(ctx, "scanning", "正在读取原分享的完整目录")
-	source, roots, sourceFiles, err := w.scanDirectory(context.WithValue(ctx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, "正在核对原分享目录及转存审核状态", w.sourcePages(share, input.CID, cookie, first))
+	_, roots, sourceFiles, err := w.scanDirectory(context.WithValue(ctx, reshareScanPhaseKey{}, "source:"+share.Code), input.CID, "正在核对原分享目录及转存审核状态", w.sourcePages(share, input.CID, cookie, first))
 	if err != nil {
-		if errors.Is(err, p115.ErrShareUnderReview) {
-			err = errors.Join(err, errSourceShareReview)
-		}
-		return nil, fmt.Errorf("读取原分享: %w", err)
+		return nil, sourceReadError(err)
 	}
 	if len(roots) == 0 || len(roots) > 1000 {
-		return nil, generationInputError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
+		return nil, shareRangeError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
 	}
-	return w.resharePrepared(ctx, settings, input, cookie, sharePassword, source, sourceFiles, nil,
+	return w.reshareSingle(ctx, settings, preparedShare{input: input, share: share, roots: roots, files: sourceFiles}, cookie, sharePassword)
+}
+
+func (w *ShareWorkflow) reshareSingle(ctx context.Context, settings AutomationSettings, item preparedShare, cookie, password string) (*GenerationResult, error) {
+	input := item.input
+	return w.resharePrepared(ctx, settings, input, cookie, password, item.files, nil,
 		func(ctx context.Context, cid string) error {
-			return w.receiveRoots(ctx, share, roots, cid, cookie)
+			return w.receiveRoots(ctx, item.share, item.roots, cid, cookie)
 		}, func(ctx context.Context, own *p115.ShareInfo, _ generationSnapshot) (*GenerationResult, error) {
 			input.URL, input.Password, input.CID = own.URL, own.Password, "0"
 			return w.Generator.Generate(ctx, input)
 		})
 }
 
+// 用实际停留阶段区分已验证的新分享、待清理目录和结果不明的云端写入。
+type reshareFailure struct {
+	error
+	job      model.ReshareJob
+	expected transferMediaCounts
+}
+
+func (e *reshareFailure) Unwrap() error { return e.error }
+
 // 单链接和合并批次共用媒体数量确认、长期分享、生成及清理流程。
-func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings AutomationSettings, input GenerateInput, cookie, sharePassword string, source []string, sourceFiles []p115.ShareFile, selectShare func(context.Context, []p115.ShareFile, map[string][]p115.ShareFile) ([]p115.ShareFile, []string, error), receive func(context.Context, string) error, generate func(context.Context, *p115.ShareInfo, generationSnapshot) (*GenerationResult, error)) (result *GenerationResult, err error) {
-	// Both single-link and batch transfers always stage under this account's
-	// root, including calls carrying a previously captured settings snapshot.
+func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings AutomationSettings, input GenerateInput, cookie, sharePassword string, sourceFiles []p115.ShareFile, selectShare func(context.Context, []p115.ShareFile, map[string][]p115.ShareFile) ([]p115.ShareFile, error), receive func(context.Context, string) error, generate func(context.Context, *p115.ShareInfo, generationSnapshot) (*GenerationResult, error)) (result *GenerationResult, err error) {
+	// 单条和合并转存都固定使用当前账号根目录，忽略旧设置中的父目录。
 	settings.ParentCID = "0"
 	var nonce [12]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -146,6 +154,7 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 		return nil, fmt.Errorf("转存任务存储未初始化")
 	}
 	job := model.ReshareJob{ID: hex.EncodeToString(nonce[:]), Status: "creating", SourceURL: input.URL, SourceCID: input.CID}
+	expectedCounts := countTransferMedia(input, sourceFiles)
 	metrics := reshareMetricsFrom(ctx)
 	if metrics != nil {
 		job.Stats = metrics.stats
@@ -185,7 +194,7 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 			}
 			result.ReshareURL = job.ShareURL
 			result.TempDirectoryID = job.DirectoryID
-			err = fmt.Errorf("%w；任务 %s，临时目录 ID %s（请查看任务记录中的清理状态）", err, job.ID, job.DirectoryID)
+			err = &reshareFailure{fmt.Errorf("%w；任务 %s，临时目录 ID %s（请查看任务记录中的清理状态）", err, job.ID, job.DirectoryID), job, expectedCounts}
 		}
 		if job.Stats != nil {
 			requests, probes, retries := 0, 0, 0
@@ -233,7 +242,6 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	if err := receive(ctx, job.DirectoryID); err != nil {
 		return nil, fmt.Errorf("转存失败，保留临时目录: %w", err)
 	}
-	expectedCounts := countTransferMedia(input, sourceFiles)
 	metrics.advance("verifying_transfer")
 	var transferred []p115.ShareFile
 	var verifiedDirectories map[string][]p115.ShareFile
@@ -264,7 +272,7 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	}
 	// 合并批次仅分享来源目录中的原始条目，临时包装目录不进入公开分享。
 	if selectShare != nil {
-		transferred, source, err = selectShare(ctx, transferred, verifiedDirectories)
+		transferred, err = selectShare(ctx, transferred, verifiedDirectories)
 		if err != nil {
 			return nil, err
 		}
@@ -294,15 +302,9 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	}
 	var verified generationSnapshot
 	verify := func(waitCtx context.Context) error {
-		_, snapshot, err := w.captureSnapshot(waitCtx, own, "0", cookie)
-		if err != nil {
-			return err
-		}
-		if err := compareTransferCounts(expectedCounts, countTransferMedia(input, snapshot.Files)); err != nil {
-			return err
-		}
-		verified = snapshot
-		return nil
+		var err error
+		verified, err = verifiedShareSnapshot(waitCtx, w.Client, own, cookie, input, expectedCounts)
+		return err
 	}
 	if err := w.untilBudget(ctx, waitBudget, verify); err != nil {
 		return nil, fmt.Errorf("等待新分享快照失败，保留临时目录: %w", err)
@@ -320,14 +322,14 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	if err != nil {
 		return result, fmt.Errorf("新分享已创建，但 STRM 生成失败，保留临时目录: %w", err)
 	}
-	if err := checkGenerationAccount(ctx); err != nil {
-		return result, err
+	if incompleteShareGeneration(result) {
+		return result, errors.New("STRM 或元数据未全部生成成功，保留临时目录")
 	}
 	// Cookie 在任务内固定，避免用户切换账号后误删另一个账号的同名目录。
 	if err := persist("deleting"); err != nil {
 		return result, err
 	}
-	if err := w.deleteReshareDirectory(ctx, job, cookie); err != nil {
+	if err := deleteShareDirectory(ctx, w.Client, job.DirectoryID, job.DirectoryName, cookie, w.PollInterval, nil); err != nil {
 		return result, fmt.Errorf("STRM 已生成，但临时目录清理失败: %w", err)
 	}
 	result.Cleaned = true
@@ -342,19 +344,31 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 }
 
 // 仅在其他目录的删除占用 115 时退避，等待预算不截断已发出的写请求。
-func (w *ShareWorkflow) deleteReshareDirectory(ctx context.Context, job model.ReshareJob, cookie string) error {
-	delay := min(w.PollInterval, 10*time.Second)
+func deleteShareDirectory(ctx context.Context, client interface {
+	DeleteDirectory(context.Context, string, string) error
+}, id, name, cookie string, delay time.Duration, verify func() (bool, error)) error {
+	delay = min(delay, 10*time.Second)
 	if delay <= 0 {
 		delay = 2 * time.Second
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if verify != nil {
+			if exists, err := verify(); err != nil || !exists {
+				return err
+			}
+		}
+		if err := checkGenerationAccount(waitCtx); err != nil {
 			return err
 		}
-		err := w.Client.DeleteDirectory(ctx, job.DirectoryID, cookie)
-		if !errors.Is(err, p115.ErrDeleteInProgress) || strings.Contains(err.Error(), "["+job.DirectoryName+"]") {
+		err := client.DeleteDirectory(ctx, id, cookie)
+		if !errors.Is(err, p115.ErrDeleteInProgress) || name == "" {
+			return err
+		}
+		_, busy, _ := strings.Cut(err.Error(), "删除[")
+		target, _, known := strings.Cut(busy, "]操作尚未执行完成")
+		if !known || target == "" || target == name {
 			return err
 		}
 		if attempt >= 10 {
@@ -363,9 +377,6 @@ func (w *ShareWorkflow) deleteReshareDirectory(ctx context.Context, job model.Re
 		reportGeneration(ctx, "deleting", fmt.Sprintf("115 上次删除仍在执行，%v 后重试回收本次目录", delay))
 		if waitErr := waitTransfer(waitCtx, delay); waitErr != nil {
 			return fmt.Errorf("等待 115 回收中止：%w，最后一次拒绝：%w", waitErr, err)
-		}
-		if checkErr := checkGenerationAccount(waitCtx); checkErr != nil {
-			return checkErr
 		}
 		delay = min(2*delay, 10*time.Second)
 	}
@@ -379,6 +390,7 @@ func (w *ShareWorkflow) untilBudget(ctx context.Context, budget time.Duration, c
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	var lastErr error
+	transientRetries := 0
 	// 保留最后一次有效校验原因，避免截止时的网络取消覆盖目录差异或重复拼接超时。
 	stopped := func() error {
 		cause := ctx.Err()
@@ -399,21 +411,32 @@ func (w *ShareWorkflow) untilBudget(ctx context.Context, budget time.Duration, c
 		if err == nil {
 			return nil
 		}
-		// 审核不是快照生成延迟，立即结束，不进入等待和后续清理。
-		if errors.Is(err, p115.ErrShareUnderReview) {
-			return err
-		}
-		if errors.Is(err, errTransferCountExceeded) {
-			return err
-		}
-		if errors.Is(err, errTransferListingInvalid) {
-			return err
-		}
 		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 			lastErr = err
 		}
 		if ctx.Err() != nil {
 			return stopped()
+		}
+		var httpErr *p115.HTTPError
+		var network net.Error
+		switch {
+		case errors.Is(err, p115.ErrShareExpired), errors.Is(err, p115.ErrShareUnderReview), errors.Is(err, ErrGenerationInput), errors.Is(err, errTransferListingInvalid), errors.Is(err, errTransferCountExceeded):
+			return err
+		case errors.As(err, &httpErr):
+			// GET 的 429 已由客户端退避重试，避免再次扫描整棵目录树。
+			if httpErr.Status != 408 && httpErr.Status < 500 {
+				return err
+			}
+			transientRetries++
+		case errors.Is(err, p115.ErrShareSnapshotPending), errors.Is(err, errTransferCountPending), errors.Is(err, errTransferDirectoryChanging), errors.Is(err, p115.ErrDriveDirectorySnapshotChanged):
+			// 目录变化及快照未就绪由本阶段的时间预算限制。
+		case errors.As(err, &network), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, p115.ErrShareThrottled):
+			transientRetries++
+		default:
+			return err
+		}
+		if transientRetries > 2 {
+			return err
 		}
 		reportGeneration(ctx, "waiting", fmt.Sprintf("等待 115 完成处理（本阶段最多 %.0f 秒）：%s", budget.Seconds(), err))
 		if waitTransfer(ctx, w.PollInterval) != nil {
@@ -447,27 +470,15 @@ func stageMessage(stage string) string {
 	}
 }
 
-func compareManifest(expected, actual []string) error {
-	if reflect.DeepEqual(expected, actual) {
-		return nil
-	}
-	counts := make(map[string]int, len(actual))
-	for _, item := range actual {
-		counts[item]++
-	}
-	for _, item := range expected {
-		if counts[item] == 0 {
-			return fmt.Errorf("目录校验未通过：原分享 %d 项，新分享 %d 项；缺失或大小不同：%s", len(expected), len(actual), item)
-		}
-		counts[item]--
-	}
-	return fmt.Errorf("目录校验未通过：原分享 %d 项，新分享 %d 项，新分享包含额外条目", len(expected), len(actual))
-}
-
 type transferMediaCounts struct {
 	Videos, Metadata int
 }
 
+var errShareRange = fmt.Errorf("%w：分享范围超出处理限制", ErrGenerationInput)
+
+func shareRangeError(message string) error { return fmt.Errorf("%w：%s", errShareRange, message) }
+
+var errTransferCountPending = errors.New("转存数量尚未完成")
 var errTransferCountExceeded = errors.New("转存文件数量超过预期")
 
 func countTransferMedia(input GenerateInput, files []p115.ShareFile) transferMediaCounts {
@@ -506,7 +517,7 @@ func compareTransferCounts(expected, actual transferMediaCounts) error {
 		return fmt.Errorf("%w：视频 %d/%d，元数据 %d/%d", errTransferCountExceeded, actual.Videos, expected.Videos, actual.Metadata, expected.Metadata)
 	}
 	if actual != expected {
-		return fmt.Errorf("转存数量尚未完成：视频 %d/%d，元数据 %d/%d", actual.Videos, expected.Videos, actual.Metadata, expected.Metadata)
+		return fmt.Errorf("%w：视频 %d/%d，元数据 %d/%d", errTransferCountPending, actual.Videos, expected.Videos, actual.Metadata, expected.Metadata)
 	}
 	return nil
 }
@@ -519,8 +530,16 @@ func fileIDs(files []p115.ShareFile) []string {
 	return ids
 }
 
-func (w *ShareWorkflow) captureSnapshot(ctx context.Context, share *p115.ShareInfo, cid, cookie string) ([]string, generationSnapshot, error) {
-	return captureShareSnapshot(ctx, w.Client, share, cid, cookie)
+func verifiedShareSnapshot(ctx context.Context, client ShareLister, share *p115.ShareInfo, cookie string, input GenerateInput, expected transferMediaCounts) (generationSnapshot, error) {
+	_, snapshot, err := captureShareSnapshot(ctx, client, share, "0", cookie)
+	if err == nil {
+		err = compareTransferCounts(expected, countTransferMedia(input, snapshot.Files))
+	}
+	return snapshot, err
+}
+
+func incompleteShareGeneration(result *GenerationResult) bool {
+	return result == nil || result.Failed != 0 || result.MetadataFailed != 0 || result.Written == 0 && result.TotalFiles() > 0
 }
 
 func captureShareSnapshot(ctx context.Context, client ShareLister, share *p115.ShareInfo, cid, cookie string) ([]string, generationSnapshot, error) {
@@ -539,7 +558,7 @@ func captureShareSnapshot(ctx context.Context, client ShareLister, share *p115.S
 		copyPage.Files = append([]p115.ShareFile(nil), page.Files...)
 		snapshot.Pages[generationSnapshotPageKey{CID: id, Offset: offset}] = &copyPage
 		return page, nil
-	})
+	}, nil)
 	if err != nil {
 		return nil, generationSnapshot{}, err
 	}
@@ -548,22 +567,11 @@ func captureShareSnapshot(ctx context.Context, client ShareLister, share *p115.S
 	return manifest, snapshot, nil
 }
 
-func (w *ShareWorkflow) snapshotFromCaptured(ctx context.Context, cid string, snapshot generationSnapshot) ([]string, []p115.ShareFile, error) {
-	manifest, roots, _, err := w.scanDirectory(ctx, cid, "正在复用已读取的分享目录", func(_ context.Context, id string, offset int) (*p115.SharePage, error) {
-		page, ok := snapshot.Pages[generationSnapshotPageKey{CID: id, Offset: offset}]
-		if !ok {
-			return nil, fmt.Errorf("已确认快照缺少目录页 %s/%d", id, offset)
-		}
-		return page, nil
-	})
-	return manifest, roots, err
-}
-
 func (w *ShareWorkflow) scanDirectory(ctx context.Context, cid, label string, list func(context.Context, string, int) (*p115.SharePage, error)) ([]string, []p115.ShareFile, []p115.ShareFile, error) {
-	return scanShareTree(ctx, cid, label, list)
+	return scanShareTree(ctx, cid, label, list, nil)
 }
 
-func scanShareTree(ctx context.Context, cid, label string, list func(context.Context, string, int) (*p115.SharePage, error)) ([]string, []p115.ShareFile, []p115.ShareFile, error) {
+func scanShareTree(ctx context.Context, cid, label string, list func(context.Context, string, int) (*p115.SharePage, error), trees shareTrees) ([]string, []p115.ShareFile, []p115.ShareFile, error) {
 	if cid == "" {
 		cid = "0"
 	}
@@ -572,10 +580,12 @@ func scanShareTree(ctx context.Context, cid, label string, list func(context.Con
 	files := make([]p115.ShareFile, 0)
 	visited := make(map[string]bool)
 	pages := 0
+	var rootID string
+	var rootLen int
 	var walk func(string, string, int) error
 	walk = func(id, prefix string, depth int) error {
 		if depth > 20 || visited[id] {
-			return fmt.Errorf("分享目录层级过深或循环")
+			return shareRangeError("分享目录层级过深或循环")
 		}
 		visited[id] = true
 		seen := make(map[string]bool)
@@ -585,7 +595,7 @@ func scanShareTree(ctx context.Context, cid, label string, list func(context.Con
 			}
 			pages++
 			if pages > 500 {
-				return fmt.Errorf("分享目录超过 500 页")
+				return shareRangeError("分享目录超过 500 页")
 			}
 			reportGeneration(ctx, "scanning", fmt.Sprintf("%s，已读取 %d 项", label, len(entries)))
 			page, err := list(ctx, id, offset)
@@ -600,17 +610,21 @@ func scanShareTree(ctx context.Context, cid, label string, list func(context.Con
 					return fmt.Errorf("分享条目 ID 异常")
 				}
 				seen[f.ID] = true
-				if depth == 0 {
-					roots = append(roots, f)
-				}
 				name := prefix + "/" + strconv.Quote(f.Name)
 				size := f.Size
 				if f.Directory {
 					size = 0
 				}
-				entries = append(entries, name+":"+strconv.FormatBool(f.Directory)+":"+strconv.FormatInt(size, 10))
+				entry := name + ":" + strconv.FormatBool(f.Directory) + ":" + strconv.FormatInt(size, 10)
+				entries = append(entries, entry)
+				if depth == 0 {
+					roots = append(roots, f)
+					rootID, rootLen = f.ID, len(name)
+				} else if trees != nil {
+					trees[rootID] = append(trees[rootID], shareTreeEntry{entry[rootLen:], f.SHA1, f.Directory})
+				}
 				if len(entries) > 20000 {
-					return fmt.Errorf("分享超过 20000 个条目")
+					return shareRangeError("分享超过 20000 个条目")
 				}
 				if f.Directory {
 					if err := walk(f.ID, name, depth+1); err != nil {
@@ -636,5 +650,8 @@ func scanShareTree(ctx context.Context, cid, label string, list func(context.Con
 		return nil, nil, nil, err
 	}
 	sort.Strings(entries)
+	for _, children := range trees {
+		sort.Slice(children, func(i, j int) bool { return children[i].path < children[j].path })
+	}
 	return entries, roots, files, nil
 }

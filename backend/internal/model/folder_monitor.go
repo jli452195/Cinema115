@@ -36,6 +36,7 @@ type FolderMonitor struct {
 	Stage                string             `json:"stage"`
 	ShareURL             string             `json:"shareURL,omitempty"`
 	SharePassword        string             `json:"sharePassword,omitempty"`
+	ConfigSubmitted      *bool              `json:"configSubmitted,omitempty"`
 	BatchIDs             []string           `json:"batchIDs,omitempty"`
 	BatchDirectoryID     string             `json:"batchDirectoryID,omitempty"`
 	BatchDirectoryName   string             `json:"batchDirectoryName,omitempty"`

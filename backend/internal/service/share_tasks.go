@@ -78,6 +78,9 @@ type shareTaskRequest struct {
 	DirectoryLogID string                `json:"directoryLogId,omitempty"`
 	DirectoryEnded bool                  `json:"directoryEnded,omitempty"`
 	RetrySafe      bool                  `json:"retrySafe,omitempty"`
+	BlockReason    string                `json:"blockReason,omitempty"`
+	ReshareCleanup *reshareCleanup       `json:"reshareCleanup,omitempty"`
+	ExpectedCounts *transferMediaCounts  `json:"expectedCounts,omitempty"`
 	Merged         bool                  `json:"merged,omitempty"`
 	OwnShareCID    string                `json:"ownShareCID,omitempty"`
 	OwnRootIDs     []string              `json:"ownRootIDs,omitempty"`
@@ -210,10 +213,36 @@ func (s *ShareTasks) save(ctx context.Context, task *model.ShareTask, req shareT
 
 func (s *ShareTasks) execute(ctx context.Context, task *model.ShareTask, req shareTaskRequest) (*GenerationResult, error) {
 	started := time.Now()
+	if req.Input.Mode == "reshare" && task.ShareURL == "" {
+		req.Merged = false
+	}
 	ctx = context.WithValue(ctx, automationContextKey{}, req.Settings)
 	ctx = s.withAccountCheck(ctx, req.Settings.AccountID)
 	if err := checkGenerationAccount(ctx); err != nil {
 		return s.finish(ctx, task, req, nil, err, time.Since(started))
+	}
+	if req.ReshareCleanup != nil {
+		err := s.cleanupReshare(ctx, task, req)
+		if err != nil {
+			return s.finish(ctx, task, req, nil, err, time.Since(started))
+		}
+		task.Note = "STRM 已生成，临时目录已回收。"
+		result := &GenerationResult{Written: task.Written, FileCount: task.Total, ReshareURL: task.ShareURL, TempDirectoryID: req.ReshareCleanup.TempDirectoryID, Cleaned: true}
+		return s.finish(ctx, task, req, result, nil, time.Since(started))
+	}
+	if req.ExpectedCounts != nil {
+		share, err := p115.ParseShareURL(req.Input.URL)
+		if err != nil || s.OwnClient == nil || req.Input.Mode != "direct" || task.ShareURL != req.Input.URL {
+			return s.finish(ctx, task, req, nil, generationInputError("无法核实原任务的新分享快照"), time.Since(started))
+		}
+		snapshot, err := verifiedShareSnapshot(ctx, s.OwnClient, share, generationCookie(ctx, s.Cookie), req.Input, *req.ExpectedCounts)
+		if err != nil {
+			if errors.Is(err, errTransferCountPending) {
+				err = errors.Join(p115.ErrShareSnapshotPending, err)
+			}
+			return s.finish(ctx, task, req, nil, err, time.Since(started))
+		}
+		ctx = context.WithValue(ctx, generationSnapshotKey{}, snapshot)
 	}
 	if len(req.OwnRootIDs) > 0 {
 		ctx = context.WithValue(ctx, generationRootIDsKey{}, req.OwnRootIDs)
@@ -240,7 +269,9 @@ func (s *ShareTasks) execute(ctx context.Context, task *model.ShareTask, req sha
 		ctx = context.WithValue(ctx, generationLogKey{}, generationLogger{store: s.Logs, task: req.DirectoryLogID, source: "目录分享", redact: func(message string) string { return monitorLogDetail(message, cookie) }})
 	}
 	result, err := s.Generator.Generate(WithGenerationSource(ctx, task.Source), req.Input)
-	if (req.DirectoryLogID != "" || req.Download != nil) && err == nil && (result == nil || result.Written == 0 || result.Failed != 0 || result.MetadataFailed != 0) {
+	managed := req.DirectoryLogID != "" || req.Download != nil
+	reusing := task.ShareURL != "" && req.Input.Mode == "direct" && req.Input.URL == task.ShareURL
+	if err == nil && (managed || reusing) && (incompleteShareGeneration(result) || managed && result.Written == 0) {
 		err = errors.New("STRM 或元数据未全部生成成功，重试会复用当前分享")
 	}
 	if req.Download != nil && err == nil {
@@ -258,7 +289,7 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 	if req.DirectoryLogID != "" && errors.Is(err, ErrNoMedia) {
 		err = fmt.Errorf("%w；当前重试沿用任务设置：视频后缀=%s，最小=%d MB，递归=%t。如需调整设置，可使用当前分享链接重新生成", err, req.Input.VideoExtensions, req.Input.MinSizeMB, req.Input.Recursive)
 	}
-	if result != nil && result.Mode == "direct" {
+	if result != nil && result.Mode == "direct" && result.ReshareURL == "" && task.ShareURL == "" {
 		task.Mode, req.Input.Mode, req.Merged = "direct", "direct", false
 	}
 	task.Elapsed += elapsed.Seconds()
@@ -272,24 +303,12 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 	task.Status, task.Error = "success", ""
 	req.RetrySafe = false
 	if err != nil {
-		req.RetrySafe = req.Input.Mode == "direct" || errors.Is(err, errSourceShareReview)
 		task.Status, task.Error = "failed", generationErrorDetail(err, req.Input)
+		req.planRetry(task, result, err)
 		creationUncertain := req.Download != nil && req.Download.Attempted && req.Input.URL == ""
-		if !creationUncertain && (errors.Is(err, p115.ErrShareUnderReview) || ((req.DirectoryLogID != "" || req.Download != nil) && errors.Is(err, p115.ErrShareSnapshotPending))) {
+		if !creationUncertain && req.ReshareCleanup == nil && req.BlockReason == "" && (errors.Is(err, p115.ErrShareUnderReview) || errors.Is(err, p115.ErrShareSnapshotPending)) {
 			task.Status = "review"
-			// 只有只读生成或明确尚未转存的原分享可按原请求重试。
-			safe := task.Mode == "direct" || req.Input.Mode == "direct" || errors.Is(err, errSourceShareReview)
-			if result != nil && result.ReshareURL != "" && (!req.Merged || req.OwnShareCID != "" || len(req.OwnRootIDs) > 0) {
-				// 新分享已经存在时复用该链接，不再转存或创建分享，也不自动删除临时目录。
-				req.Input.URL, req.Input.Password, req.Input.CID, req.Input.Mode = result.ReshareURL, "", "0", "direct"
-				req.Input.SharePath = ""
-				if req.OwnShareCID != "" {
-					req.Input.CID = req.OwnShareCID
-				}
-				task.Note = "复用已创建的新分享重试；临时目录保留，请在转存任务记录中核对后处理。"
-				safe = true
-			}
-			if safe && req.Settings.ReviewRetryEnabled && s.Settings.Value().ReviewRetryEnabled && task.Retries < task.MaxRetries {
+			if req.RetrySafe && req.Settings.ReviewRetryEnabled && s.Settings.Value().ReviewRetryEnabled && task.Retries < task.MaxRetries {
 				delay := shareReviewRetryDelay(task.Retries, task.RetryMinutes)
 				next := time.Now().UTC().Add(delay)
 				task.Status, task.NextRetryAt = "waiting_review", &next
@@ -299,7 +318,6 @@ func (s *ShareTasks) finish(ctx context.Context, task *model.ShareTask, req shar
 				err = fmt.Errorf("%w；审核重试次数已用尽", err)
 				task.Error += "；审核重试次数已用尽"
 			}
-			req.RetrySafe = safe
 		}
 	}
 	// 请求取消后也保存最终状态，写入失败不会继续下一次云端操作。

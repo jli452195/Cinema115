@@ -227,9 +227,6 @@ func (s *PlaybackCache) resolveFastInstant(ctx context.Context, fast fastPlaybac
 			break
 		}
 	}
-	// Only fresh material without ranges/copies arms this hook. Speculate on
-	// the read-only source URL while searching the destination; never upload
-	// until the search and all destination preflight checks have succeeded.
 	if err := s.waitPlaybackSearch(ctx, key, targetScope); err != nil {
 		return "", err
 	}
@@ -237,8 +234,6 @@ func (s *PlaybackCache) resolveFastInstant(ctx context.Context, fast fastPlaybac
 	if err := s.waitPlaybackSearch(ctx, quickKey, targetScope); err != nil {
 		return "", err
 	}
-	stopPrefetch := info.StartRangeSourcePrefetch(ctx)
-	defer stopPrefetch()
 	next("目标账号 SHA1 查找")
 	var f *p115.DrivePlaybackFile
 	if len(recovery.failed) > 0 || len(recovery.missing) > 0 {
@@ -381,19 +376,15 @@ func (s *PlaybackCache) resolveFastInstant(ctx context.Context, fast fastPlaybac
 	})
 	if err != nil || result == nil {
 		var sourcePending *PlaybackPendingError
-		if errors.As(err, &sourcePending) {
-			// 校验来源正在后台恢复，当前挑战尚未接受，不把它标成未知写入。
-			if saveErr := s.ForgetLocked(key); saveErr != nil {
-				return "", saveErr
-			}
-			return "", sourcePending
-		}
 		var preflight *p115.PlaybackPreflightError
-		if errors.As(err, &preflight) {
+		if errors.As(err, &sourcePending) || errors.Is(err, p115.ErrInstantNotSubmitted) || errors.As(err, &preflight) {
 			if saveErr := s.ForgetLocked(key); saveErr != nil {
 				return "", saveErr
 			}
-			return "", fmt.Errorf("朋友账号 %s：%w", selected.binding.AccountID, preflight)
+			if preflight != nil {
+				return "", fmt.Errorf("朋友账号 %s：%w", selected.binding.AccountID, preflight)
+			}
+			return "", err
 		}
 		reason := p115.InstantUploadFailureReason(err)
 		e.Status, e.Message = "uncertain", reason+"；下次先按 SHA1 查找，30 秒冷却结束且未命中时允许重新秒传"

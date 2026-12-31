@@ -73,7 +73,7 @@ func TestFolderMonitorConfigureFailureResumesSameShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := loadMonitor(t, svc, value.ID)
-	if failed.Stage != "configuring" || failed.BatchDirectoryID == "" || failed.ShareURL == "" || len(client.deleted) != 0 {
+	if failed.Stage != "configuring" || failed.ConfigSubmitted == nil || !*failed.ConfigSubmitted || failed.BatchDirectoryID == "" || failed.ShareURL == "" || len(client.deleted) != 0 {
 		t.Fatalf("分享设置失败破坏了批次: %+v", failed)
 	}
 	failures := svc.Logs.Snapshot("ERROR")
@@ -89,7 +89,7 @@ func TestFolderMonitorConfigureFailureResumesSameShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	completed := loadMonitor(t, svc, value.ID)
-	if completed.Stage != "completed" || completed.LogTaskID != failed.LogTaskID || completed.LogAttempt != 2 {
+	if completed.Stage != "completed" || completed.LogTaskID != failed.LogTaskID || completed.LogAttempt != 2 || client.verifies != 1 || client.configures != 1 {
 		t.Fatalf("恢复失败: %+v", completed)
 	}
 	if len(client.shareCalls) != 1 || len(client.moveCalls) != 1 || len(client.deleted) != 0 {

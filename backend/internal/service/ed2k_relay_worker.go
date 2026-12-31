@@ -266,19 +266,20 @@ func (s *ED2KRelayService) reserveRelayAccount(ctx context.Context, j *model.ED2
 	if kind == "primary" {
 		return P115Account{}, false, s.advance(ctx, j, "primary_ready", "等待主账号提交", 0)
 	}
+	j.Attempt.RelayGrant = candidates[0].relayGrant
 	return account, relayQuotaNeedsRecheck(candidates[0].ED2KRelayQuota, s.members.Pool.now()), s.save(ctx, j)
 }
 
 func setRelayExecutor(j *model.ED2KRelayJob, account P115Account, kind string) {
 	j.Attempts++
-	a := model.ED2KRelayAttempt{AttemptSeq: j.Attempts, ExecutorKind: kind, ExecutorUID: account.UID, ExecutorAccountID: account.ID, ExecutorRevision: account.Revision, ExecutorCredentialScope: ed2kCredentialScope(account), TriedUIDs: j.Attempt.TriedUIDs, ExpectedSHA1: j.Attempt.ExpectedSHA1}
+	a := model.ED2KRelayAttempt{AttemptSeq: j.Attempts, ExecutorKind: kind, ExecutorUID: account.UID, ExecutorAccountID: account.ID, ExecutorRevision: account.credentialRevision(), ExecutorCredentialScope: ed2kCredentialScope(account), TriedUIDs: j.Attempt.TriedUIDs, ExpectedSHA1: j.Attempt.ExpectedSHA1}
 	a.NoPrimaryFallback = j.Attempt.NoPrimaryFallback
 	j.Attempt = a
 }
 
 // 单条和批量在同一选号锁内按真实 UID 汇总占位、余量和冷却，并共用排序规则。
 func (s *ED2KRelayService) relayAccountChoices(ctx context.Context, j *model.ED2KRelayJob, primary P115Account, mode string) (map[string]int, []PoolAccountView, bool, bool, error) {
-	busyCount := map[string]int{}
+	busyCount, reserved := map[string]int{}, map[string]int{}
 	active, err := s.store.ListActiveRelayExclusions(ctx)
 	if err != nil {
 		return nil, nil, false, false, err
@@ -286,6 +287,9 @@ func (s *ED2KRelayService) relayAccountChoices(ctx context.Context, j *model.ED2
 	for _, v := range active {
 		if v.ID != j.ID && v.Status == "running" && v.Attempt.ExecutorUID != "" {
 			busyCount[v.Attempt.ExecutorUID]++
+			if !v.Attempt.QuotaDebited {
+				reserved[v.Attempt.ExecutorUID]++
+			}
 		}
 	}
 	var candidates []PoolAccountView
@@ -303,11 +307,13 @@ func (s *ED2KRelayService) relayAccountChoices(ctx context.Context, j *model.ED2
 			activeOnUID := busyCount[v.UID]
 			recheck := relayQuotaNeedsRecheck(v.ED2KRelayQuota, now)
 			// 余额待复核时只允许一个任务先占位，避免多条任务共用同一次复核的最后一个名额。
-			if recheck && activeOnUID > 0 {
+			if recheck && reserved[v.UID] > 0 {
 				hasBusyPool = true
 				continue
 			}
-			if !recheck && v.ED2KRelayQuota.Surplus <= int64(activeOnUID) {
+			// 已受理的任务仍占并发，只有未确认扣款的任务需要预留额度。
+			v.ED2KRelayQuota.Surplus -= int64(reserved[v.UID])
+			if !recheck && v.ED2KRelayQuota.Surplus <= 0 {
 				if activeOnUID > 0 {
 					// 仍有在途任务占用该小号余量，等待其完成确认是否真正耗尽，不提前回退主号。
 					hasBusyPool = true
@@ -412,14 +418,14 @@ func (s *ED2KRelayService) authorized(j *model.ED2KRelayJob, a P115Account) bool
 		return false
 	}
 	if a.Primary {
-		return !j.Attempt.NoPrimaryFallback && mode != "pool_only" && primary.ID == a.ID && primary.Revision == a.Revision
+		return !j.Attempt.NoPrimaryFallback && mode != "pool_only" && primary.ID == a.ID && primary.credentialRevision() == a.credentialRevision()
 	}
 	if _, ok := s.executor(j.Attempt); !ok || mode == "primary_only" {
 		return false
 	}
 	var v PoolAccountView
 	s.members.relayView(&v, a, primary)
-	return v.ED2KRelayEnabled && v.ED2KRelayEligible
+	return v.ED2KRelayEnabled && v.ED2KRelayEligible && v.relayGrant == j.Attempt.RelayGrant
 }
 
 // 仅用于确信未发送或明确未受理的离线请求。清理器只允许回收仍为空的自建目录。
@@ -451,40 +457,15 @@ func (s *ED2KRelayService) submitOffline(ctx context.Context, j *model.ED2KRelay
 		if err != nil {
 			return s.advance(ctx, j, j.Stage, "等待核对离线目录", 15*time.Second)
 		}
-		if dir.CID != cid || !account.Primary && (!relayDirectory(dir, *a) || a.TempDirGroupID == "" && len(files) != 0) || account.Primary && j.PrimaryTargetPath != "" && dir.Path != j.PrimaryTargetPath {
+		if account.Primary && !relayTarget(dir, j) || !account.Primary && a.TempDirGroupID == "" && (!relayDirectory(dir, *a) || len(files) != 0) {
 			return s.notSubmitted(ctx, j, "离线目录归属或内容已变化")
 		}
 		if !account.Primary && a.TempDirGroupID != "" {
-			siblings, sibErr := s.store.ListED2KRelayJobsByDirGroup(ctx, a.TempDirGroupID)
-			if sibErr != nil {
-				return s.advance(ctx, j, j.Stage, "等待核对共享目录任务", 10*time.Second)
+			if len(files) != 0 {
+				a.FreshDirectory, a.TargetWasEmpty = false, false
 			}
-			knownIDs := make(map[string]bool, len(siblings))
-			knownNames := make(map[string]int64, len(siblings)*2)
-			for _, other := range siblings {
-				if other.ID == j.ID {
-					continue
-				}
-				if other.Attempt.TempFileID != "" {
-					knownIDs[other.Attempt.TempFileID] = true
-				}
-				if other.Attempt.ResultID != "" && other.Attempt.ResultID != cid {
-					knownIDs[other.Attempt.ResultID] = true
-				}
-				addRelayFileNames(knownNames, other)
-			}
-			wantNorm := relayNormalizedFileName(j.Name)
-			for _, f := range files {
-				if !f.Directory && (f.Name == j.Name || relayNormalizedFileName(f.Name) == wantNorm) {
-					return s.notSubmitted(ctx, j, "共享临时目录已存在同名文件，未提交离线")
-				}
-				if knownIDs[f.ID] {
-					continue
-				}
-				if size, ok := knownNames[f.Name]; ok && !f.Directory && f.Size == size {
-					continue
-				}
-				return s.notSubmitted(ctx, j, "离线目录归属或内容已变化")
+			if ok, err := s.checkSharedEntries(ctx, []*model.ED2KRelayJob{j}, dir, files); !ok {
+				return err
 			}
 		}
 		if account.Primary {
@@ -518,8 +499,8 @@ func (s *ED2KRelayService) submitOffline(ctx context.Context, j *model.ED2KRelay
 	if err != nil || !ready {
 		return err
 	}
-	a.TargetWasEmpty = len(files) == 0
 	if account.Primary {
+		a.TargetWasEmpty = len(files) == 0
 		a.FreshDirectory = a.TargetWasEmpty && j.SourceModule == "ed2k_share" && s.exclusiveShareTarget(ctx, j, account, dir)
 	}
 	return s.submitOfflineChecked(ctx, j, account, cid, prefix)
@@ -531,6 +512,9 @@ func (s *ED2KRelayService) precheckRelayTask(ctx context.Context, j *model.ED2KR
 		return false, s.advance(ctx, j, j.Stage, "等待核对原离线任务", 15*time.Second)
 	}
 	if !task.Present {
+		if !account.Primary {
+			return true, s.store.ReleaseMissingRelayTask(ctx, account.UID, j.ED2KHash)
+		}
 		return true, nil
 	}
 	if task.Hash == j.ED2KHash && task.TargetCID != cid && !account.Primary {
@@ -654,17 +638,22 @@ func (s *ED2KRelayService) submitOfflineChecked(ctx context.Context, j *model.ED
 		s.members.accounts.recordPrimarySubmission(account, 1, err)
 	} else {
 		s.members.recordRelaySubmission(account, 1, err)
+		j.Attempt.QuotaDebited = err == nil
 	}
 	s.invalidateTaskCache(account.UID)
 	if relayCanReject(err) {
 		return s.reject(ctx, j, err)
 	}
+	j.Attempt.QuotaPending = !account.Primary && err != nil
 	j.Attempt.WaitPolls = 0
 	return s.advance(ctx, j, prefix+"_wait", "等待原账号离线结果", 2*time.Second)
 }
 
 func (s *ED2KRelayService) reject(ctx context.Context, j *model.ED2KRelayJob, err error) error {
 	if j.Attempt.ExecutorKind == "primary" {
+		if until := p115.CloudRequestRetryAt(err); !until.IsZero() {
+			return s.advance(ctx, j, "primary_ready", "等待主账号冷却结束", time.Until(until))
+		}
 		return s.notSubmitted(ctx, j, "主账号离线请求被拒绝，请检查额度或账号")
 	}
 	return s.rejectPoolGroup(ctx, []*model.ED2KRelayJob{j}, err)
@@ -684,6 +673,10 @@ func (s *ED2KRelayService) rejectPoolGroup(ctx context.Context, group []*model.E
 			}
 		}
 	}
+	deferred := p115.CloudSubmissionCause(err) == p115.ErrCloudDeferred
+	if deferred && a.TempDirCID != "" {
+		return s.advanceRelayBatch(ctx, group, "relay_ready", "等待小号冷却结束", time.Until(until))
+	}
 	if a.TempDirGroupID != "" {
 		d, getErr := s.store.GetED2KRelayDir(ctx, a.TempDirGroupID)
 		if getErr != nil {
@@ -699,9 +692,28 @@ func (s *ED2KRelayService) rejectPoolGroup(ctx context.Context, group []*model.E
 	for _, j := range group {
 		a := j.Attempt
 		detachRelayDirectory(j)
-		j.Attempt = model.ED2KRelayAttempt{TriedUIDs: append(a.TriedUIDs, a.ExecutorUID), ExpectedSHA1: a.ExpectedSHA1, NoPrimaryFallback: a.NoPrimaryFallback}
+		if !deferred {
+			a.TriedUIDs = append(a.TriedUIDs, a.ExecutorUID)
+		}
+		j.Attempt = model.ED2KRelayAttempt{TriedUIDs: a.TriedUIDs, ExpectedSHA1: a.ExpectedSHA1, NoPrimaryFallback: a.NoPrimaryFallback}
+	}
+	if deferred {
+		return s.advanceRelayBatch(ctx, group, "select_account", "等待小号冷却结束", time.Until(until))
 	}
 	return s.advanceRelayBatch(ctx, group, "select_account", "本次未受理，重新选择可用账号", 0)
+}
+
+// 仅在轮询或文件核验确认原目录归属后补扣，先按版本落盘避免重复结算。
+func (s *ED2KRelayService) settleRelayQuota(ctx context.Context, j *model.ED2KRelayJob, account P115Account) error {
+	if !j.Attempt.QuotaPending {
+		return nil
+	}
+	j.Attempt.QuotaPending, j.Attempt.QuotaDebited = false, true
+	if err := s.save(ctx, j); err != nil {
+		return err
+	}
+	s.members.recordRelaySubmission(account, 1, nil)
+	return nil
 }
 
 func (s *ED2KRelayService) waitOffline(ctx context.Context, j *model.ED2KRelayJob, account P115Account) error {
@@ -758,6 +770,11 @@ func (s *ED2KRelayService) waitOffline(ctx context.Context, j *model.ED2KRelayJo
 	resultOnly := task.TargetCID == "" && task.ResultID != "" && task.State == "completed"
 	if task.Hash != j.ED2KHash || task.TargetCID != cid && !resultOnly {
 		return s.attention(ctx, j, "原离线任务失败或目录不匹配，未重新提交")
+	}
+	if task.TargetCID == cid {
+		if err := s.settleRelayQuota(ctx, j, account); err != nil {
+			return err
+		}
 	}
 	if task.State == "failed" {
 		j.Stage = prefix + "_failed"
@@ -1088,9 +1105,17 @@ func (s *ED2KRelayService) invalidatePrimaryTargetCache(primary P115Account, cid
 func (s *ED2KRelayService) prepareRelayBatch(parent context.Context, jobs []model.ED2KRelayJob, batch relayBatchSubmitCloud) ([]model.ED2KRelayJob, error) {
 	rest := make([]model.ED2KRelayJob, 0, len(jobs))
 	pending := make([]*model.ED2KRelayJob, 0, len(jobs))
+	type readyKey struct {
+		account, uid, scope, group, cid, name string
+		revision, grant                       uint64
+	}
+	ready := make(map[readyKey][]*model.ED2KRelayJob)
 	for i := range jobs {
 		j := &jobs[i]
-		if j.Attempt.AbandonRequested || (j.Stage != "instant_check" && j.Stage != "select_account") || j.Attempt.ExecutorKind != "" ||
+		a := j.Attempt
+		resume := j.Stage == "relay_ready" && a.ExecutorKind == "pool" && a.TempDirGroupID != "" && a.TempDirCID != ""
+		selecting := (j.Stage == "instant_check" || j.Stage == "select_account") && a.ExecutorKind == ""
+		if a.AbandonRequested || !resume && !selecting ||
 			(j.Status != "running" && j.Status != "queued") {
 			rest = append(rest, *j)
 			continue
@@ -1122,7 +1147,21 @@ func (s *ED2KRelayService) prepareRelayBatch(parent context.Context, jobs []mode
 				continue
 			}
 		}
-		pending = append(pending, j)
+		if resume {
+			key := readyKey{a.ExecutorAccountID, a.ExecutorUID, a.ExecutorCredentialScope, a.TempDirGroupID, a.TempDirCID, a.TempDirName, a.ExecutorRevision, a.RelayGrant}
+			ready[key] = append(ready[key], j)
+		} else {
+			pending = append(pending, j)
+		}
+	}
+	for _, group := range ready {
+		if len(group) == 1 {
+			rest = append(rest, *group[0])
+			continue
+		}
+		if _, err := s.batchSelectAndSubmitPool(parent, group, batch); err != nil && !relayRetryLater(err) {
+			return nil, err
+		}
 	}
 	if len(pending) >= 2 {
 		selected, err := s.batchSelectAndSubmitPool(parent, pending, batch)
@@ -1145,6 +1184,17 @@ func (s *ED2KRelayService) batchSelectAndSubmitPool(parent context.Context, jobs
 	ctx, cancel := context.WithTimeout(s.cloud.WithRequestGate(s.members.RelayBackground(parent)), 45*time.Second)
 	defer cancel()
 	defer s.members.PersistPoolCooling()
+	if jobs[0].Stage == "relay_ready" {
+		account, ok := s.executor(jobs[0].Attempt)
+		if !ok || s.authorizeRelayGroup(jobs, account) != nil {
+			return jobs, s.notSubmittedGroup(ctx, jobs, "提交前中转凭据或授权已变化")
+		}
+		// 冷却或重启后只能沿用原账号和目录，重新核对一次整个目录。
+		for _, j := range jobs {
+			j.Attempt.FreshDirectory, j.Attempt.TargetWasEmpty = false, false
+		}
+		return jobs, s.submitPoolBatch(ctx, jobs, account, batch)
+	}
 	group, account, err := s.reservePoolBatch(ctx, jobs)
 	if err != nil || account.UID == "" {
 		return group, err
@@ -1219,7 +1269,7 @@ func (s *ED2KRelayService) reservePoolBatch(ctx context.Context, jobs []*model.E
 	active := busy[v.UID]
 	limit = min(len(group), s.uidConcurrencyLimit()-active)
 	if v.ED2KRelayQuota.Known {
-		limit = int(min(int64(limit), v.ED2KRelayQuota.Surplus-int64(active)))
+		limit = int(min(int64(limit), v.ED2KRelayQuota.Surplus))
 	}
 	if limit < 2 {
 		return nil, zero, nil
@@ -1227,6 +1277,7 @@ func (s *ED2KRelayService) reservePoolBatch(ctx context.Context, jobs []*model.E
 	group = group[:limit]
 	for _, j := range group {
 		setRelayExecutor(j, account, "pool")
+		j.Attempt.RelayGrant = v.relayGrant
 	}
 	return group, account, s.saveRelayBatch(ctx, group)
 }
@@ -1266,7 +1317,8 @@ func (s *ED2KRelayService) allocateSharedDir(ctx context.Context, group []*model
 	for _, j := range group {
 		j.TempDirGroupID, j.Attempt.TempDirGroupID, j.Attempt.TempDirName = d.ID, d.ID, d.DirName
 	}
-	if d.DirCID == "" {
+	fresh := d.DirCID == ""
+	if fresh {
 		if err := s.advanceRelayBatch(ctx, group, "relay_mkdir", "正在创建专属中转目录", 0); err != nil {
 			return err
 		}
@@ -1275,8 +1327,8 @@ func (s *ED2KRelayService) allocateSharedDir(ctx context.Context, group []*model
 		if err == nil {
 			cid, err = s.drive.CreateDirectory(ctx, "0", d.DirName, account.Cookie)
 		}
-		var deferred *p115.CloudRequestDeferredError
-		if errors.Is(err, ErrAccountChanged) || errors.Is(err, p115.ErrDriveRejected) || errors.As(err, &deferred) {
+		deferred := p115.CloudSubmissionCause(err) == p115.ErrCloudDeferred
+		if errors.Is(err, ErrAccountChanged) || errors.Is(err, p115.ErrDriveRejected) || deferred {
 			d.State, d.CleanupState, d.CleanupMessage = "closed", "done", "未创建目录"
 			if saveErr := s.saveRelayDir(ctx, &d); saveErr != nil {
 				return saveErr
@@ -1284,7 +1336,7 @@ func (s *ED2KRelayService) allocateSharedDir(ctx context.Context, group []*model
 			if errors.Is(err, ErrAccountChanged) {
 				return s.notSubmittedGroup(ctx, group, "中转授权已变化")
 			}
-			if deferred != nil {
+			if deferred {
 				return s.rejectPoolGroup(ctx, group, err)
 			}
 			return s.notSubmittedGroup(ctx, group, "创建中转目录被拒绝，请核对同名目录")
@@ -1299,13 +1351,13 @@ func (s *ED2KRelayService) allocateSharedDir(ctx context.Context, group []*model
 	}
 	for _, j := range group {
 		j.Attempt.TempDirCID = d.DirCID
-		j.Attempt.FreshDirectory, j.Attempt.TargetWasEmpty = true, true
+		j.Attempt.FreshDirectory, j.Attempt.TargetWasEmpty = fresh, fresh
 	}
 	if err := s.advanceRelayBatch(ctx, group, "relay_ready", "等待核对中转目录", 0); err != nil {
 		return err
 	}
 	if len(group) == 1 {
-		return s.submitOffline(ctx, group[0], account, true)
+		return s.submitOffline(ctx, group[0], account, fresh)
 	}
 	return s.submitPoolBatch(ctx, group, account, batch)
 }
@@ -1313,7 +1365,7 @@ func (s *ED2KRelayService) allocateSharedDir(ctx context.Context, group []*model
 func (s *ED2KRelayService) findRelayDirectory(ctx context.Context, group []*model.ED2KRelayJob, account P115Account) (model.ED2KRelayDir, error) {
 	var zero model.ED2KRelayDir
 	scope := ed2kCredentialScope(account)
-	dirs, err := s.store.ListOpenED2KRelayDirs(ctx, account.ID, account.UID, account.Revision, scope)
+	dirs, err := s.store.ListOpenED2KRelayDirs(ctx, account.ID, account.UID, account.credentialRevision(), scope)
 	if err != nil {
 		return zero, err
 	}
@@ -1347,7 +1399,7 @@ func (s *ED2KRelayService) findRelayDirectory(ctx context.Context, group []*mode
 		return zero, err
 	}
 	return s.store.CreateED2KRelayDir(ctx, model.ED2KRelayDir{
-		ID: id, AccountID: account.ID, UID: account.UID, Revision: account.Revision, CredentialScope: scope,
+		ID: id, AccountID: account.ID, UID: account.UID, Revision: account.credentialRevision(), CredentialScope: scope,
 		DirName: name, State: "creating", CleanupState: "none",
 	})
 }
@@ -1370,6 +1422,48 @@ func (s *ED2KRelayService) notSubmittedGroup(ctx context.Context, group []*model
 	return nil
 }
 
+// 复用目录只读取一次，排除本批同名项和无法归属到旧任务的条目。
+func (s *ED2KRelayService) checkSharedEntries(ctx context.Context, group []*model.ED2KRelayJob, dir p115.DriveDirectory, files []p115.ShareFile) (bool, error) {
+	a := group[0].Attempt
+	if !relayDirectory(dir, a) {
+		return false, s.notSubmittedGroup(ctx, group, "共享临时目录归属已变化")
+	}
+	siblings, err := s.store.ListED2KRelayJobsByDirGroup(ctx, a.TempDirGroupID)
+	if err != nil {
+		return false, err
+	}
+	wanted := make(map[string]bool, len(group))
+	for _, j := range group {
+		wanted[relayNormalizedFileName(j.Name)] = true
+	}
+	knownIDs := make(map[string]bool, len(siblings))
+	knownNames := make(map[string]int64, len(siblings)*2)
+	for _, other := range siblings {
+		if wanted[relayNormalizedFileName(other.Name)] {
+			continue
+		}
+		if id := other.Attempt.TempFileID; id != "" {
+			knownIDs[id] = true
+		}
+		if id := other.Attempt.ResultID; id != "" && id != dir.CID {
+			knownIDs[id] = true
+		}
+		addRelayFileNames(knownNames, other)
+	}
+	for _, f := range files {
+		if wanted[relayNormalizedFileName(f.Name)] {
+			return false, s.notSubmittedGroup(ctx, group, "共享临时目录已存在同名文件，未提交离线")
+		}
+		if size, ok := knownNames[f.Name]; !knownIDs[f.ID] && (!ok || f.Directory || f.Size != size) {
+			return false, s.notSubmittedGroup(ctx, group, "共享临时目录存在未知条目，未提交离线")
+		}
+	}
+	for _, j := range group {
+		j.Attempt.TargetNameAbsent = true
+	}
+	return true, nil
+}
+
 // 先对整组预留资源，精查与发包共用同一把协调锁，不能在锁内再次申请单条资源。
 func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.ED2KRelayJob, account P115Account, batch relayBatchSubmitCloud) error {
 	resources := make([]p115.CloudResource, len(group))
@@ -1381,6 +1475,15 @@ func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.E
 		return s.advanceRelayBatch(ctx, group, "relay_ready", "等待资源空闲", 10*time.Second)
 	}
 	defer func() { release(); s.notify() }()
+	if a := group[0].Attempt; !a.FreshDirectory {
+		dir, files, err := s.drive.ReadDirectoryFiles(ctx, a.TempDirCID, account.Cookie)
+		if err != nil {
+			return s.advanceRelayBatch(ctx, group, "relay_ready", "等待核对中转目录", 15*time.Second)
+		}
+		if ok, err := s.checkSharedEntries(ctx, group, dir, files); !ok {
+			return err
+		}
+	}
 	toSend := make([]*model.ED2KRelayJob, 0, len(group))
 	urls := make([]string, 0, len(group))
 	for _, j := range group {
@@ -1433,19 +1536,13 @@ func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.E
 		wait := toSend[:0]
 		for i, j := range toSend {
 			r := matched[i]
-			if r.Rejected && !r.Confirmed {
-				rejection := errors.Join(&p115.CloudSubmissionRejection{Code: r.Code}, r.RejectionCause)
-				var saveErr error
-				if relayCanReject(rejection) {
-					saveErr = s.reject(saveCtx, j, rejection)
-				} else {
-					saveErr = s.notSubmitted(saveCtx, j, "离线任务被拒绝，请核对原链接")
-				}
-				if saveErr != nil {
-					return saveErr
+			if r.Rejected && !r.Confirmed && relayCanReject(r.RejectionCause) {
+				if err := s.reject(saveCtx, j, r.RejectionCause); err != nil {
+					return err
 				}
 				continue
 			}
+			j.Attempt.QuotaDebited = r.Confirmed && !r.Rejected
 			wait = append(wait, j)
 		}
 		toSend = wait
@@ -1454,20 +1551,18 @@ func (s *ED2KRelayService) submitPoolBatch(ctx context.Context, group []*model.E
 		return nil
 	}
 	for _, j := range toSend {
+		j.Attempt.QuotaPending = !j.Attempt.QuotaDebited
 		j.Attempt.WaitPolls = 0
 	}
 	return s.advanceRelayBatch(saveCtx, toSend, "relay_wait", "等待原账号离线结果", 2*time.Second)
 }
 
-// 显式哈希和链接必须同时吻合。只有无身份且等长的回执才按位置补位，重复匹配视作未知。
+// 只接受唯一且一致的哈希或链接，匿名和重复回执留在原尝试核对。
 func relayBatchReceipts(resources []p115.CloudResource, results []p115.CloudURLAddResult) []p115.CloudURLAddResult {
 	matched := make([]p115.CloudURLAddResult, len(resources))
 	seen := make([]bool, len(resources))
-	for i, r := range results {
+	for _, r := range results {
 		index := cloudChunkReceiptIndex(resources, r)
-		if r.InfoHash == "" && r.URL == "" && len(resources) == len(results) {
-			index = i
-		}
 		if index < 0 {
 			continue
 		}

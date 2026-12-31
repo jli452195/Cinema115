@@ -250,7 +250,7 @@ func TestTransferWaitPreservesCauseWithoutDuplicateDeadline(t *testing.T) {
 	for _, previous := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		calls := 0
-		mismatch := errors.New("目录校验未通过：原分享 10 项，新分享 0 项")
+		mismatch := compareTransferCounts(transferMediaCounts{Videos: 10}, transferMediaCounts{})
 		w := &ShareWorkflow{PollInterval: time.Millisecond}
 		err := w.until(ctx, func(ctx context.Context) error {
 			calls++

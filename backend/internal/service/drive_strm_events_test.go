@@ -377,24 +377,26 @@ func TestDriveSTRMEventsSnapshotDoesNotSkipArrivalsBetweenPages(t *testing.T) {
 }
 
 func TestDriveSTRMEventsTruncatedHistoryQueuesFullRepair(t *testing.T) {
-	s, db := driveSTRMEventFixture(t)
-	ctx := context.Background()
-	if err := db.SaveDriveSTRMCursor(ctx, "main", "1"); err != nil {
-		t.Fatal(err)
-	}
-	r := NewDriveSTRMEvents(s, driveSTRMLifeFake(func(_ context.Context, offset, limit int, _ string) (p115.LifeEventPage, error) {
-		out := p115.LifeEventPage{Count: 10000, Events: make([]p115.LifeEvent, 0, limit)}
-		for i := 0; i < limit; i++ {
-			out.Events = append(out.Events, p115.LifeEvent{ID: strconv.Itoa(20000 - offset - i), Type: 8})
+	for _, cursor := range []string{"0", "1"} {
+		s, db := driveSTRMEventFixture(t)
+		ctx := context.Background()
+		if err := db.SaveDriveSTRMCursor(ctx, "main", cursor); err != nil {
+			t.Fatal(err)
 		}
-		return out, nil
-	}))
-	if err := checkAndConsumeLifeEvents(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	value, _ := db.GetDriveSTRM(ctx, "mapping")
-	if !value.Queued || !reflect.DeepEqual(value.PendingDirectories, []string{"10"}) {
-		t.Fatalf("truncated history did not leave durable full repair: %+v", value)
+		r := NewDriveSTRMEvents(s, driveSTRMLifeFake(func(_ context.Context, offset, limit int, _ string) (p115.LifeEventPage, error) {
+			out := p115.LifeEventPage{Count: 10001, Events: make([]p115.LifeEvent, 0, limit)}
+			for i := 0; i < limit; i++ {
+				out.Events = append(out.Events, p115.LifeEvent{ID: strconv.Itoa(20000 - offset - i), Type: 8})
+			}
+			return out, nil
+		}))
+		if err := checkAndConsumeLifeEvents(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		value, _ := db.GetDriveSTRM(ctx, "mapping")
+		if !value.Queued || !reflect.DeepEqual(value.PendingDirectories, []string{"10"}) {
+			t.Fatalf("truncated history did not leave durable full repair: %+v", value)
+		}
 	}
 }
 

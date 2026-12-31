@@ -106,4 +106,5 @@ func clearFolderBatch(value *model.FolderMonitor) {
 	value.BatchCreationPending = false
 	value.BatchMoveIndex, value.CleanupIndex = 0, 0
 	value.SharePassword = ""
+	value.ConfigSubmitted = nil
 }

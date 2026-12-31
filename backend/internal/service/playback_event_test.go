@@ -41,6 +41,48 @@ func TestPoolCapturedStopSurvivesMissingUserSlotAndRejectsReplay(t *testing.T) {
 	}
 }
 
+func TestPlaybackStopFollowsCommittedPoolSwitch(t *testing.T) {
+	s, r, accounts, _ := deviceSlotFixture(t)
+	ctx := context.Background()
+	old := deviceSlotIssue(t, s, r, accounts, "phone", "A")
+	bindingMust(t, s.Pool.SetMode(ctx, old.account.ID, "disabled"))
+	next, err := deviceSlotPrepare(t, s, r, accounts, "phone", "A")
+	bindingMust(t, err)
+	event := s.CapturePlaybackEvent(r.EmbyURL, r.EmbyID, "A", "client", "movie-A", false)
+	if len(event.poolGenerations) != 2 || event.poolGenerations[next.poolLease.Record.Key] != next.poolLease.Record.Generation {
+		t.Fatal("未捕获切换预占")
+	}
+	bindingMust(t, next.commitDevicePlayback(ctx))
+	bindingMust(t, next.Close())
+	bindingMust(t, next.userLease.Close())
+	bindingMust(t, s.ApplyPlaybackEvent(ctx, event, true))
+	if next.userLease.Current() || !s.Pool.doc.Leases[old.poolLease.Record.Key].Stopped {
+		t.Fatal("切换提交后停止事件漏掉新租约")
+	}
+	replay := deviceSlotIssue(t, s, r, accounts, "phone", "A")
+	bindingMust(t, s.ApplyPlaybackEvent(ctx, event, true))
+	if !replay.userLease.Current() || !replay.poolLease.Current() {
+		t.Fatal("迟到的停止事件误停原地重播")
+	}
+}
+
+func TestPlaybackStopChecksUserGenerationAtCaptureAndApply(t *testing.T) {
+	s, r, user, pool, _ := handoffFixture(t)
+	capture := func() PlaybackEvent {
+		return s.CapturePlaybackEvent("http://emby", r.EmbyID, "old", "client", "movie", false)
+	}
+	event := capture()
+	lease := pool.Record
+	lease.UserGeneration++
+	s.Pool.doc.Leases[lease.Key] = lease
+	if len(capture().poolGenerations) != 0 {
+		t.Fatal("捕获了重播代次")
+	}
+	if err := s.ApplyPlaybackEvent(context.Background(), event, true); err != nil || user.Current() || s.Pool.doc.Leases[lease.Key].Stopped {
+		t.Fatal("迟到的停止事件释放了重播租约", err)
+	}
+}
+
 func TestPoolMissingSessionFallbackDoesNotMatchOtherToken(t *testing.T) {
 	s, _, id := memberFixture(t)
 	r := s.record(id)
@@ -104,6 +146,42 @@ func TestPlaybackMultipleSessionsStopIsolation(t *testing.T) {
 	}
 }
 
+func TestPlaybackWithoutDeviceRollsBackBothLeases(t *testing.T) {
+	s, _, id := memberFixture(t)
+	ctx := context.Background()
+	memberTestPool(t, s)
+	bindingMust(t, s.SetSource(ctx, id, "assigned", ""))
+	r := s.record(id)
+	req, holder := WithUserPlaybackRequest(WithPoolRequest(ctx, PoolRequest{Session: "session", Item: "film"}))
+	defer holder.Close()
+	a, err := s.BeginMediaAuthorization(req, r.EmbyURL, r.EmbyID, false, nil)
+	bindingMust(t, err)
+	defer a.Close()
+	path := filepath.Join(t.TempDir(), "rollback.db")
+	db, err := storage.Open(ctx, path)
+	bindingMust(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	bindingMust(t, db.SavePlaybackState(ctx, s.UserPlayback.doc, s.Pool.doc))
+	s.db, s.UserPlayback.store, s.Pool.store = db, db, db
+	conn, err := sql.Open("sqlite", path)
+	bindingMust(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(ctx, `CREATE TRIGGER fail_user BEFORE UPDATE ON user_playback_leases BEGIN SELECT RAISE(ABORT,'injected failure'); END`)
+	bindingMust(t, err)
+	if a.poolLease.Record.SlotKey != "" || a.Commit(req) == nil {
+		t.Fatal("无设备会话未触发用户写入失败")
+	}
+	pd, err := db.PlaybackPool(ctx)
+	bindingMust(t, err)
+	if pd.Leases[a.poolLease.Record.Key].Issued || s.Pool.doc.Leases[a.poolLease.Record.Key].Issued || s.UserPlayback.doc.Leases[a.userLease.Record.Key].Issued {
+		t.Fatal("失败后仍提交了播放名额")
+	}
+	bindingMust(t, a.Close())
+	if len(s.Pool.doc.Leases) != 0 {
+		t.Fatal("失败的预占未释放")
+	}
+}
+
 func TestPlaybackEventPersistsOnlyChangedDocuments(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -119,6 +197,7 @@ func TestPlaybackEventPersistsOnlyChangedDocuments(t *testing.T) {
 		{name: "pool_only", advance: time.Minute, staleUser: true, poolWrites: 1},
 		{name: "stale_generations", advance: time.Minute, staleUser: true, stalePool: true},
 		{name: "failed_renewal", advance: time.Minute, failPool: true},
+		{name: "failed_release", failPool: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, r, userLease, poolLease, now := handoffFixture(t)
@@ -167,7 +246,11 @@ func TestPlaybackEventPersistsOnlyChangedDocuments(t *testing.T) {
 			pulses := max(tc.userWrites, 1)
 			for i := 0; i < pulses; i++ {
 				*now = now.Add(tc.advance)
-				err := s.ApplyPlaybackEvent(ctx, e, false)
+				if tc.name == "failed_release" {
+					err = s.ReleaseUserPlayback(ctx, userLease.Record.Key, userLease.Record.Generation)
+				} else {
+					err = s.ApplyPlaybackEvent(ctx, e, false)
+				}
 				if (err != nil) != tc.failPool {
 					t.Fatalf("playback event error = %v, want failure %v", err, tc.failPool)
 				}

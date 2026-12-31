@@ -18,6 +18,8 @@ type folderMonitorClientFake struct {
 	moveCalls       [][]string
 	shareCalls      [][]string
 	configureErr    error
+	configures      int
+	verifies        int
 	onShare         func()
 	onMove          func()
 	listHook        func(context.Context, string, int, string) error
@@ -163,12 +165,18 @@ func (f *folderMonitorClientFake) SendShare(_ context.Context, ids []string, _ s
 }
 
 func (f *folderMonitorClientFake) ConfigureShare(_ context.Context, share *p115.ShareInfo, password, _ string) error {
+	f.configures++
 	if f.configureErr != nil {
 		return f.configureErr
 	}
 	share.Password = password
 	share.URL = "https://115cdn.com/s/own?password=" + password
 	return nil
+}
+
+func (f *folderMonitorClientFake) VerifyShareConfiguration(_ context.Context, _ *p115.ShareInfo, _, _ string) error {
+	f.verifies++
+	return f.configureErr
 }
 
 func (f *folderMonitorClientFake) List(ctx context.Context, _ *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {

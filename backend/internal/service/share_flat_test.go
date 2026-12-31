@@ -77,6 +77,65 @@ func (f *folderBatchFake) SendShare(ctx context.Context, ids []string, cookie st
 	return share, err
 }
 
+func TestMergedRootsScopeManifestAndPreferSHA1(t *testing.T) {
+	first := p115.ShareFile{ID: "10", Name: "一/二", Directory: true}
+	second := p115.ShareFile{ID: "20", Name: "一", Directory: true}
+	empty := p115.ShareFile{ID: "40", Name: "空目录", Directory: true}
+	items := []preparedShare{{
+		roots: []p115.ShareFile{first, second, empty, {ID: "30", Name: "同名", Size: 1, SHA1: "ABC"}},
+		trees: shareTrees{"10": {{path: `/"a":false:1`}}, "20": {{path: `/"b":false:1`}}},
+	}}
+	snapshot := generationSnapshot{Pages: map[generationSnapshotPageKey]*p115.SharePage{
+		{CID: "10"}: {Count: 1, Files: []p115.ShareFile{{ID: "11", Name: "a", Size: 1}}},
+		{CID: "20"}: {Count: 1, Files: []p115.ShareFile{{ID: "21", Name: "b", Size: 1}}},
+		{CID: "40"}: {},
+	}}
+	roots := []p115.ShareFile{second, empty, first, {ID: "31", Name: "同名", Size: 1, SHA1: "DEF"}, {ID: "32", Name: "同名", Size: 1}, {ID: "33", Name: "同名", Size: 1, SHA1: "abc"}}
+	snapshot.Roots = roots
+	snapshot.Pages[generationSnapshotPageKey{CID: "0"}] = &p115.SharePage{Count: len(roots), Files: roots}
+	if err := matchSharedRoots(context.Background(), items, snapshot); err != nil || strings.Join(items[0].ids, ",") != "10,20,40,33" {
+		t.Fatal(items[0].ids, err)
+	}
+}
+
+func TestMergedRootsReserveHashesAcrossSources(t *testing.T) {
+	for _, dir := range []bool{false, true} {
+		root := p115.ShareFile{ID: "10", Name: "同名", Directory: dir, Size: 1}
+		items := []preparedShare{{roots: []p115.ShareFile{root}}, {roots: []p115.ShareFile{root}}}
+		a, b := root, root
+		a.ID, b.ID = "21", "22"
+		snapshot := generationSnapshot{Pages: make(map[generationSnapshotPageKey]*p115.SharePage)}
+		if dir {
+			items[0].trees = shareTrees{"10": {{path: `/"a":false:1`, sha: "B"}}}
+			items[1].trees = shareTrees{"10": {{path: `/"a":false:1`, sha: "A"}}}
+			for id, sha := range map[string]string{"21": "A", "22": "B"} {
+				snapshot.Pages[generationSnapshotPageKey{CID: id}] = &p115.SharePage{Count: 1, Files: []p115.ShareFile{{ID: "31", Name: "a", Size: 1, SHA1: sha}}}
+			}
+		} else {
+			items[1].roots[0].SHA1, a.SHA1 = "A", "A"
+		}
+		snapshot.Roots = []p115.ShareFile{a, b}
+		snapshot.Pages[generationSnapshotPageKey{CID: "0"}] = &p115.SharePage{Count: 2, Files: snapshot.Roots}
+		if err := matchSharedRoots(context.Background(), items, snapshot); err != nil || items[0].ids[0] != "22" || items[1].ids[0] != "21" {
+			t.Fatal(dir, items, err)
+		}
+		items[0].trees, items[1].trees = nil, nil
+		items[1].roots[0].SHA1 = ""
+		if dir {
+			for i := range items {
+				items[i].trees = shareTrees{"10": {{path: `/"a":false:1`}, {path: `/"cover":false:1`, sha: "C"}}}
+				page := snapshot.Pages[generationSnapshotPageKey{CID: snapshot.Roots[i].ID}]
+				page.Files = append(page.Files, p115.ShareFile{ID: "32", Name: "cover", Size: 1})
+				page.Count++
+			}
+			snapshot.Pages[generationSnapshotPageKey{CID: "21"}].Files[1].SHA1 = "C"
+		}
+		if err := matchSharedRoots(context.Background(), items, snapshot); err == nil {
+			t.Fatal("摘要不全且有歧义时仍按顺序匹配", dir)
+		}
+	}
+}
+
 func TestFlatSharePreservesOriginalFoldersAndMatchesTheirContents(t *testing.T) {
 	f := &folderBatchFake{}
 	s, db, input := setupShareTasks(t, nil)

@@ -104,6 +104,7 @@ func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client
 	if s.UserPlayback != nil {
 		p := s.UserPlayback
 		p.mu.Lock()
+		defer p.mu.Unlock()
 		e.observedAt = p.now().UnixMilli()
 		for _, l := range p.doc.Leases {
 			if l.ExpiresAt <= p.now().UnixMilli() || !actor.matches(actorServer(l), l.ActorEmbyID, l.UserID, l.BindingVersion) {
@@ -113,14 +114,12 @@ func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client
 				// With multiple sessions, token + item is only a fallback when unique.
 				// An ambiguous event must never stop an arbitrarily selected session.
 				if e.userGeneration != 0 {
-					p.mu.Unlock()
 					return PlaybackEvent{}
 				}
 				e.key = l.EventKey
 				e.userGeneration = l.Generation
 			}
 		}
-		p.mu.Unlock()
 	}
 	if s.Pool != nil {
 		p := s.Pool
@@ -129,7 +128,7 @@ func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client
 		// is eligible. Never guess which historical pool session was stopped.
 		if !missingSession || e.userGeneration != 0 {
 			for key, l := range p.doc.Leases {
-				if actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) && l.SessionKey == e.key && l.ExpiresAt > p.now().UnixMilli() {
+				if actor.matches(l.ServerID, l.ActorEmbyID, l.UserID, l.BindingVersion) && e.matchesLease(l) && l.ExpiresAt > p.now().UnixMilli() {
 					e.poolGenerations[key] = l.Generation
 				}
 			}
@@ -139,9 +138,14 @@ func (s *MemberPlaybackService) CapturePlaybackEvent(server, id, session, client
 	return e
 }
 
+func (e PlaybackEvent) matchesLease(l model.PlaybackPoolLease) bool {
+	// 无用户租约的明确会话仍可清理孤立占位，旧版租约没有用户代次。
+	return l.SessionKey == e.key && (e.userGeneration == 0 || l.UserGeneration == 0 || l.UserGeneration == e.userGeneration)
+}
+
 func (s *MemberPlaybackService) ApplyPlaybackEvent(ctx context.Context, e PlaybackEvent, stopped bool) error {
 	if s.UserPlayback != nil && s.Pool != nil && s.db != nil {
-		if err := s.applyPlaybackEventAtomic(ctx, e, stopped); err != nil {
+		if err := s.applyPlaybackEventAtomic(ctx, e, stopped, ""); err != nil {
 			return err
 		}
 		if !stopped {
@@ -166,7 +170,7 @@ func (s *MemberPlaybackService) ApplyPlaybackEvent(ctx context.Context, e Playba
 	return nil
 }
 
-func (s *MemberPlaybackService) applyPlaybackEventAtomic(ctx context.Context, e PlaybackEvent, stopped bool) error {
+func (s *MemberPlaybackService) applyPlaybackEventAtomic(ctx context.Context, e PlaybackEvent, stopped bool, releaseKey string) error {
 	u, p := s.UserPlayback, s.Pool
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -174,6 +178,23 @@ func (s *MemberPlaybackService) applyPlaybackEventAtomic(ctx context.Context, e 
 	defer p.mu.Unlock()
 	ud, pd := u.clone(), p.clone()
 	now := u.now()
+	if releaseKey != "" {
+		u.prune(&ud)
+		l, ok := ud.Leases[releaseKey]
+		if !ok {
+			return nil
+		}
+		if l.Generation != e.userGeneration {
+			return ErrAccountChanged
+		}
+		e.key, e.poolGenerations = l.EventKey, make(map[string]uint64)
+		ud.Stopped[e.key] = now.Add(24 * time.Hour).UnixMilli()
+		for key, lease := range pd.Leases {
+			if lease.UserID == l.UserID && e.matchesLease(lease) {
+				e.poolGenerations[key] = lease.Generation
+			}
+		}
+	}
 	var userChange *model.UserPlaybackDocument
 	for key, l := range ud.Leases {
 		if l.EventKey != e.key || l.Generation != e.userGeneration || l.ExpiresAt <= now.UnixMilli() {
@@ -213,34 +234,10 @@ func (s *MemberPlaybackService) applyPlaybackEventAtomic(ctx context.Context, e 
 }
 
 func (s *MemberPlaybackService) ReleaseUserPlayback(ctx context.Context, key string, generation uint64) error {
-	p := s.UserPlayback
-	p.mu.Lock()
-	l, ok := p.doc.Leases[key]
-	p.mu.Unlock()
-	if !ok {
-		return nil
+	if s.Pool == nil {
+		return s.UserPlayback.Release(ctx, key, generation)
 	}
-	if l.Generation != generation {
-		return ErrAccountChanged
-	}
-	e := PlaybackEvent{key: l.EventKey, poolGenerations: make(map[string]uint64)}
-	if s.Pool != nil {
-		s.Pool.mu.Lock()
-		for k, lease := range s.Pool.doc.Leases {
-			if lease.UserID == l.UserID && lease.SessionKey == l.EventKey {
-				e.poolGenerations[k] = lease.Generation
-			}
-		}
-		s.Pool.mu.Unlock()
-	}
-	// First fence further issuance; failure to persist never releases pool slots.
-	if err := p.Release(ctx, key, generation); err != nil {
-		return err
-	}
-	if s.Pool != nil {
-		return s.Pool.applyCapturedEvent(ctx, e, true)
-	}
-	return nil
+	return s.applyPlaybackEventAtomic(ctx, PlaybackEvent{userGeneration: generation}, true, key)
 }
 
 func (p *DynamicPool) applyCapturedEvent(ctx context.Context, e PlaybackEvent, stopped bool) error {
@@ -257,7 +254,16 @@ func applyPoolEvent(d *model.PlaybackPoolDocument, e PlaybackEvent, stopped bool
 	changed := false
 	for key, generation := range e.poolGenerations {
 		l, ok := d.Leases[key]
-		if !ok || l.Generation != generation || l.ExpiresAt <= now.UnixMilli() {
+		// 切换提交会把预占迁回原键，按捕获的池代次定位，仍须复核会话和用户代次。
+		if stopped && !ok {
+			for k, lease := range d.Leases {
+				if lease.Generation == generation {
+					key, l, ok = k, lease, true
+					break
+				}
+			}
+		}
+		if !ok || l.Generation != generation || l.ExpiresAt <= now.UnixMilli() || stopped && !e.matchesLease(l) {
 			continue
 		}
 		if stopped {

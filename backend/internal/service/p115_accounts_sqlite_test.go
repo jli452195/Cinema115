@@ -61,6 +61,13 @@ func TestP115SQLiteEncryptedMigrationAndRecovery(t *testing.T) {
 	if err := s.Update(id, 2, "重命名", nil); err != nil {
 		t.Fatal(err)
 	}
+	s, err = OpenP115AccountsSQLite(ctx, db, dir, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed, err := s.Get(id); err != nil || renamed.Revision != 3 || renamed.credentialRevision() != 2 || s.Update(id, 2, "旧页面", nil) != ErrAccountChanged {
+		t.Fatal("改名后重启应保留凭据版本并拒绝旧页面更新", err)
+	}
 	if err := s.Update(id, 3, "重命名", new(string)); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +75,7 @@ func TestP115SQLiteEncryptedMigrationAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restarted.CookieFor(id) != "" || restarted.List()[1].Name != "重命名" {
+	if cleared, _ := restarted.Get(id); cleared.credentialRevision() != 4 || restarted.CookieFor(id) != "" || restarted.List()[1].Name != "重命名" {
 		t.Fatal("数据库更新未持久化或错误重导入旧文件")
 	}
 	after, err := os.ReadFile(filepath.Join(dir, "p115-accounts.enc"))

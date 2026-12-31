@@ -156,7 +156,7 @@ func (r *DriveSTRMEvents) prepareEventWork(ctx context.Context, consumer string,
 				known[value.SourceCID] = true
 				work.scopeCount++
 				work.knownScopes[value.SourceCID] = append(work.knownScopes[value.SourceCID], value.ID)
-				if len(indexedIDs) > 0 {
+				if !batch.Repair && len(indexedIDs) > 0 {
 					directories, err := r.service.Store.ListDriveSTRMDirectories(ctx, value.ID)
 					if err != nil {
 						return nil, err

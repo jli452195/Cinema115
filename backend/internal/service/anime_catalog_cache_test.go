@@ -32,7 +32,8 @@ func TestAnimeCatalogFreshnessAtQuarterBoundary(t *testing.T) {
 func TestAnimeCatalogFreshnessAcrossProviders(t *testing.T) {
 	now := time.Now().In(animeCatalogTimeZone)
 	current := animeCatalogSeason(now)
-	history := animeCatalogSeason(now.AddDate(0, -3, 0))
+	// 固定取月初，避免 12 月 31 日回推到不存在的 9 月 31 日后又跨回本季度。
+	history := animeCatalogSeason(time.Date(now.Year(), now.Month()-3, 1, 0, 0, 0, 0, animeCatalogTimeZone))
 	for _, provider := range []string{"mikan", "anibt", "garden"} {
 		for _, tc := range []struct {
 			name, season, keyword string

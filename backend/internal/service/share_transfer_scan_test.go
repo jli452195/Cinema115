@@ -268,6 +268,22 @@ func TestProbePlateauStillRequiresCompleteUniqueListing(t *testing.T) {
 	}
 }
 
+func TestProbeLoginFailureStopsPolling(t *testing.T) {
+	w := &ShareWorkflow{PollInterval: time.Millisecond}
+	calls := 0
+	list := w.transferPages(func(context.Context, string, int) (*p115.SharePage, error) {
+		calls++
+		if calls == 1 {
+			return transferTestPage(101, "1", "1"), nil
+		}
+		return nil, p115.ErrShareLoginRequired
+	})
+	err := w.untilBudget(context.Background(), time.Second, func(ctx context.Context) error { _, err := list(ctx, "1", 0); return err })
+	if calls != 2 || !errors.Is(err, p115.ErrShareLoginRequired) || errors.Is(err, errTransferDirectoryChanging) {
+		t.Fatal(calls, err)
+	}
+}
+
 func TestProbeCancellationAndBound(t *testing.T) {
 	w := &ShareWorkflow{PollInterval: time.Millisecond}
 	ctx := withReshareMetrics(context.Background())

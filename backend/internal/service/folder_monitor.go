@@ -25,9 +25,11 @@ type FolderMonitorStore interface {
 }
 
 type FolderMonitorClient interface {
-	DriveFiles(context.Context, string, int, string) (*p115.SharePage, error)
+	ReadDirectoryFiles(context.Context, string, string) (p115.DriveDirectory, []p115.ShareFile, error)
+	ProbeEmptyDirectory(context.Context, string, string) (p115.DriveDirectory, bool, error)
+	directoryMissingClient
 	CreateDirectory(context.Context, string, string, string) (string, error)
-	MoveEntries(context.Context, []string, string, string) error
+	MoveEntriesBatch(context.Context, []string, string, string) error
 	SendShare(context.Context, []string, string) (*p115.ShareInfo, error)
 	ConfigureShare(context.Context, *p115.ShareInfo, string, string) error
 	DeleteEntries(context.Context, []string, string) error
@@ -167,6 +169,7 @@ func copyMonitorRuntime(dst *model.FolderMonitor, src model.FolderMonitor) {
 	dst.GenerationTaskID, dst.GenerationSettings = src.GenerationTaskID, append(json.RawMessage(nil), src.GenerationSettings...)
 	dst.TaskPending, dst.TaskTrigger = src.TaskPending, src.TaskTrigger
 	dst.Stage, dst.ShareURL, dst.SharePassword = src.Stage, src.ShareURL, src.SharePassword
+	dst.ConfigSubmitted = src.ConfigSubmitted
 	dst.BatchIDs = append([]string(nil), src.BatchIDs...)
 	dst.BatchDirectoryID, dst.BatchDirectoryName, dst.BatchMoveIndex = src.BatchDirectoryID, src.BatchDirectoryName, src.BatchMoveIndex
 	dst.BatchCreationPending, dst.RecoveryMessage = src.BatchCreationPending, src.RecoveryMessage
@@ -593,11 +596,13 @@ func (s *FolderMonitorService) moveAndShare(ctx context.Context, value *model.Fo
 		}
 		pending = append(pending, id)
 	}
-	if len(pending) > 0 {
+	value.BatchMoveIndex = len(value.BatchIDs) - len(pending)
+	for len(pending) > 0 {
+		n := min(len(pending), p115.DriveMutationBatchLimit)
 		if err := s.Accounts.ValidatePrimary(value.AccountID); err != nil {
 			return s.failAt(ctx, value, "moving", err.Error())
 		}
-		if err := s.Client.MoveEntries(ctx, pending, value.BatchDirectoryID, account.Cookie); err != nil {
+		if err := s.Client.MoveEntriesBatch(ctx, pending[:n], value.BatchDirectoryID, account.Cookie); err != nil {
 			return s.failAt(ctx, value, "moving", "移动到临时目录失败："+err.Error())
 		}
 		batch, err = s.listRootEntries(ctx, value.BatchDirectoryID, account.Cookie)
@@ -608,13 +613,25 @@ func (s *FolderMonitorService) moveAndShare(ctx context.Context, value *model.Fo
 		for _, entry := range batch {
 			inBatch[entry.ID] = true
 		}
-		for _, id := range value.BatchIDs {
+		for _, id := range pending[:n] {
 			if !inBatch[id] {
 				return s.failAt(ctx, value, "moving", "移动结果尚未确认，请稍后重试")
 			}
 		}
+		value.BatchMoveIndex += n
+		pending = pending[n:]
+		if len(pending) > 0 {
+			if err := s.checkpoint(ctx, value); err != nil {
+				return err
+			}
+		}
 	}
-	value.BatchMoveIndex, value.Stage = len(value.BatchIDs), "sharing"
+	for _, id := range value.BatchIDs {
+		if !inBatch[id] {
+			return s.failAt(ctx, value, "moving", "本批条目已离开临时目录，请重新核对")
+		}
+	}
+	value.Stage = "sharing"
 	if err := s.checkpoint(ctx, value); err != nil {
 		return err
 	}
@@ -623,6 +640,7 @@ func (s *FolderMonitorService) moveAndShare(ctx context.Context, value *model.Fo
 }
 
 func (s *FolderMonitorService) resume(ctx context.Context, value *model.FolderMonitor, account P115Account) error {
+	resume := value.Stage == "configuring"
 	if value.Stage == "sharing" {
 		if len(value.BatchIDs) == 0 || value.BatchMoveIndex != len(value.BatchIDs) {
 			return s.failAt(ctx, value, "blocked", "本批搬运范围尚未确认，请核对临时目录")
@@ -639,7 +657,7 @@ func (s *FolderMonitorService) resume(ctx context.Context, value *model.FolderMo
 		if err != nil {
 			return s.failAt(ctx, value, "blocked", "创建批次分享结果待核对："+err.Error())
 		}
-		value.ShareURL, value.Stage = share.URL, "configuring"
+		value.ShareURL, value.Stage, value.ConfigSubmitted = share.URL, "configuring", new(bool)
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := s.checkpoint(saveCtx, value); err != nil {
@@ -654,7 +672,22 @@ func (s *FolderMonitorService) resume(ctx context.Context, value *model.FolderMo
 	if err := s.Accounts.ValidatePrimary(value.AccountID); err != nil {
 		return s.failAt(ctx, value, "configuring", err.Error())
 	}
-	if err := s.Client.ConfigureShare(ctx, share, value.SharePassword, account.Cookie); err != nil {
+	verified := false
+	if resume {
+		verified, err = verifySavedShare(ctx, s.Client, share, value.SharePassword, account.Cookie, value.ConfigSubmitted)
+	}
+	if err == nil && !verified {
+		if err := s.Accounts.ValidatePrimary(value.AccountID); err != nil {
+			return s.failAt(ctx, value, "configuring", err.Error())
+		}
+		*value.ConfigSubmitted = true
+		if err := s.checkpoint(ctx, value); err != nil {
+			return err
+		}
+		err = s.Client.ConfigureShare(ctx, share, value.SharePassword, account.Cookie)
+		*value.ConfigSubmitted = !shareConfigNotSent(err)
+	}
+	if err != nil {
 		return s.failAt(ctx, value, "configuring", "设置长期分享失败，源文件已保留："+err.Error())
 	}
 	value.ShareURL, value.Stage = share.URL, "shared"
@@ -705,7 +738,8 @@ func (s *FolderMonitorService) finishSharedBatch(ctx context.Context, value *mod
 }
 
 func (s *FolderMonitorService) listRootEntries(ctx context.Context, cid, cookie string) ([]p115.ShareFile, error) {
-	return listDriveEntries(ctx, s.Client, cid, cookie)
+	_, entries, err := s.Client.ReadDirectoryFiles(ctx, cid, cookie)
+	return entries, err
 }
 
 type drivePageLister interface {
@@ -729,27 +763,6 @@ func listDriveEntries(ctx context.Context, client drivePageLister, cid, cookie s
 		offset += len(page.Files)
 		if offset >= page.Count {
 			return entries, nil
-		}
-	}
-}
-
-func (s *FolderMonitorService) driveRootContains(ctx context.Context, cid, target, cookie string) (bool, error) {
-	for offset := 0; ; {
-		page, err := s.Client.DriveFiles(ctx, cid, offset, cookie)
-		if err != nil {
-			return false, err
-		}
-		if page == nil || page.Count < 0 || len(page.Files) == 0 && offset < page.Count {
-			return false, errors.New("115 目录分页不完整")
-		}
-		for _, file := range page.Files {
-			if file.ID == target {
-				return true, nil
-			}
-		}
-		offset += len(page.Files)
-		if offset >= page.Count {
-			return false, nil
 		}
 	}
 }

@@ -430,14 +430,16 @@ func (s *ED2KSTRMService) ResolveSource(ctx context.Context, claim strm.ED2K, al
 	if !known {
 		v = model.ED2KSTRMResource{SHA1: claim.SHA1, Size: claim.Size, Name: claim.Name}
 	}
-	f, err := s.findCurrent(ctx, v, a)
+	f, info, err := s.findCurrent(ctx, v, a)
 	if err != nil {
 		return nil, err
 	}
 	if f != nil {
-		info, err := s.Client.PickCodeInstantInfo(ctx, f.PickCode, a.Cookie)
-		if err != nil {
-			return nil, err
+		if info == nil {
+			info, err = s.Client.PickCodeInstantInfo(ctx, f.PickCode, a.Cookie)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if info.FileID != f.ID || info.Size != claim.Size || !strings.EqualFold(info.SHA1, claim.SHA1) {
 			return nil, generationInputError("校验来源身份不一致")

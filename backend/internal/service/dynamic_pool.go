@@ -258,6 +258,7 @@ func (p *DynamicPool) unlockSession(key string) {
 
 type PoolLease struct {
 	pool              *DynamicPool
+	sessionKey        string
 	Record            model.PlaybackPoolLease
 	Account           P115Account
 	closed            bool
@@ -281,12 +282,7 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 		return nil, ErrPoolCooling
 	}
 	counts := make(map[string]int, len(accounts))
-	uidCooling := make(map[string]bool, len(d.Health))
-	for _, h := range d.Health {
-		if h.State == "throttled" && h.Until > now {
-			uidCooling[h.UID] = true
-		}
-	}
+	uidCooling := poolThrottledUIDs(d, now)
 	counted := make(map[string]bool, len(d.Leases))
 	for k, l := range d.Leases {
 		if l.ExpiresAt <= now {
@@ -385,7 +381,7 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 		if !eligiblePoolAccount(a) {
 			continue
 		}
-		if pinned && (a.ID != target.AccountID || a.UID != target.UID) {
+		if pinned && (a.ID != target.AccountID || a.UID != target.UID) && !(previous.Issued && !previous.Stopped && reusesLease(a)) {
 			blockPoolUID(blocked, a.UID, "user_uid_pinned")
 			continue
 		}
@@ -416,7 +412,6 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 			continue
 		}
 		if reusesLease(a) {
-			req, _ := ctx.Value(poolRequestKey{}).(PoolRequest)
 			if previous.Stopped || req.userGeneration != 0 && previous.UserGeneration != req.userGeneration {
 				d.Generation++
 				previous.Generation = d.Generation
@@ -428,7 +423,7 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 				}
 			}
 			recordPoolCandidate(ctx, a.UID, "selected", "existing_lease", previous.Generation)
-			return p.newLease(previous, a, assignment, trackAssignment), nil
+			return p.newLease(key, previous, a, assignment, trackAssignment), nil
 		}
 		if mode == "draining" && !preferredSlot(a) {
 			blockPoolUID(blocked, a.UID, string(PoolDraining))
@@ -522,14 +517,12 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 			recordPoolCandidate(ctx, option.UID, "eligible", "lower_rank", 0)
 		}
 	}
-	if exists && previous.Issued {
-		// A previously issued CDN URL may remain in use even after failover.
-		previous.Stopped = true
-		previous.ExpiresAt = min(previous.ExpiresAt, p.now().Add(2*time.Minute).UnixMilli())
-		d.Leases[fmt.Sprintf("residual:%s:%d", key, previous.Generation)] = previous
-	}
 	d.Generation++
 	l := model.PlaybackPoolLease{Key: key, UserID: user, AccountID: a.ID, UID: a.UID, Revision: a.Revision, DirectoryID: a.PlaybackParentCID, Generation: d.Generation, ExpiresAt: p.now().Add(time.Duration(d.Settings.BudgetSeconds+5) * time.Second).UnixMilli()}
+	if exists && previous.Issued {
+		// 切换成功前保留原租约，失败时只需删除本次预占。
+		l.Key = fmt.Sprintf("pending:%s:%d", key, l.Generation)
+	}
 	l.ServerID, l.ActorEmbyID, l.BindingVersion = req.actor.server, req.actor.emby, req.actor.version
 	l.UserTarget = trackAssignment
 	l.SlotKey = slotKey
@@ -545,19 +538,19 @@ func (p *DynamicPool) reserve(ctx context.Context, key, user string, accounts []
 			l.ExpiresAt = p.now().Add(85 * time.Second).UnixMilli()
 		}
 	}
-	d.Leases[key] = l
+	d.Leases[l.Key] = l
 	if err := p.save(ctx, d); err != nil {
 		return nil, err
 	}
 	recordPoolCandidate(ctx, a.UID, "selected", "reserved", l.Generation)
-	return p.newLease(l, a, assignment, trackAssignment), nil
+	return p.newLease(key, l, a, assignment, trackAssignment), nil
 }
 
 // Called under mu. Foreground recovery and background probes share one gate;
 // the lease cleanup releases it, while the deadline bounds abandoned work.
-func (p *DynamicPool) newLease(record model.PlaybackPoolLease, a P115Account, assignment model.PlaybackPoolAssignment, tracked bool) *PoolLease {
+func (p *DynamicPool) newLease(key string, record model.PlaybackPoolLease, a P115Account, assignment model.PlaybackPoolAssignment, tracked bool) *PoolLease {
 	h := p.doc.Health[a.ID]
-	l := &PoolLease{pool: p, Record: record, Account: a, healthSequence: h.Sequence, assignment: assignment, trackAssignment: tracked}
+	l := &PoolLease{pool: p, sessionKey: key, Record: record, Account: a, healthSequence: h.Sequence, assignment: assignment, trackAssignment: tracked}
 	if h.State != "ready" {
 		l.recoveryUntil = p.now().Add(time.Duration(p.doc.Settings.BudgetSeconds+5) * time.Second)
 		p.probes[a.UID] = l.recoveryUntil
@@ -664,7 +657,7 @@ func (p *DynamicPool) reportChecked(ctx context.Context, a P115Account, err erro
 	h.NextProbe = p.now().Add(5*time.Minute + poolProbeJitter(a.ID)).UnixMilli()
 	if err != nil {
 		h.Failures = 1
-		if old.Revision == a.Revision {
+		if old.Revision == a.Revision && old.State == decision.Health {
 			h.Failures = min(old.Failures+1, 8)
 		}
 		h.State = decision.Health
@@ -736,7 +729,7 @@ func (l *PoolLease) Commit(ctx context.Context) error {
 	c.Stopped = false
 	c.ExpiresAt = p.now().Add(time.Duration(d.Settings.LeaseMinutes) * time.Minute).UnixMilli()
 	d.Leases[c.Key] = c
-	if err := l.commitAssignment(&d); err != nil {
+	if err := l.commitAssignment(&d, &c); err != nil {
 		return err
 	}
 	// A late successful request cannot clear a newer observed account failure.
@@ -775,7 +768,7 @@ func (l *PoolLease) Close() error {
 		return nil
 	}
 	l.closed = true
-	defer l.pool.unlockSession(l.Record.Key)
+	defer l.pool.unlockSession(l.sessionKey)
 	return l.releaseUnissued()
 }
 

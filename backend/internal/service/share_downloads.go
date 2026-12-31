@@ -46,8 +46,10 @@ type downloadShareRequest struct {
 	Manifest    []string         `json:"manifest"`
 	Files       []p115.ShareFile `json:"files"`
 	Attempted   bool             `json:"attempted,omitempty"`
-	Configured  bool             `json:"configured,omitempty"`
-	Generated   *ShareRunResult  `json:"generated,omitempty"`
+	// 仅显式 false 表示尚未尝试配置，旧记录缺少该字段时只读核实。
+	ConfigSubmitted *bool           `json:"configSubmitted,omitempty"`
+	Configured      bool            `json:"configured,omitempty"`
+	Generated       *ShareRunResult `json:"generated,omitempty"`
 }
 
 // A failed durable boundary must stop the worker, without saving over it.
@@ -155,12 +157,36 @@ func (s *ShareTasks) EnqueueDownloadShare(ctx context.Context, job OrganizeJob, 
 	return nil
 }
 
+// 回读被门控拦截不代表之前的设置请求未发送。
+func shareConfigNotSent(err error) bool {
+	var deferred *p115.CloudRequestDeferredError
+	return !errors.Is(err, p115.ErrShareConfigurationUnverified) && (errors.As(err, &deferred) || errors.Is(err, p115.ErrRateQueueFull))
+}
+
+func verifySavedShare(ctx context.Context, client any, share *p115.ShareInfo, password, cookie string, submitted *bool) (bool, error) {
+	verifier, ok := client.(interface {
+		VerifyShareConfiguration(context.Context, *p115.ShareInfo, string, string) error
+	})
+	if !ok || password == "" {
+		return false, p115.ErrShareConfigurationUnverified
+	}
+	if err := verifier.VerifyShareConfiguration(ctx, share, password, cookie); err != nil {
+		if submitted != nil && !*submitted && errors.Is(err, p115.ErrShareConfigurationMismatch) && !errors.Is(err, p115.ErrShareConfigurationUnverified) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w，请人工核对分享设置：%w", p115.ErrShareConfigurationUnverified, err)
+	}
+	share.Password, share.URL = password, "https://115cdn.com/s/"+url.PathEscape(share.Code)+"?password="+url.QueryEscape(password)
+	return true, nil
+}
+
 func (s *ShareTasks) prepareDownloadShare(ctx context.Context, task *model.ShareTask, req *shareTaskRequest) (context.Context, error) {
 	if s.OwnClient == nil {
 		return ctx, errors.New("分享 STRM 服务尚未初始化")
 	}
 	d, cookie := req.Download, generationCookie(ctx, s.Cookie)
-	if req.Input.URL == "" {
+	resume := req.Input.URL != ""
+	if !resume {
 		if d.Attempted {
 			return ctx, errors.New("创建分享的结果未确认，请核对 115 分享记录；不会重复创建分享")
 		}
@@ -184,7 +210,7 @@ func (s *ShareTasks) prepareDownloadShare(ctx context.Context, task *model.Share
 		}
 		manifest, shareRoots, files, err := scanShareTree(ctx, rootID, "正在核对本次分享文件", func(ctx context.Context, id string, offset int) (*p115.SharePage, error) {
 			return s.OwnClient.DriveFiles(ctx, id, offset, cookie)
-		})
+		}, nil)
 		if err != nil {
 			return ctx, err
 		}
@@ -207,8 +233,9 @@ func (s *ShareTasks) prepareDownloadShare(ctx context.Context, task *model.Share
 			return ctx, errors.New("115 未返回有效分享，结果未确认，请核对分享记录")
 		}
 		req.Input.URL = "https://115cdn.com/s/" + url.PathEscape(own.Code)
-		// Preserve the received password until ConfigureShare confirms the saved one.
+		// 设置核实前，保留创建分享时返回的提取码。
 		req.Input.Password = own.Password
+		d.ConfigSubmitted = new(bool)
 		task.ShareURL = req.Input.URL
 		if err := s.save(ctx, task, *req); err != nil {
 			return ctx, &shareCheckpointError{err}
@@ -218,24 +245,45 @@ func (s *ShareTasks) prepareDownloadShare(ctx context.Context, task *model.Share
 	if err != nil {
 		return ctx, err
 	}
-	share.Password = req.Input.Password
+	if req.Input.Password != "" {
+		share.Password = req.Input.Password
+	}
 	if !d.Configured {
 		if err := checkGenerationAccount(ctx); err != nil {
 			return ctx, err
 		}
 		if req.Settings.FixedSharePassword == "" {
-			password, err := newSharePassword("")
+			// 旧记录缺少目标密码时优先保留已有的分享密码。
+			var saved string
+			if resume {
+				saved = share.Password
+			}
+			req.Settings.FixedSharePassword, err = newSharePassword(saved)
 			if err != nil {
 				return ctx, err
 			}
-			// 随机码只生成一次，设置分享前持久保存，重试继续使用同一码。
-			req.Settings.FixedSharePassword = password
 			if err := s.save(ctx, task, *req); err != nil {
 				return ctx, &shareCheckpointError{err}
 			}
 		}
-		if err = s.OwnClient.ConfigureShare(ctx, share, req.Settings.FixedSharePassword, cookie); err != nil {
-			return ctx, fmt.Errorf("设置分享有效期与提取码: %w", err)
+		if resume {
+			d.Configured, err = verifySavedShare(ctx, s.OwnClient, share, req.Settings.FixedSharePassword, cookie, d.ConfigSubmitted)
+			if err != nil {
+				return ctx, err
+			}
+		}
+		if !d.Configured {
+			if err := checkGenerationAccount(ctx); err != nil {
+				return ctx, err
+			}
+			*d.ConfigSubmitted = true
+			if err := s.save(ctx, task, *req); err != nil {
+				return ctx, &shareCheckpointError{err}
+			}
+			if err := s.OwnClient.ConfigureShare(ctx, share, req.Settings.FixedSharePassword, cookie); err != nil {
+				*d.ConfigSubmitted = !shareConfigNotSent(err)
+				return ctx, fmt.Errorf("设置分享有效期与提取码: %w", err)
+			}
 		}
 		d.Configured = true
 		req.Input.Password = share.Password
@@ -283,11 +331,8 @@ func (s *ShareTasks) cleanupDownloadShare(ctx context.Context, task *model.Share
 	if s.OwnClient == nil {
 		return errors.New("STRM 已生成，目录尚未回收：分享 STRM 服务尚未初始化")
 	}
-	if err := checkGenerationAccount(ctx); err != nil {
-		return err
-	}
 	reportGeneration(ctx, "deleting", "STRM 与元数据已生成，正在将本次整理目录移入回收站")
-	if err := s.OwnClient.DeleteDirectory(ctx, d.DirectoryID, generationCookie(ctx, s.Cookie)); err != nil {
+	if err := deleteShareDirectory(ctx, s.OwnClient, d.DirectoryID, d.Directory, generationCookie(ctx, s.Cookie), 0, nil); err != nil {
 		return fmt.Errorf("STRM 已生成，但本次整理目录回收未确认；重试仅清理此目录: %w", err)
 	}
 	d.Generated.Cleaned, result.Cleaned = true, true

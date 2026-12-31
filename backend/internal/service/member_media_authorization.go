@@ -213,6 +213,14 @@ func (s *MemberPlaybackService) beginMediaAuthorizationTracked(ctx context.Conte
 	req.Device = playbackDeviceForMember(r.ServerID, r.UserID, req.Device)
 	req.Session, req.Client = playbackSessionKeys(r, c.ServerID, id, req.Session, req.Client)
 	req.actor = playbackActor{c.ServerID, id, r.UserID, binding.CreatedAt}
+	// 只有动态池允许跨轮重试，须在访问任何网盘前核对首轮主体和来源。
+	if attempts, _ := ctx.Value(poolAttemptsKey{}).(*PoolAttempts); attempts != nil {
+		if attempts.actor.member == "" {
+			attempts.actor, attempts.source, attempts.proxyRevision = req.actor, r.Source, r.ProxyPlaybackRevision
+		} else if attempts.actor != req.actor || attempts.source != r.Source || !download && attempts.proxyRevision != r.ProxyPlaybackRevision {
+			return nil, ErrAccountChanged
+		}
+	}
 	if binding.MemberID != "" || c.secondary != nil {
 		// 防止已解绑请求在退休事务完成后又创建旧主体的租约。
 		req.bindingCurrent = func() bool {

@@ -325,9 +325,6 @@ func (r *DriveSTRMEvents) check(ctx context.Context) error {
 	events := make([]p115.LifeEvent, 0, 64)
 	seen := make(map[string]bool)
 	repair := false
-	queueRoots := func() {
-		repair = true
-	}
 	for offset := 0; ; {
 		limit := 1000
 		if offset == 0 {
@@ -368,7 +365,7 @@ func (r *DriveSTRMEvents) check(ctx context.Context) error {
 		}
 		if cursor == "" {
 			// 首次建立基线后分别补扫，已运行的旧扫描不能代替本轮交接。
-			queueRoots()
+			repair = true
 			break
 		}
 		offset += len(page.Events)
@@ -377,8 +374,8 @@ func (r *DriveSTRMEvents) check(ctx context.Context) error {
 		}
 		if len(page.Events) == 0 || offset >= 10000 || offset >= page.Count {
 			// 历史截断或清空时补扫一次，空历史基线设为零，避免闲置时重复全扫。
-			if watermark > 0 {
-				queueRoots()
+			if watermark > 0 || offset < page.Count {
+				repair = true
 				if offset == 0 {
 					latest = 0
 				}

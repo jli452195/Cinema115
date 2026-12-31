@@ -145,7 +145,7 @@ func (s *ED2KRelayService) Submit(ctx context.Context, in ED2KRelayInput) (model
 		return zero, generationInputError("中转文件或目标参数无效")
 	}
 	a, err := s.members.accounts.Primary(in.PrimaryAccountID)
-	if err != nil || !relayPrimary(a) || in.PrimaryRevision != 0 && a.Revision != in.PrimaryRevision {
+	if err != nil || !relayPrimary(a) || in.PrimaryRevision != 0 && (in.PrimaryRevision < a.credentialRevision() || in.PrimaryRevision > a.Revision) {
 		return zero, ErrAccountChanged
 	}
 	id, err := organizeToken()
@@ -208,7 +208,7 @@ func (s *ED2KRelayService) primary(j *model.ED2KRelayJob) (P115Account, bool) {
 func (s *ED2KRelayService) executor(a model.ED2KRelayAttempt) (P115Account, bool) {
 	v, err := s.members.accounts.Get(a.ExecutorAccountID)
 	primary, _ := s.members.accounts.Get(s.members.accounts.PrimaryID())
-	return v, err == nil && relayAdmin(v) && v.UID != primary.UID && v.UID != "" && v.UID == a.ExecutorUID && v.Revision == a.ExecutorRevision && p115.CookieUserID(v.Cookie) == v.UID && ed2kCredentialScope(v) == a.ExecutorCredentialScope
+	return v, err == nil && relayAdmin(v) && v.UID != primary.UID && v.UID != "" && v.UID == a.ExecutorUID && v.credentialRevision() == a.ExecutorRevision && p115.CookieUserID(v.Cookie) == v.UID && ed2kCredentialScope(v) == a.ExecutorCredentialScope
 }
 
 func (s *ED2KRelayService) save(ctx context.Context, j *model.ED2KRelayJob) error {
@@ -778,7 +778,12 @@ func (s *MemberPlaybackService) SetED2KRelay(ctx context.Context, id string, ena
 		if d.Accounts == nil {
 			d.Accounts = make(map[string]model.PlaybackPoolAccount)
 		}
-		d.Accounts[id] = model.PlaybackPoolAccount{ED2KRelayEnabled: true, ED2KRelayUID: a.UID, ED2KRelayEpoch: a.RelayEpoch}
+		binding := d.Accounts[id]
+		if !binding.ED2KRelayEnabled || binding.ED2KRelayUID != a.UID || binding.ED2KRelayEpoch != a.RelayEpoch {
+			// 撤权后重新开启不能让旧尝试恢复写入权，原凭据仍可用于收尾。
+			d.Generation++
+			d.Accounts[id] = model.PlaybackPoolAccount{ED2KRelayEnabled: true, ED2KRelayUID: a.UID, ED2KRelayEpoch: a.RelayEpoch, ED2KRelayGrant: d.Generation}
+		}
 	} else {
 		delete(d.Accounts, id)
 	}
@@ -791,6 +796,7 @@ func (s *MemberPlaybackService) relayView(v *PoolAccountView, a, primary P115Acc
 	v.ED2KRelayHint = relayEligible(a, primary, p.doc.Modes[a.ID])
 	v.ED2KRelayEligible = v.ED2KRelayHint == ""
 	binding := p.doc.Accounts[a.ID]
+	v.relayGrant = binding.ED2KRelayGrant
 	// 仅正常分配中的小号可保留授权，临时登录失效时也允许主动关闭。
 	v.ED2KRelayEnabled = relayAdmin(a) && a.UID != "" && a.Cookie != "" && (p.doc.Modes[a.ID] == "" || p.doc.Modes[a.ID] == "enabled") && binding.ED2KRelayEnabled && binding.ED2KRelayUID == a.UID && binding.ED2KRelayEpoch == a.RelayEpoch
 	if h := p.doc.Health[a.ID]; h.Revision == a.Revision && h.State == "invalid_credentials" {

@@ -19,8 +19,9 @@ import (
 // 授权代次与账号在同一事务保存，不进入公开的账号摘要。
 type storedAccountSummary struct {
 	model.P115Summary
-	RelayEpoch       uint64 `json:"relayEpoch,omitempty"`
-	RecycleEncrypted []byte `json:"recycleEncrypted,omitempty"`
+	CredentialRevision uint64 `json:"credentialRevision,omitempty"`
+	RelayEpoch         uint64 `json:"relayEpoch,omitempty"`
+	RecycleEncrypted   []byte `json:"recycleEncrypted,omitempty"`
 }
 
 // 使用独立的附加认证数据隔离 Cookie 与回收站密文，同时绑定账号编号和网盘身份。
@@ -77,7 +78,7 @@ func OpenP115AccountsSQLite(ctx context.Context, db *storage.Store, dir, secret 
 					return nil, errors.New("115 回收站配置无法解密")
 				}
 			}
-			doc.Accounts = append(doc.Accounts, P115Account{RecycleClean: recycle, Summary: summary.P115Summary, RelayEpoch: summary.RelayEpoch, LoginClient: row.LoginClient, Ownership: row.Ownership, OwnerUserID: row.OwnerUserID, Primary: row.Primary, UID: row.UID, ID: row.ID, Name: row.Name, Cookie: string(cookie), Revision: row.Revision, PlaybackParentCID: row.PlaybackParentCID})
+			doc.Accounts = append(doc.Accounts, P115Account{RecycleClean: recycle, Summary: summary.P115Summary, RelayEpoch: summary.RelayEpoch, CredentialRevision: summary.CredentialRevision, LoginClient: row.LoginClient, Ownership: row.Ownership, OwnerUserID: row.OwnerUserID, Primary: row.Primary, UID: row.UID, ID: row.ID, Name: row.Name, Cookie: string(cookie), Revision: row.Revision, PlaybackParentCID: row.PlaybackParentCID})
 		}
 		raw, err := json.Marshal(doc)
 		if err != nil {
@@ -148,7 +149,7 @@ func (s *sqliteAccountStore) save(ctx context.Context, value string, member ...m
 		}
 		// 将密文绑定配置编号，防止两行密文被交换后仍能解密。
 		sealed := s.aead.Seal(nonce, nonce, []byte(account.Cookie), []byte(account.ID))
-		stored := storedAccountSummary{P115Summary: account.Summary, RelayEpoch: account.RelayEpoch}
+		stored := storedAccountSummary{P115Summary: account.Summary, RelayEpoch: account.RelayEpoch, CredentialRevision: account.CredentialRevision}
 		if account.RecycleClean != (P115RecycleClean{}) {
 			raw, err := json.Marshal(account.RecycleClean)
 			if err != nil {

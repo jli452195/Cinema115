@@ -543,6 +543,13 @@ func (h *embyProxyHandler) embyJSON(ctx context.Context, token, stage, path stri
 
 // No administrative API key is used: every redirect is authorized as the requesting Emby user.
 func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item string, fallback bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	server, token := h.config.PlaybackServer(), embyToken(r)
+	if !embyProxyID.MatchString(item) || token == "" || len(token) > 2048 {
+		http.Error(w, "缺少有效的 Emby 播放凭据", http.StatusUnauthorized)
+		return
+	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
@@ -553,14 +560,22 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 		}
 	}()
 	ctx = context.WithValue(ctx, poolRedirectStartedKey{}, started)
+	// 整次请求固定实际用户、主账号及校验来源，故障重试只重新选择池目标。
+	userID := h.identities.UserID(server, token)
+	sourceAccount, _ := h.accounts.Get(h.accounts.PrimaryID())
+	var cacheSnapshot service.PlaybackCacheSnapshot
+	if h.cache != nil {
+		cacheSnapshot = h.cache.SnapshotForServer(server)
+	}
 	if h.cache != nil && h.cache.Members != nil && h.cache.Members.Pool != nil {
 		settings := h.cache.Members.Pool.Settings()
-		if h.cache.Members.IsPoolUser(h.config.PlaybackServer(), h.identities.UserID(h.config.PlaybackServer(), embyToken(r))) {
+		var poolUser bool
+		ctx, poolUser = h.cache.Members.WithRedirectPoolAttempts(ctx, server, userID, settings.MaxAttempts)
+		if poolUser {
 			var poolCancel context.CancelFunc
 			ctx, poolCancel = context.WithTimeout(ctx, time.Duration(settings.BudgetSeconds)*time.Second)
 			defer poolCancel()
 		}
-		ctx = service.WithPoolAttempts(ctx, settings.MaxAttempts)
 		var diagnostic *service.PoolDiagnostic
 		var apiTrace *p115.BudgetTrace
 		if service.ProxyDebugEnabled(ctx) {
@@ -568,7 +583,7 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 			ctx, apiTrace = p115.WithBudgetTrace(ctx)
 		}
 		defer func() {
-			if !h.cache.Members.IsPoolUser(h.config.PlaybackServer(), h.identities.UserID(h.config.PlaybackServer(), embyToken(r))) {
+			if !poolUser {
 				return
 			}
 			if apiTrace != nil {
@@ -586,15 +601,17 @@ func (h *embyProxyHandler) redirect(w http.ResponseWriter, r *http.Request, item
 		}()
 	}
 	r = r.WithContext(ctx)
-	for {
-		if !h.redirectAttempt(w, r, item, fallback) {
+	for h.redirectAttempt(w, r, item, fallback, userID, sourceAccount, cacheSnapshot) {
+		current, _ := h.accounts.Get(h.accounts.PrimaryID())
+		if h.identities.UserID(server, token) != userID || current.ID != sourceAccount.ID || current.Revision != sourceAccount.Revision || !h.cache.Members.IsPoolUser(server, userID) {
+			http.Error(w, "播放来源绑定已变化，请重新发起播放", http.StatusForbidden)
 			return
 		}
 		fallback = false
 	}
 }
 
-func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Request, item string, fallback bool) bool {
+func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Request, item string, fallback bool, userID string, sourceAccount service.P115Account, cacheSnapshot service.PlaybackCacheSnapshot) bool {
 	timing := h.newPlaybackTimeline(r.Context())
 	defer timing.finish()
 	started := time.Now()
@@ -614,28 +631,15 @@ func (h *embyProxyHandler) redirectAttempt(w http.ResponseWriter, r *http.Reques
 		http.Error(w, message, status)
 	}
 	h.logs.Add(r.Context(), "INFO", "开始直链"+kind+"解析，方法="+r.Method+"，条目="+proxyLogID(item)+"，媒体源="+proxyLogID(proxyQuery(r.URL.Query(), "MediaSourceId"))+"，账号配置="+proxyLogID(h.config.AccountID))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
 	token := embyToken(r)
-	if !embyProxyID.MatchString(item) || token == "" || len(token) > 2048 {
-		fail("缺少有效的 Emby 播放凭据", 401)
-		return false
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	// Capture credentials once, before any I/O; configuration changes cannot switch this request's account.
-	sourceAccount, _ := h.accounts.Get(h.accounts.PrimaryID())
-	var cacheSnapshot service.PlaybackCacheSnapshot
-	if h.cache != nil {
-		cacheSnapshot = h.cache.SnapshotForServer(h.config.PlaybackServer())
-	}
 	cookie := sourceAccount.Cookie
 	sourceAccountLabel := service.PlaybackAccountLabel(sourceAccount.Name, p115.CookieUserID(cookie), sourceAccount.ID)
 	var user emby.ManagedUser
 	var authorization *service.MediaAuthorization
 	timing.next("Emby 用户权限查询")
 	h.logs.Add(ctx, "DEBUG", "开始校验 Emby 用户身份与"+kind+"权限")
-	userID := h.identities.UserID(h.config.PlaybackServer(), token)
 	if !embyProxyID.MatchString(userID) {
 		fail("尚未记录此 Emby 登录身份，请在播放器中通过 302 反代地址退出并重新登录一次", 401)
 		return false

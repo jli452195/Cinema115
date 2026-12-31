@@ -15,6 +15,9 @@ func TestSnapshotPendingClassificationAndCookie(t *testing.T) {
 	}{
 		{"pending", "/share/snap", `{"state":false,"error":"正在生成文件快照"}`, true, false},
 		{"message", "/share/snap", `{"state":false,"message":"正在生成文件快照"}`, true, false},
+		{"secondary", "/share/snap", `{"state":false,"error":"失败","error_msg":"正在生成文件快照"}`, true, false},
+		{"later", "/share/snap", `{"state":false,"error":"请稍后再试","msg":"正在生成文件快照"}`, true, false},
+		{"expired login", "/share/snap", `{"state":false,"error":"登录失效","msg":"正在生成文件快照"}`, false, false},
 		{"login", "/share/snap", `{"state":false,"error":"请重新登录"}`, false, false},
 		{"review", "/share/snap", `{"state":false,"error":"分享审核中"}`, false, true},
 		{"other_endpoint", "/files", `{"state":false,"error":"正在生成文件快照"}`, false, false},
@@ -42,5 +45,30 @@ func TestSnapshotPendingClassificationAndCookie(t *testing.T) {
 				t.Fatalf("文件名被误判: %v", err)
 			}
 		})
+	}
+}
+
+func TestShareErrorPriority(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want error
+	}{
+		{`{"state":false,"error":"失败","error_msg":"链接已失效"}`, ErrShareExpired},
+		{`{"state":false,"message":"链接已失效","msg":"登录失效"}`, ErrShareLoginRequired},
+		{`{"state":false,"error":"链接已失效","error_msg":"请求过于频繁"}`, ErrShareThrottled},
+		{`{"state":false,"msg":"链接已失效","message":"提取码错误"}`, ErrSharePassword},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(tc.body)) }))
+		client := newTestShareClient()
+		client.WebURL = server.URL
+		share := &ShareInfo{Code: "source"}
+		_, readErr := client.List(context.Background(), share, "0", 0, "")
+		writeErr := client.ReceiveShare(context.Background(), share, []string{"12"}, "0", "cookie")
+		server.Close()
+		for _, err := range []error{readErr, writeErr} {
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrShareExpired) != (tc.want == ErrShareExpired) {
+				t.Fatal(tc.body, err)
+			}
+		}
 	}
 }

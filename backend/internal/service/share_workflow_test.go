@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,7 +61,7 @@ func (f *transferFake) List(_ context.Context, share *p115.ShareInfo, cid string
 	if share.Code == "own" && cid == "0" {
 		f.newSnapshots++
 		if f.fail == "snapshot" || f.newSnapshots == 1 {
-			return nil, errors.New("快照生成中")
+			return nil, p115.ErrShareSnapshotPending
 		}
 	}
 	if cid == "0" || cid == "" {
@@ -273,7 +274,7 @@ func TestShareWorkflowDeleteBusy(t *testing.T) {
 			f.deleteErr = func() error {
 				calls++
 				if calls <= tc.busy {
-					target := fmt.Sprintf("其他目录%d", calls)
+					target := "Cinema115-临时-xxx"
 					if tc.name == "本目录正在删除" {
 						target = workflowJobs(t, w)[0].DirectoryName
 					}
@@ -294,6 +295,21 @@ func TestShareWorkflowDeleteBusy(t *testing.T) {
 				t.Fatal(job.LastError)
 			}
 		})
+	}
+}
+
+func TestTransferPollStopsOnTerminalErrors(t *testing.T) {
+	w := &ShareWorkflow{PollInterval: time.Millisecond}
+	for _, cause := range []error{p115.ErrShareExpired, &p115.HTTPError{Status: 401}, &p115.HTTPError{Status: 403}, &p115.HTTPError{Status: 429}, generationInputError("配置无效"), errors.New("未知拒绝"), &p115.HTTPError{Status: 503}, io.ErrUnexpectedEOF} {
+		calls := 0
+		err := w.untilBudget(context.Background(), time.Second, func(context.Context) error { calls++; return cause })
+		want := 1
+		if httpErr, ok := cause.(*p115.HTTPError); ok && httpErr.Status == 503 || cause == io.ErrUnexpectedEOF {
+			want = 3
+		}
+		if !errors.Is(err, cause) || calls != want {
+			t.Fatal(err, calls)
+		}
 	}
 }
 

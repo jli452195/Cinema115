@@ -3,12 +3,64 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"strm115/backend/internal/client/p115"
 	"strm115/backend/internal/model"
 )
+
+func (f *folderMonitorClientFake) MoveEntriesBatch(ctx context.Context, ids []string, cid, cookie string) error {
+	return f.MoveEntries(ctx, ids, cid, cookie)
+}
+
+func (f *folderMonitorClientFake) ReadDirectoryFiles(ctx context.Context, cid, cookie string) (p115.DriveDirectory, []p115.ShareFile, error) {
+	page, err := f.DriveFiles(ctx, cid, 0, cookie)
+	if err != nil {
+		return p115.DriveDirectory{}, nil, err
+	}
+	return p115.DriveDirectory{CID: cid}, page.Files, nil
+}
+
+func (f *folderMonitorClientFake) ProbeEmptyDirectory(ctx context.Context, id, cookie string) (p115.DriveDirectory, bool, error) {
+	for parent, children := range f.drive {
+		for _, child := range children {
+			if child.Directory && child.ID == id {
+				return p115.DriveDirectory{CID: id, ParentCID: parent, Name: child.Name}, len(f.drive[id]) == 0, nil
+			}
+		}
+	}
+	return p115.DriveDirectory{}, false, p115.ErrDriveFileMissing
+}
+
+func (f *folderMonitorClientFake) DirectoryMissing(_ context.Context, id, _ string) (bool, error) {
+	_, ok := f.drive[id]
+	return !ok, nil
+}
+
+func TestFolderMonitorBatchesMoves(t *testing.T) {
+	svc, client, _, value := newMonitorScheduleTest(t)
+	ctx := context.Background()
+	client.drive["100"] = nil
+	for i := range 1000 {
+		client.drive["100"] = append(client.drive["100"], p115.ShareFile{ID: fmt.Sprint(1000 + i), Name: fmt.Sprintf("film%d.mkv", i), Size: 10})
+	}
+	if err := svc.ScanNow(ctx, value.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.runDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.moveCalls) != 20 || len(client.shareCalls) != 1 || len(client.shareCalls[0]) != 1000 {
+		t.Fatal("千项搬运应分为 20 包并统一分享", len(client.moveCalls), len(client.shareCalls))
+	}
+	for _, ids := range client.moveCalls {
+		if len(ids) != 50 {
+			t.Fatal("批量搬运数量异常", len(ids))
+		}
+	}
+}
 
 type recoveryClient struct {
 	*folderMonitorClientFake
@@ -89,7 +141,7 @@ func TestFolderRecoveryClaimRejectsConcurrentMutations(t *testing.T) {
 }
 
 func (c *recoveryClient) DirectoryMissing(context.Context, string, string) (bool, error) {
-	return c.missing, c.missingErr
+	return c.missing || len(c.deleted) != 0, c.missingErr
 }
 func (c *recoveryClient) CreateDirectory(ctx context.Context, parent, name, cookie string) (string, error) {
 	if c.beforeCreate != nil {
@@ -101,11 +153,16 @@ func (c *recoveryClient) CreateDirectory(ctx context.Context, parent, name, cook
 	}
 	return id, err
 }
-func (c *recoveryClient) DriveFiles(ctx context.Context, id string, offset int, cookie string) (*p115.SharePage, error) {
+func (c *recoveryClient) ProbeEmptyDirectory(ctx context.Context, id, cookie string) (p115.DriveDirectory, bool, error) {
 	if c.beforeRead != nil {
 		c.beforeRead(id)
 	}
-	return c.folderMonitorClientFake.DriveFiles(ctx, id, offset, cookie)
+	if c.driveHook != nil {
+		if err := c.driveHook(ctx, id, 0, cookie); err != nil {
+			return p115.DriveDirectory{}, false, err
+		}
+	}
+	return c.folderMonitorClientFake.ProbeEmptyDirectory(ctx, id, cookie)
 }
 
 func failedRecoveryBatch(t *testing.T) (*FolderMonitorService, *recoveryClient, model.FolderMonitor) {
@@ -127,6 +184,14 @@ func TestFolderRecoveryOnlyRecyclesEmptyOwnedDirectory(t *testing.T) {
 	svc, client, value := failedRecoveryBatch(t)
 	client.drive["0"] = append(client.drive["0"], p115.ShareFile{ID: "901", Name: "Cinema115-临时-unrelated", Directory: true})
 	client.drive["901"] = nil
+	reads := 0
+	client.driveHook = func(_ context.Context, id string, _ int, _ string) error {
+		reads++
+		if id != "900" || reads != 1 {
+			t.Fatal("已知目录只应按原编号探测一次", id, reads)
+		}
+		return nil
+	}
 	result, err := svc.Recover(context.Background(), value.ID, value.LogTaskID)
 	if err != nil {
 		t.Fatal(err)
@@ -148,8 +213,24 @@ func TestFolderRecoveryOnlyRecyclesEmptyOwnedDirectory(t *testing.T) {
 	}
 }
 
+func TestFolderRecoveryPreservesPartialMove(t *testing.T) {
+	svc, client, value := failedRecoveryBatch(t)
+	ctx := context.Background()
+	value.Stage, value.BatchIDs, value.BatchMoveIndex = "moving", []string{"15", "11"}, 1
+	if err := svc.Store.SaveFolderMonitor(ctx, value); err != nil {
+		t.Fatal(err)
+	}
+	client.drive["900"] = []p115.ShareFile{{ID: "15", Name: "movie.mkv", Size: 10}}
+	if _, err := svc.Recover(ctx, value.ID, value.LogTaskID); err == nil || len(client.deleted) != 0 {
+		t.Fatal("未保留部分移动的目录", err)
+	}
+	if got := loadMonitor(t, svc, value.ID); got.Stage != "moving" || got.BatchMoveIndex != 1 || svc.ScanNow(ctx, value.ID) != nil {
+		t.Fatal("非空目录核对后应能继续搬运", got.Stage, got.BatchMoveIndex)
+	}
+}
+
 func TestFolderRecoveryPreservesNonemptyMovedAndUnknownDirectory(t *testing.T) {
-	for _, scenario := range []string{"nonempty", "moved", "unknown", "account-cleared", "account-replaced", "stale", "running", "new-arrival"} {
+	for _, scenario := range []string{"nonempty", "moved", "unknown", "account-cleared", "account-replaced", "stale", "running", "renamed"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc, client, value := failedRecoveryBatch(t)
 			taskID := value.LogTaskID
@@ -177,16 +258,8 @@ func TestFolderRecoveryPreservesNonemptyMovedAndUnknownDirectory(t *testing.T) {
 				taskID = "old"
 			case "running":
 				svc.running[value.ID] = true
-			case "new-arrival":
-				reads := 0
-				client.beforeRead = func(id string) {
-					if id == "900" {
-						reads++
-						if reads == 2 {
-							client.drive[id] = []p115.ShareFile{{ID: "16", Name: "new.mkv", Size: 10}}
-						}
-					}
-				}
+			case "renamed":
+				client.drive["0"][0].Name = "other"
 			}
 			if _, err := svc.Recover(context.Background(), value.ID, taskID); err == nil {
 				t.Fatal("unsafe recovery accepted")
@@ -328,6 +401,25 @@ func TestFolderRecoveryRetiresLinkedTaskBeforeCleanup(t *testing.T) {
 	if err := tasks.Store.SaveShareTask(ctx, task); err != nil {
 		t.Fatal(err)
 	}
+	fake.drive["900"] = []p115.ShareFile{{ID: "41", Name: "已有.mkv"}}
+	if _, err := svc.Recover(ctx, value.ID, value.LogTaskID); err == nil {
+		t.Fatal("非空目录不能回收")
+	}
+	if current, err := tasks.Store.GetShareTask(ctx, task.ID); err != nil || current.Status != "failed" {
+		t.Fatal("非空目录不应提前停用关联任务", err)
+	}
+	fake.drive["900"] = nil
+	client := &recoveryClient{folderMonitorClientFake: fake}
+	svc.Client = client
+	client.beforeRead = func(id string) {
+		if current, err := tasks.Store.GetShareTask(ctx, task.ID); err == nil && current.Status == "cancelled" {
+			fake.drive[id] = []p115.ShareFile{{ID: "42", Name: "迟到.mkv"}}
+		}
+	}
+	if _, err := svc.Recover(ctx, value.ID, value.LogTaskID); err == nil || len(fake.deleted) != 0 || len(fake.drive["900"]) != 1 {
+		t.Fatal("停用批次后未在删除前核验迟到文件", err)
+	}
+	client.beforeRead, fake.drive["900"] = nil, nil
 	if _, err := svc.Recover(ctx, value.ID, value.LogTaskID); err != nil {
 		t.Fatal(err)
 	}

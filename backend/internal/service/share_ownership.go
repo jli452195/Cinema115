@@ -34,6 +34,16 @@ type generationSnapshot struct {
 	Pages     map[generationSnapshotPageKey]*p115.SharePage
 }
 
+var errSourceRead = errors.New("读取原分享")
+
+// 仅在尚未创建临时目录的只读阶段标记，转存请求返回同类错误时不得重投。
+func sourceReadError(err error) error {
+	if errors.Is(err, p115.ErrShareUnderReview) {
+		err = errors.Join(err, errSourceShareReview)
+	}
+	return fmt.Errorf("%w: %w", errSourceRead, err)
+}
+
 // 单条和批次使用同一次带 Cookie 的目录响应判断归属及审核，禁止用提取码猜测归属。
 func (w *ShareWorkflow) inspectSource(ctx context.Context, share *p115.ShareInfo, cid, cookie string) (*p115.SharePage, bool, error) {
 	uid := p115.CookieUserID(cookie)
@@ -44,17 +54,14 @@ func (w *ShareWorkflow) inspectSource(ctx context.Context, share *p115.ShareInfo
 		return w.Client.ListForTransfer(ctx, share, cid, offset, cookie)
 	})(ctx, cid, 0)
 	if err != nil {
-		if errors.Is(err, p115.ErrShareUnderReview) {
-			err = errors.Join(err, errSourceShareReview)
-		}
-		return nil, false, fmt.Errorf("读取原分享: %w", err)
+		return nil, false, sourceReadError(err)
 	}
 	if page == nil {
-		return nil, false, errors.New("115 未返回原分享目录")
+		return nil, false, sourceReadError(errors.New("115 未返回原分享目录"))
 	}
 	owner, err := strconv.ParseUint(page.OwnerID, 10, 64)
 	if err != nil || owner == 0 {
-		return nil, false, errors.New("115 未返回有效的分享者 user_id，无法判断归属，已停止本条任务")
+		return nil, false, sourceReadError(errors.New("115 未返回有效的分享者 user_id，无法判断归属，已停止本条任务"))
 	}
 	return page, strconv.FormatUint(owner, 10) == uid, nil
 }
