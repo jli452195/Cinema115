@@ -48,6 +48,12 @@ func (c *ShareClient) ReceiveCooldown(cookie string) time.Time {
 	return time.Time{}
 }
 
+func (c *ShareClient) ClearReceiveCooldown(cookie string) {
+	c.receiveMu.Lock()
+	defer c.receiveMu.Unlock()
+	delete(c.receiveUntil, CookieUserID(cookie))
+}
+
 func (c *ShareClient) ReceiveShare(ctx context.Context, share *ShareInfo, ids []string, cid, cookie string) error {
 	if !validDriveID(cid, true) || len(ids) == 0 || len(ids) > 100 {
 		return fmt.Errorf("转存参数无效")
@@ -81,14 +87,10 @@ func (c *ShareClient) ReceiveShare(ctx context.Context, share *ShareInfo, ids []
 		if err == nil {
 			delete(c.receiveUntil, uid)
 		} else if errors.Is(err, ErrReceiveRestricted) {
-			delay := 24 * time.Hour
-			if prev := c.receiveUntil[uid]; !prev.IsZero() && time.Since(prev) < 2*time.Hour {
-				delay = 2 * time.Hour
-			}
 			if c.receiveUntil == nil {
 				c.receiveUntil = make(map[string]time.Time)
 			}
-			c.receiveUntil[uid] = time.Now().Add(delay)
+			c.receiveUntil[uid] = time.Now().Add(2 * time.Hour)
 			err = fmt.Errorf("%w，预计 %s 可重试", err, c.receiveUntil[uid].Format(time.DateTime))
 		}
 		return raw, err

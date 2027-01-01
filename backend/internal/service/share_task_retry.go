@@ -152,6 +152,10 @@ type ShareRetryResult struct {
 
 // RetryReason 旧版等待任务沿用已经通过安全检查的调度约定，不解析错误文案。
 func (s *ShareTasks) RetryReason(task model.ShareTask) string {
+	return s.retryReason(task, &shareTaskRequest{})
+}
+
+func (s *ShareTasks) retryReason(task model.ShareTask, req *shareTaskRequest) string {
 	if task.Source == fillLogSource {
 		return "补集仅处理选中的单集，请在补集入口重新预览"
 	}
@@ -160,8 +164,7 @@ func (s *ShareTasks) RetryReason(task model.ShareTask) string {
 	default:
 		return "任务正在执行、已经成功或执行进度不确定，不能重试"
 	}
-	var req shareTaskRequest
-	if json.Unmarshal(task.Request, &req) != nil || req.Input.URL == "" && req.Download == nil {
+	if json.Unmarshal(task.Request, req) != nil || req.Input.URL == "" && req.Download == nil {
 		return "缺少可恢复的请求信息"
 	}
 	if req.BlockReason != "" {
@@ -192,6 +195,7 @@ func (s *ShareTasks) RetryReason(task model.ShareTask) string {
 func (s *ShareTasks) RetryTasks(ctx context.Context, ids []string) ([]ShareRetryResult, error) {
 	results := make([]ShareRetryResult, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
+	reshareAccounts := make(map[string]bool)
 	for _, id := range ids {
 		if seen[id] {
 			continue
@@ -204,7 +208,8 @@ func (s *ShareTasks) RetryTasks(ctx context.Context, ids []string) ([]ShareRetry
 			results = append(results, result)
 			continue
 		}
-		if reason := s.RetryReason(task); reason != "" {
+		var req shareTaskRequest
+		if reason := s.retryReason(task, &req); reason != "" {
 			result.Reason = reason
 			results = append(results, result)
 			continue
@@ -218,8 +223,15 @@ func (s *ShareTasks) RetryTasks(ctx context.Context, ids []string) ([]ShareRetry
 		result.Accepted = accepted
 		if !accepted {
 			result.Reason = "任务状态已变化，请刷新后查看"
+		} else if req.Input.Mode == "reshare" && req.ReshareCleanup == nil {
+			reshareAccounts[req.Settings.AccountID] = true
 		}
 		results = append(results, result)
+	}
+	if client, ok := s.OwnClient.(interface{ ClearReceiveCooldown(string) }); ok {
+		for accountID := range reshareAccounts {
+			client.ClearReceiveCooldown(s.AccountCookie(accountID))
+		}
 	}
 	select {
 	case s.RetryWake <- struct{}{}:

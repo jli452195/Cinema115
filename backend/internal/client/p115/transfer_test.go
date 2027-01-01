@@ -31,7 +31,8 @@ func TestReceiveShareUIDCooldown(t *testing.T) {
 	receive := func(cookie string) error {
 		return c.ReceiveShare(ctx, &ShareInfo{Code: "source"}, []string{"12"}, "0", cookie)
 	}
-	for _, delay := range []time.Duration{24 * time.Hour, 2 * time.Hour} {
+	const delay = 2 * time.Hour
+	for i := range 2 {
 		err := receive("UID=42_A")
 		until := c.ReceiveCooldown("UID=42_B")
 		if !errors.Is(err, ErrReceiveRestricted) || !errors.Is(err, ErrReceiveRejected) || time.Until(until) < delay-time.Minute || time.Until(until) > delay {
@@ -40,10 +41,15 @@ func TestReceiveShareUIDCooldown(t *testing.T) {
 		if err := receive("UID=42_B"); !errors.Is(err, ErrReceiveRestricted) || !strings.Contains(err.Error(), until.Format(time.DateTime)) {
 			t.Fatal(err)
 		}
+		c.ClearReceiveCooldown("UID=99_A")
 		if err := receive("UID=99_A"); err != nil || c.ReceiveCooldown("UID=42_A") != until {
 			t.Fatal(err)
 		}
-		c.receiveUntil["42"] = time.Now().Add(-time.Minute)
+		if i == 0 {
+			c.ClearReceiveCooldown("UID=42_B")
+		} else {
+			c.receiveUntil["42"] = time.Now().Add(-time.Minute)
+		}
 	}
 	if err := receive("UID=42_A"); err != nil || requests != 5 || writes != 5 || !c.ReceiveCooldown("UID=42_A").IsZero() {
 		t.Fatal(err, requests, writes)

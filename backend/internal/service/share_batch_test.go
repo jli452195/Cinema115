@@ -32,9 +32,17 @@ type batchTransferFake struct {
 	afterReceive             func()
 	afterDelete              func()
 	cooldown                 time.Time
+	clears                   int
 }
 
 func (f *batchTransferFake) ReceiveCooldown(string) time.Time { return f.cooldown }
+
+func (f *batchTransferFake) ClearReceiveCooldown(cookie string) {
+	f.clears++
+	if p115.CookieUserID(cookie) == "42" {
+		f.cooldown = time.Time{}
+	}
+}
 
 func checkShareDeadline(t *testing.T, ctx context.Context, want time.Duration) {
 	t.Helper()
@@ -179,6 +187,9 @@ func (f *batchTransferFake) ReceiveShare(_ context.Context, share *p115.ShareInf
 		return errors.New("转存参数不正确")
 	}
 	f.received = append(f.received, share.Code)
+	if errors.Is(f.receiveErr, p115.ErrReceiveRestricted) {
+		f.cooldown = time.Now().Add(2 * time.Hour)
+	}
 	if f.receiveErr != nil {
 		return f.receiveErr
 	}
@@ -470,6 +481,47 @@ func TestRestrictedBatchRetriesOriginalLink(t *testing.T) {
 	task, err := db.GetShareTask(ctx, id)
 	if err != nil || task.Status != "success" || f.creates != 3 || f.shares != 1 || f.deletes != 2 || f.names["103"] == jobs[0].DirectoryName {
 		t.Fatal(err, task.Status, task.Error, f.names)
+	}
+}
+
+func TestManualReshareRetryClearsCooldownOnce(t *testing.T) {
+	ctx := context.Background()
+	s, db, input := setupShareTasks(t, nil)
+	bindShareRetryAccount(t, s)
+	f := &batchTransferFake{cooldown: time.Now().Add(time.Hour), receiveErr: p115.ErrReceiveRestricted}
+	s.OwnClient = f
+	s.Generator = NewShareWorkflow(f, nil, s.Cookie, s.Settings, s.Settings.root, db)
+	input.Mode = "reshare"
+	for _, code := range []string{"first", "second"} {
+		input.URL = "https://115.com/s/" + code
+		if _, err := s.Generate(ctx, input); !errors.Is(err, errReceiveCooldown) {
+			t.Fatal(err)
+		}
+	}
+	tasks := taskHistory(t, db)
+	ids := []string{tasks[0].ID, tasks[1].ID}
+	if results, err := s.RetryTasks(ctx, ids); err != nil || !results[0].Accepted || !results[1].Accepted || f.clears != 1 {
+		t.Fatal(err, results, f.clears)
+	}
+	if results, err := s.RetryTasks(ctx, ids); err != nil || results[0].Accepted || results[1].Accepted || f.clears != 1 {
+		t.Fatal("重复提交不应清除冷却", err, results, f.clears)
+	}
+	if err := s.retryDue(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if f.clears != 1 || f.creates != 1 || len(f.received) != 1 || !time.Now().Before(f.cooldown) {
+		t.Fatal(f.clears, f.creates, f.received, f.cooldown)
+	}
+	tasks = taskHistory(t, db)
+	if tasks[0].ManualRetries != 1 || tasks[1].ManualRetries != 1 || !strings.Contains(tasks[0].Error+tasks[1].Error, "接收冷却中") {
+		t.Fatal("第二条重试未命中冷却")
+	}
+	input.Mode = "direct"
+	if _, _, err := s.prepareTaskRecord(ctx, input, "direct", "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if results, err := s.RetryTasks(ctx, []string{"direct"}); err != nil || !results[0].Accepted || f.clears != 1 {
+		t.Fatal("直扫重试不应清除冷却", err, results, f.clears)
 	}
 }
 
