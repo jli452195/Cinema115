@@ -24,7 +24,11 @@ func (req *shareTaskRequest) planRetry(task *model.ShareTask, result *Generation
 		req.RetrySafe = true
 		return
 	}
+	var failure *reshareFailure
 	switch {
+	case errors.Is(err, errReceiveCooldown), errors.Is(err, p115.ErrReceiveRestricted) && errors.As(err, &failure) && failure.job.Status == "deleted":
+		req.RetrySafe = true
+		return
 	case errors.Is(err, p115.ErrShareExpired):
 		req.BlockReason = "原分享已失效或已取消，无需重试"
 		if task.ShareURL != "" {
@@ -32,6 +36,8 @@ func (req *shareTaskRequest) planRetry(task *model.ShareTask, result *Generation
 		}
 	case errors.Is(err, errShareRange):
 		req.BlockReason = "分享范围超出处理限制，无需重试"
+	case errors.Is(err, ErrNoMedia):
+		req.BlockReason = "分享中没有符合条件的视频，无需重试"
 	case errors.Is(err, p115.ErrSharePassword):
 		req.BlockReason = "分享提取码无效，请更正后重新提交"
 	case errors.Is(err, errTransferCountExceeded), errors.Is(err, errTransferListingInvalid):
@@ -46,7 +52,6 @@ func (req *shareTaskRequest) planRetry(task *model.ShareTask, result *Generation
 		req.RetrySafe = req.Input.Mode == "direct"
 		return
 	}
-	var failure *reshareFailure
 	if errors.As(err, &failure) {
 		job := failure.job
 		switch job.Status {

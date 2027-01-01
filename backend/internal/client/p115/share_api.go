@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,6 +29,7 @@ var ErrShareSnapshotPending = errors.New("115 正在生成文件快照")
 // 只对上游明确声明分享已取消或失效的情况缓存负结论。
 var ErrShareExpired = errors.New("115 分享已失效或已取消")
 var ErrReceiveRejected = errors.New("115 明确拒绝分享转存")
+var ErrReceiveRestricted = fmt.Errorf("%w：限制接收", ErrReceiveRejected)
 
 // ErrDeleteInProgress 仅表示 115 因前序删除仍在执行而明确拒绝了本次回收。
 var ErrDeleteInProgress = errors.New("115 前序删除尚未完成")
@@ -47,6 +49,8 @@ type ShareClient struct {
 	ReadRetryDelays     []time.Duration
 	requestGate         chan struct{}
 	nextRequest         time.Time
+	receiveMu           sync.Mutex
+	receiveUntil        map[string]time.Time
 	playbackPreparation playbackPreparationCache
 	playbackReaders     playbackReadPool
 	playbackSources     playbackSourceCache
@@ -179,6 +183,9 @@ func (c *ShareClient) requestEnvelopeWithUA(ctx context.Context, method, endpoin
 			return nil, shareDownloadError(envelope)
 		}
 		if req.URL.Path == "/share/snap" || req.URL.Path == "/share/receive" {
+			if req.URL.Path == "/share/receive" && rejected && strings.Contains(strings.Join(envelope.messages(), " "), "限制接收") {
+				return nil, fmt.Errorf("%w：%s", ErrReceiveRestricted, envelope.message())
+			}
 			if err := shareAccessError(envelope, req.URL.Path); err != nil {
 				if req.URL.Path == "/share/receive" && rejected && err != ErrShareExpired && err != ErrShareUnderReview {
 					return nil, fmt.Errorf("%w：%w", ErrReceiveRejected, err)

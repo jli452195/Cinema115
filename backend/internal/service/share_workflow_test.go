@@ -237,6 +237,44 @@ func TestShareWorkflowWaitsForSnapshotAndCleansOnlyOwnedDirectory(t *testing.T) 
 	}
 }
 
+type coolingTransfer struct{ *transferFake }
+
+func (coolingTransfer) ReceiveCooldown(string) time.Time { return time.Now().Add(time.Hour) }
+
+func TestSharePreflightBeforeTransfer(t *testing.T) {
+	f := &transferFake{}
+	w, input := setupWorkflow(t, f)
+	ctx := context.Background()
+	check := func(want error) {
+		t.Helper()
+		_, err := w.Generate(ctx, input)
+		out, batchErr := w.GenerateBatch(ctx, []GenerateInput{input})
+		if !errors.Is(err, want) || batchErr != nil || !errors.Is(out[0].Err, want) || len(f.calls) > 0 || len(workflowJobs(t, w)) > 0 {
+			t.Fatal(want, err, batchErr, out, f.calls)
+		}
+	}
+	w.Client = coolingTransfer{f}
+	check(p115.ErrReceiveRestricted)
+	if f.listCalls != 2 {
+		t.Fatal("冷却期间扫描了子目录", f.listCalls)
+	}
+	f.ownerID = "42"
+	w.Generator = generateFunc(func(_ context.Context, in GenerateInput) (*GenerationResult, error) {
+		if in.Mode != "direct" || in.URL != input.URL {
+			t.Fatal(in)
+		}
+		return &GenerationResult{Written: 1}, nil
+	})
+	check(nil)
+	f.ownerID, w.Client = "99", f
+	input.Recursive = false
+	check(ErrNoMedia)
+	input.Recursive, input.MinSizeMB = true, 1
+	check(ErrNoMedia)
+	input.MinSizeMB, input.VideoExtensions = 0, ".mp4"
+	check(ErrNoMedia)
+}
+
 func TestShareWorkflowDeleteBusy(t *testing.T) {
 	rejected, signedOut := errors.New("目录不存在"), errors.New("账号已失效")
 	for _, tc := range []struct {

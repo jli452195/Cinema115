@@ -103,6 +103,9 @@ func (w *ShareWorkflow) Generate(ctx context.Context, input GenerateInput) (resu
 		reportGenerationWithLevel(ctx, "INFO", "generating", "分享者与所选账号一致：直接使用原分享生成 STRM")
 		return w.generateOriginal(ctx, input, cookie, first)
 	}
+	if err := checkReceiveCooldown(w.Client, cookie); err != nil {
+		return nil, err
+	}
 	reportGenerationWithLevel(ctx, "INFO", "starting", "分享者与所选账号不同：转存后创建自己的长期分享并生成 STRM")
 	sharePassword, err := newSharePassword(settings.FixedSharePassword)
 	if err != nil {
@@ -116,17 +119,41 @@ func (w *ShareWorkflow) Generate(ctx context.Context, input GenerateInput) (resu
 	if err != nil {
 		return nil, sourceReadError(err)
 	}
-	if len(roots) == 0 || len(roots) > 1000 {
-		return nil, shareRangeError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
+	if err := validateTransferSource(input, roots, sourceFiles); err != nil {
+		return nil, err
 	}
 	return w.reshareSingle(ctx, settings, preparedShare{input: input, share: share, roots: roots, files: sourceFiles}, cookie, sharePassword)
+}
+
+var errReceiveCooldown = fmt.Errorf("%w，接收冷却中", p115.ErrReceiveRestricted)
+
+func checkReceiveCooldown(client ShareLister, cookie string) error {
+	if c, ok := client.(interface{ ReceiveCooldown(string) time.Time }); ok {
+		if until := c.ReceiveCooldown(cookie); time.Now().Before(until) {
+			return fmt.Errorf("%w，预计 %s 可重试", errReceiveCooldown, until.Format(time.DateTime))
+		}
+	}
+	return nil
+}
+
+func validateTransferSource(input GenerateInput, roots, files []p115.ShareFile) error {
+	if !input.Recursive {
+		files = roots
+	}
+	if countTransferMedia(input, files).Videos == 0 {
+		return ErrNoMedia
+	}
+	if len(roots) > 1000 {
+		return shareRangeError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
+	}
+	return nil
 }
 
 func (w *ShareWorkflow) reshareSingle(ctx context.Context, settings AutomationSettings, item preparedShare, cookie, password string) (*GenerationResult, error) {
 	input := item.input
 	return w.resharePrepared(ctx, settings, input, cookie, password, item.files, nil,
-		func(ctx context.Context, cid string) error {
-			return w.receiveRoots(ctx, item.share, item.roots, cid, cookie)
+		func(ctx context.Context, cid string, receivedAny *bool) error {
+			return w.receiveRoots(ctx, item.share, item.roots, cid, cookie, receivedAny)
 		}, func(ctx context.Context, own *p115.ShareInfo, _ generationSnapshot) (*GenerationResult, error) {
 			input.URL, input.Password, input.CID = own.URL, own.Password, "0"
 			return w.Generator.Generate(ctx, input)
@@ -143,7 +170,7 @@ type reshareFailure struct {
 func (e *reshareFailure) Unwrap() error { return e.error }
 
 // 单链接和合并批次共用媒体数量确认、长期分享、生成及清理流程。
-func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings AutomationSettings, input GenerateInput, cookie, sharePassword string, sourceFiles []p115.ShareFile, selectShare func(context.Context, []p115.ShareFile, map[string][]p115.ShareFile) ([]p115.ShareFile, error), receive func(context.Context, string) error, generate func(context.Context, *p115.ShareInfo, generationSnapshot) (*GenerationResult, error)) (result *GenerationResult, err error) {
+func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings AutomationSettings, input GenerateInput, cookie, sharePassword string, sourceFiles []p115.ShareFile, selectShare func(context.Context, []p115.ShareFile, map[string][]p115.ShareFile) ([]p115.ShareFile, error), receive func(context.Context, string, *bool) error, generate func(context.Context, *p115.ShareInfo, generationSnapshot) (*GenerationResult, error)) (result *GenerationResult, err error) {
 	// 单条和合并转存都固定使用当前账号根目录，忽略旧设置中的父目录。
 	settings.ParentCID = "0"
 	var nonce [12]byte
@@ -152,6 +179,9 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	}
 	if w.Jobs == nil {
 		return nil, fmt.Errorf("转存任务存储未初始化")
+	}
+	if err := checkReceiveCooldown(w.Client, cookie); err != nil {
+		return nil, err
 	}
 	job := model.ReshareJob{ID: hex.EncodeToString(nonce[:]), Status: "creating", SourceURL: input.URL, SourceCID: input.CID}
 	expectedCounts := countTransferMedia(input, sourceFiles)
@@ -175,11 +205,6 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	defer func() {
 		if err != nil {
 			metrics.advance("failed")
-			if job.Status != "deleting" && job.Status != "deleted" && job.Status != "completed" {
-				logGeneration(ctx, "WARNING", "转存流程未完成，保留临时目录："+job.DirectoryName)
-			} else {
-				logGeneration(ctx, "WARNING", "清理请求或完成检查点未确认，请根据转存任务记录核对网盘与回收站")
-			}
 			job.LastError = err.Error()
 			job.Finished = true
 			job.UpdatedAt = time.Now().UTC()
@@ -189,12 +214,20 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 			if saveErr := w.Jobs.SaveReshareJob(saveCtx, job); saveErr != nil {
 				err = errors.Join(err, saveErr)
 			}
-			if result == nil {
-				result = &GenerationResult{}
+			if job.Status != "deleted" || job.ShareURL != "" {
+				if job.Status != "deleting" && job.Status != "deleted" && job.Status != "completed" {
+					logGeneration(ctx, "WARNING", "转存流程未完成，保留临时目录："+job.DirectoryName)
+				} else {
+					logGeneration(ctx, "WARNING", "清理请求或完成检查点未确认，请根据转存任务记录核对网盘与回收站")
+				}
+				if result == nil {
+					result = &GenerationResult{}
+				}
+				result.ReshareURL = job.ShareURL
+				result.TempDirectoryID = job.DirectoryID
+				err = fmt.Errorf("%w；任务 %s，临时目录 ID %s（请查看任务记录中的清理状态）", err, job.ID, job.DirectoryID)
 			}
-			result.ReshareURL = job.ShareURL
-			result.TempDirectoryID = job.DirectoryID
-			err = &reshareFailure{fmt.Errorf("%w；任务 %s，临时目录 ID %s（请查看任务记录中的清理状态）", err, job.ID, job.DirectoryID), job, expectedCounts}
+			err = &reshareFailure{err, job, expectedCounts}
 		}
 		if job.Stats != nil {
 			requests, probes, retries := 0, 0, 0
@@ -239,7 +272,12 @@ func (w *ShareWorkflow) resharePrepared(ctx context.Context, settings Automation
 	if err := persist("receiving"); err != nil {
 		return nil, err
 	}
-	if err := receive(ctx, job.DirectoryID); err != nil {
+	var receivedAny bool
+	if err := receive(ctx, job.DirectoryID, &receivedAny); err != nil {
+		if !receivedAny && errors.Is(err, p115.ErrReceiveRejected) && checkGenerationAccount(ctx) == nil && w.Client.DeleteDirectory(ctx, job.DirectoryID, cookie) == nil {
+			job.Status = "deleted"
+			return nil, fmt.Errorf("%w（空临时目录已移入回收站）", err)
+		}
 		return nil, fmt.Errorf("转存失败，保留临时目录: %w", err)
 	}
 	metrics.advance("verifying_transfer")
@@ -487,6 +525,9 @@ func countTransferMedia(input GenerateInput, files []p115.ShareFile) transferMed
 	minimumSize := input.MinSizeMB * 1024 * 1024
 	var counts transferMediaCounts
 	for _, file := range files {
+		if file.Directory {
+			continue
+		}
 		extension := strings.ToLower(path.Ext(file.Name))
 		switch {
 		case videoExtensions[extension] && file.Size >= minimumSize:

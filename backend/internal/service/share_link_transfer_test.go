@@ -165,6 +165,15 @@ func TestShareLinkTransferFirstBatchFailureIsUncertain(t *testing.T) {
 	}
 }
 
+func TestShareLinkTransferFirstBatchRejectedIsCertain(t *testing.T) {
+	service, client, target := shareLinkTransferFixture(t, numberedShareFiles(1))
+	client.failBatch, client.fail = 1, p115.ErrReceiveRestricted
+	receipt, err := service.Transfer(context.Background(), target, "https://115.com/s/share-code?password=abcd", "")
+	if errors.Is(err, ErrShareTransferUncertain) || !errors.Is(err, p115.ErrReceiveRestricted) || receipt.AcceptedItems != 0 {
+		t.Fatalf("first explicit rejection should not be uncertain: receipt=%+v err=%v", receipt, err)
+	}
+}
+
 func TestShareLinkTransferRejectsStaleTargetBeforeCalling115(t *testing.T) {
 	service, client, target := shareLinkTransferFixture(t, numberedShareFiles(1))
 	target.TargetCID = "99"

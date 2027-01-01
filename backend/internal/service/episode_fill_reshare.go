@@ -217,7 +217,7 @@ func maxFillRetry(retry time.Time) time.Time {
 }
 
 func (w *fillPublisher) stop(msg string) {
-	if w.state.Root.Name != "" {
+	if w.state.Root.Name != "" && (w.state.Root.CID != "" || w.state.Intent != "") {
 		msg += "，请核对 " + w.state.Root.Name
 	}
 	if w.b.Written == w.b.Total || len(w.state.Publish.WrittenPaths) > 0 {

@@ -36,7 +36,7 @@ type preparedShare struct {
 	name    string
 }
 
-func (w *ShareWorkflow) receiveRoots(ctx context.Context, share *p115.ShareInfo, roots []p115.ShareFile, cid, cookie string) error {
+func (w *ShareWorkflow) receiveRoots(ctx context.Context, share *p115.ShareInfo, roots []p115.ShareFile, cid, cookie string, receivedAny *bool) error {
 	ids := fileIDs(roots)
 	for start := 0; start < len(ids); start += 100 {
 		if err := checkGenerationAccount(ctx); err != nil {
@@ -45,6 +45,7 @@ func (w *ShareWorkflow) receiveRoots(ctx context.Context, share *p115.ShareInfo,
 		if err := w.Client.ReceiveShare(ctx, share, ids[start:min(start+100, len(ids))], cid, cookie); err != nil {
 			return err
 		}
+		*receivedAny = true
 	}
 	return nil
 }
@@ -112,6 +113,10 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			outcomes[i].Result, outcomes[i].Err = w.generateOriginal(ctx, input, cookie, first)
 			continue
 		}
+		if err := checkReceiveCooldown(w.Client, cookie); err != nil {
+			outcomes[i].Err = err
+			continue
+		}
 		// 仅限制当前非自有来源的核验，后续自有分享仍可直扫。
 		scanCtx, stopScan := context.WithTimeout(ctx, ShareGenerationTimeout)
 		trees := make(shareTrees)
@@ -124,8 +129,8 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			outcomes[i].Err = sourceReadError(err)
 			continue
 		}
-		if len(roots) == 0 || len(roots) > 1000 {
-			outcomes[i].Err = shareRangeError("转分享需要 1 至 1000 个顶层条目，请缩小分享范围")
+		if err := validateTransferSource(input, roots, files); err != nil {
+			outcomes[i].Err = err
 			continue
 		}
 		prepared = append(prepared, preparedShare{index: i, input: input, share: share, roots: roots, files: files, entries: len(manifest), trees: trees, name: fmt.Sprintf("来源-%03d-%s", i+1, share.Code)})
@@ -183,7 +188,7 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 			}
 			return files, nil
 		},
-		func(ctx context.Context, parent string) error {
+		func(ctx context.Context, parent string, receivedAny *bool) error {
 			seen := map[string]bool{parent: true, settings.ParentCID: true, "0": true, "": true}
 			for _, item := range prepared {
 				if err := checkGenerationAccount(ctx); err != nil {
@@ -197,7 +202,7 @@ func (w *ShareWorkflow) GenerateBatch(ctx context.Context, inputs []GenerateInpu
 					return fmt.Errorf("115 返回了不安全或重复的来源目录 ID")
 				}
 				seen[cid] = true
-				if err := w.receiveRoots(ctx, item.share, item.roots, cid, cookie); err != nil {
+				if err := w.receiveRoots(ctx, item.share, item.roots, cid, cookie, receivedAny); err != nil {
 					// 已发送转存请求后，即使上游此刻报审核也不能自动重放云端操作。
 					return fmt.Errorf("来源 %d 转存失败: %w", item.index+1, err)
 				}

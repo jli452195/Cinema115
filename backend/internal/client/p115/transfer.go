@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func validDriveID(id string, root bool) bool {
@@ -38,6 +39,15 @@ func (c *ShareClient) CreateDirectory(ctx context.Context, parent, name, cookie 
 	return id, nil
 }
 
+func (c *ShareClient) ReceiveCooldown(cookie string) time.Time {
+	c.receiveMu.Lock()
+	defer c.receiveMu.Unlock()
+	if until := c.receiveUntil[CookieUserID(cookie)]; time.Now().Before(until) {
+		return until
+	}
+	return time.Time{}
+}
+
 func (c *ShareClient) ReceiveShare(ctx context.Context, share *ShareInfo, ids []string, cid, cookie string) error {
 	if !validDriveID(cid, true) || len(ids) == 0 || len(ids) > 100 {
 		return fmt.Errorf("转存参数无效")
@@ -47,7 +57,42 @@ func (c *ShareClient) ReceiveShare(ctx context.Context, share *ShareInfo, ids []
 			return fmt.Errorf("转存条目 ID 无效")
 		}
 	}
-	_, err := c.requestEnvelope(ctx, http.MethodPost, c.WebURL+"/share/receive", cookie, url.Values{"share_code": {share.Code}, "receive_code": {share.Password}, "file_id": {strings.Join(ids, ",")}, "cid": {cid}})
+	check := func() error {
+		if until := c.ReceiveCooldown(cookie); !until.IsZero() {
+			return fmt.Errorf("%w，预计 %s 可重试", ErrReceiveRestricted, until.Format(time.DateTime))
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	// 排队期间同账号的前一批可能刚被限制，此时不计作 HTTP 写请求。
+	_, err := c.metadataRequest(ctx, http.MethodPost, func() ([]byte, error) {
+		if err := check(); err != nil {
+			return nil, &CloudRequestDeferredError{cause: err}
+		}
+		raw, err := c.requestEnvelopeOnce(ctx, http.MethodPost, c.WebURL+"/share/receive", cookie, url.Values{"share_code": {share.Code}, "receive_code": {share.Password}, "file_id": {strings.Join(ids, ",")}, "cid": {cid}})
+		uid := CookieUserID(cookie)
+		if uid == "" {
+			return raw, err
+		}
+		c.receiveMu.Lock()
+		defer c.receiveMu.Unlock()
+		if err == nil {
+			delete(c.receiveUntil, uid)
+		} else if errors.Is(err, ErrReceiveRestricted) {
+			delay := 24 * time.Hour
+			if prev := c.receiveUntil[uid]; !prev.IsZero() && time.Since(prev) < 2*time.Hour {
+				delay = 2 * time.Hour
+			}
+			if c.receiveUntil == nil {
+				c.receiveUntil = make(map[string]time.Time)
+			}
+			c.receiveUntil[uid] = time.Now().Add(delay)
+			err = fmt.Errorf("%w，预计 %s 可重试", err, c.receiveUntil[uid].Format(time.DateTime))
+		}
+		return raw, err
+	})
 	return err
 }
 

@@ -5,8 +5,50 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestReceiveShareUIDCooldown(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		switch requests {
+		case 1:
+			w.Write([]byte(`{"state":false,"error":"你已被限制接收，如有疑问请联系客服"}`))
+		case 3:
+			w.Write([]byte(`{"state":0,"msg":"限制接收"}`))
+		default:
+			w.Write([]byte(`{"state":true}`))
+		}
+	}))
+	defer server.Close()
+	c := newTestShareClient()
+	c.WebURL = server.URL
+	writes := 0
+	ctx := WithRequestTiming(context.Background(), func(timing RequestTiming) { writes += timing.Writes })
+	receive := func(cookie string) error {
+		return c.ReceiveShare(ctx, &ShareInfo{Code: "source"}, []string{"12"}, "0", cookie)
+	}
+	for _, delay := range []time.Duration{24 * time.Hour, 2 * time.Hour} {
+		err := receive("UID=42_A")
+		until := c.ReceiveCooldown("UID=42_B")
+		if !errors.Is(err, ErrReceiveRestricted) || !errors.Is(err, ErrReceiveRejected) || time.Until(until) < delay-time.Minute || time.Until(until) > delay {
+			t.Fatal(err, until)
+		}
+		if err := receive("UID=42_B"); !errors.Is(err, ErrReceiveRestricted) || !strings.Contains(err.Error(), until.Format(time.DateTime)) {
+			t.Fatal(err)
+		}
+		if err := receive("UID=99_A"); err != nil || c.ReceiveCooldown("UID=42_A") != until {
+			t.Fatal(err)
+		}
+		c.receiveUntil["42"] = time.Now().Add(-time.Minute)
+	}
+	if err := receive("UID=42_A"); err != nil || requests != 5 || writes != 5 || !c.ReceiveCooldown("UID=42_A").IsZero() {
+		t.Fatal(err, requests, writes)
+	}
+}
 
 func TestReceiveShareRejectedOrUncertain(t *testing.T) {
 	for _, raw := range []string{`{"state":false,"error":"文件不支持转存"}`, `{"state":false,"error":"OOM command not allowed when used memory > 'maxmemory'."}`, `{"state":0}`, `{"state":`, `{}`} {

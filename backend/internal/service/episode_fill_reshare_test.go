@@ -23,6 +23,7 @@ type fillPublishFake struct {
 	sources, drive, published         map[string][]p115.ShareFile
 	dirs                              map[string]p115.DriveDirectory
 	own, fault                        string
+	cooldown                          time.Time
 	received                          [][]string
 	targets, codes, sent              []string
 	sends, configs, verifies, deletes int
@@ -47,6 +48,8 @@ func fillPublishSetup(t *testing.T, counts ...int) (*EpisodeFillService, *resour
 	s.share115.client = fake
 	return s, lib, fake
 }
+
+func (f *fillPublishFake) ReceiveCooldown(string) time.Time { return f.cooldown }
 
 func (f *fillPublishFake) List(_ context.Context, info *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
 	files := f.sources[info.Code]
@@ -100,6 +103,9 @@ func (f *fillPublishFake) ReadDirectoryFiles(_ context.Context, cid, cookie stri
 }
 
 func (f *fillPublishFake) ReceiveShare(_ context.Context, info *p115.ShareInfo, ids []string, cid, cookie string) error {
+	if f.dirs[cid].Name == "S01" && len(f.dirs) > 2 {
+		f.t.Fatal("第一季尚未接收完就创建了后续季目录")
+	}
 	if len(ids) > 100 || info.Code == f.own || f.dirs[cid].CID == "" || info.Password != "abcd" {
 		f.t.Fatal("接收范围错误")
 	}
@@ -117,6 +123,20 @@ func (f *fillPublishFake) ReceiveShare(_ context.Context, info *p115.ShareInfo, 
 		f.drive[cid] = append(f.drive[cid], v)
 	}
 	return nil
+}
+
+type coolingFillClient struct{ *fillPublishFake }
+
+func (coolingFillClient) ReceiveCooldown(string) time.Time { return time.Now().Add(time.Hour) }
+
+func TestEpisodeFillReceiveCooldown(t *testing.T) {
+	s, _, f := fillPublishSetup(t, 1)
+	s.share115.client = coolingFillClient{f}
+	f.sources["code0"] = []p115.ShareFile{fillVideo(1, 1)}
+	j := applyPublish(t, s, fillSharePlan(t, s, fillShareInputs("S01E01"), false))
+	if len(f.dirs) != 0 || len(f.received) != 0 || !strings.Contains(j.Batches[0].Message, "拒绝精准接收") {
+		t.Fatal(j.Batches, f.dirs, f.received)
+	}
 }
 
 func (f *fillPublishFake) SendShare(_ context.Context, ids []string, cookie string) (*p115.ShareInfo, error) {
@@ -402,5 +422,40 @@ func TestEpisodeFillShareProbeForConsolidation(t *testing.T) {
 	p = fillSharePlan(t, s, in, true)
 	if hits.Load() != 1 || p.Summary.SourceShareCount != 1 || len(p.Episodes) != 36 || len(p.ProbeCandidates) != 0 || p.ProbeRecommendation != "" {
 		t.Fatal(p.Summary, p.ProbeRecommendation, hits.Load())
+	}
+}
+
+func TestEpisodeFillShareCooldownDoesNotAbortReceivedResume(t *testing.T) {
+	s, _, f := fillPublishSetup(t, 1)
+	f.sources["code0"] = []p115.ShareFile{fillVideo(1, 1)}
+	f.fault = "missing"
+	j := applyPublish(t, s, fillSharePlan(t, s, fillShareInputs("S01E01"), false))
+	if j.Status != "running" || len(f.received) != 1 {
+		t.Fatal(j, f.received)
+	}
+	// 所有分组已接收完毕，等待落盘期间主账号进入冷却，恢复核验不应被误杀。
+	f.fault = ""
+	f.cooldown = time.Now().Add(time.Hour)
+	ctx := context.Background()
+	r, err := s.store.EpisodeFill(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.share115.readPublication(r.Dispatches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.RetryAt = time.Time{}
+	raw, _ := json.Marshal(state)
+	r.Dispatches[0].Publication, err = s.share115.seal(string(raw), "publish/"+r.Dispatches[0].RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.store.SaveEpisodeFill(ctx, r, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	j = runFillWorker(t, s, j.ID)
+	if j.Status != "written" || f.sends != 1 || f.deletes != 1 {
+		t.Fatal(j, f.sends, f.deletes)
 	}
 }

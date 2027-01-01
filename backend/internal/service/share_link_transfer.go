@@ -145,6 +145,9 @@ func (s *ShareLinkTransferService) transferSnapshot(ctx context.Context, target 
 			ids = append(ids, item.ID)
 		}
 		if err := s.Client.ReceiveShare(ctx, share, ids, target.TargetCID, account.Cookie); err != nil {
+			if receipt.AcceptedItems == 0 && errors.Is(err, p115.ErrReceiveRejected) {
+				return receipt, fmt.Errorf("提交到 %s 失败: %w", target.TargetPath, err)
+			}
 			return receipt, fmt.Errorf("提交到 %s 的第 %d 批转存失败；已确认提交 %d/%d 个条目，本批结果可能不确定，请先检查目标目录再重试: %w", target.TargetPath, start/100+1, receipt.AcceptedItems, receipt.ItemCount, errors.Join(ErrShareTransferUncertain, err))
 		}
 		receipt.AcceptedItems += len(ids)

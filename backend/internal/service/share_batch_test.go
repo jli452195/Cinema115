@@ -31,7 +31,10 @@ type batchTransferFake struct {
 	driveReads               map[string]int
 	afterReceive             func()
 	afterDelete              func()
+	cooldown                 time.Time
 }
+
+func (f *batchTransferFake) ReceiveCooldown(string) time.Time { return f.cooldown }
 
 func checkShareDeadline(t *testing.T, ctx context.Context, want time.Duration) {
 	t.Helper()
@@ -105,7 +108,7 @@ func (f *batchTransferFake) ListForTransfer(_ context.Context, share *p115.Share
 	if f.rootCount > 0 {
 		files := make([]p115.ShareFile, f.rootCount)
 		for i := range files {
-			files[i].ID = strconv.Itoa(i + 1)
+			files[i] = p115.ShareFile{ID: strconv.Itoa(i + 1), Name: "电影.mkv", Size: 1 << 20}
 		}
 		return &p115.SharePage{OwnerID: "99", Count: len(files), Files: files}, nil
 	}
@@ -119,7 +122,7 @@ func (f *batchTransferFake) ListForTransfer(_ context.Context, share *p115.Share
 	if value, ok := f.owners[share.Code]; ok {
 		owner = value
 	}
-	return &p115.SharePage{OwnerID: owner, Count: 1, Files: []p115.ShareFile{{ID: "10", Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 100}}}, nil
+	return &p115.SharePage{OwnerID: owner, Count: 1, Files: []p115.ShareFile{{ID: "10", Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 1 << 20}}}, nil
 }
 
 func (f *batchTransferFake) List(ctx context.Context, share *p115.ShareInfo, cid string, offset int, cookie string) (*p115.SharePage, error) {
@@ -172,14 +175,14 @@ func (f *batchTransferFake) CreateDirectory(_ context.Context, parent, name, coo
 }
 
 func (f *batchTransferFake) ReceiveShare(_ context.Context, share *p115.ShareInfo, ids []string, cid, cookie string) error {
-	if cookie != "UID=42_A; SEID=private-cookie" || len(ids) != 1 || ids[0] != "10" {
+	if cookie != "UID=42_A; SEID=private-cookie" || f.rootCount == 0 && (len(ids) != 1 || ids[0] != "10") {
 		return errors.New("转存参数不正确")
 	}
 	f.received = append(f.received, share.Code)
 	if f.receiveErr != nil {
 		return f.receiveErr
 	}
-	f.drive[cid] = append(f.drive[cid], p115.ShareFile{ID: strconv.Itoa(1000 + len(f.received)), Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 100})
+	f.drive[cid] = append(f.drive[cid], p115.ShareFile{ID: strconv.Itoa(1000 + len(f.received)), Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 1 << 20})
 	if f.afterReceive != nil {
 		f.afterReceive()
 	}
@@ -248,7 +251,7 @@ func (f *batchTransferFake) SendShare(_ context.Context, ids []string, _ string)
 		if name := f.names[id]; name != "" {
 			f.shared = append(f.shared, p115.ShareFile{ID: id, Name: name, Directory: true})
 		} else {
-			f.shared = append(f.shared, p115.ShareFile{ID: id, Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 100})
+			f.shared = append(f.shared, p115.ShareFile{ID: id, Name: "同名电影.mkv", SHA1: "0123456789ABCDEF0123456789ABCDEF01234567", Size: 1 << 20})
 		}
 	}
 	return &p115.ShareInfo{Code: "own", URL: "https://115.com/s/own"}, nil
@@ -401,6 +404,7 @@ func TestShareReadRetryDoesNotReplayReceive(t *testing.T) {
 		{&p115.HTTPError{Status: 429}, nil, false, false},
 		{nil, fmt.Errorf("%w：OOM command not allowed when used memory > 'maxmemory'.", p115.ErrReceiveRejected), false, true},
 		{nil, context.DeadlineExceeded, false, true},
+		{nil, &p115.HTTPError{Status: 503}, false, true},
 	} {
 		f := &batchTransferFake{sourceErr: tc.read, receiveErr: tc.receive}
 		s, db, input := setupShareTasks(t, nil)
@@ -412,8 +416,90 @@ func TestShareReadRetryDoesNotReplayReceive(t *testing.T) {
 		}
 		task := taskHistory(t, db)[0]
 		reason := s.RetryReason(task)
+		if (f.deletes == 1) != errors.Is(tc.receive, p115.ErrReceiveRejected) {
+			t.Fatal(tc.receive, f.deletes)
+		}
 		if (reason != "") != tc.blocked || (task.NextRetryAt != nil) != tc.wait || (tc.read != nil && f.creates != 0) || tc.read == p115.ErrShareExpired && !strings.Contains(reason, "原分享已失效") {
 			t.Fatal(tc, task.Status, reason, f.creates)
+		}
+	}
+}
+
+func TestRestrictedBatchRetriesOriginalLink(t *testing.T) {
+	ctx := context.Background()
+	s, db, input := setupShareTasks(t, nil)
+	bindShareRetryAccount(t, s)
+	input.Mode = "reshare"
+	other := input
+	other.URL = "https://115.com/s/other"
+	f := &batchTransferFake{receiveErr: p115.ErrReceiveRestricted}
+	w := NewShareWorkflow(f, generateFunc(func(context.Context, GenerateInput) (*GenerationResult, error) {
+		return &GenerationResult{Written: 1}, nil
+	}), s.Cookie, s.Settings, s.Settings.root, db)
+	s.Generator = w
+	out, err := s.GenerateBatch(ctx, []GenerateInput{input, other})
+	if err != nil || !errors.Is(out[0].Err, p115.ErrReceiveRestricted) || f.creates != 2 || f.deletes != 1 {
+		t.Fatal(err, out, f.creates, f.deletes)
+	}
+	jobs := workflowJobs(t, w)
+	if len(jobs) != 1 || jobs[0].Status != "deleted" || !jobs[0].Finished || !strings.Contains(jobs[0].LastError, "已移入回收站") {
+		t.Fatal(jobs)
+	}
+	id := taskHistory(t, db)[0].ID
+	retry := func() {
+		t.Helper()
+		task, err := db.GetShareTask(ctx, id)
+		var req shareTaskRequest
+		if err != nil || json.Unmarshal(task.Request, &req) != nil || task.ShareURL != "" || strings.Contains(task.Error, "临时目录 ID") || !req.RetrySafe || req.ReshareCleanup != nil || req.ExpectedCounts != nil || req.Input.Mode != "reshare" {
+			t.Fatal(err, task.Error, req)
+		}
+		if results, err := s.RetryTasks(ctx, []string{id}); err != nil || !results[0].Accepted {
+			t.Fatal(err, results)
+		}
+		if err := s.retryDue(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.receiveErr, f.cooldown = nil, time.Now().Add(time.Hour)
+	retry()
+	if f.creates != 2 || len(workflowJobs(t, w)) != 1 || len(f.received) != 1 {
+		t.Fatal("冷却期间仍创建了转存任务或目录")
+	}
+	f.cooldown = time.Time{}
+	retry()
+	task, err := db.GetShareTask(ctx, id)
+	if err != nil || task.Status != "success" || f.creates != 3 || f.shares != 1 || f.deletes != 2 || f.names["103"] == jobs[0].DirectoryName {
+		t.Fatal(err, task.Status, task.Error, f.names)
+	}
+}
+
+func TestRestrictedReceiveRetainsUnconfirmedDirectory(t *testing.T) {
+	for _, stage := range []string{"第二包", "第二来源", "回收失败"} {
+		s, db, input := setupShareTasks(t, nil)
+		bindShareRetryAccount(t, s)
+		input.Mode = "reshare"
+		f := &batchTransferFake{}
+		f.afterReceive = func() { f.receiveErr = p115.ErrReceiveRestricted }
+		inputs := []GenerateInput{input}
+		wantDeletes, wantReceives := 0, 2
+		switch stage {
+		case "第二包":
+			f.rootCount = 101
+		case "第二来源":
+			inputs = append(inputs, input)
+		case "回收失败":
+			f.receiveErr, f.deleteErr = p115.ErrReceiveRestricted, context.DeadlineExceeded
+			wantDeletes, wantReceives = 1, 1
+		}
+		s.Generator = NewShareWorkflow(f, nil, s.Cookie, s.Settings, s.Settings.root, db)
+		out, err := s.GenerateBatch(context.Background(), inputs)
+		if err != nil || !errors.Is(out[0].Err, p115.ErrReceiveRestricted) || !strings.Contains(out[0].Err.Error(), "保留临时目录") || f.deletes != wantDeletes || len(f.received) != wantReceives {
+			t.Fatal(stage, err, out, f.deletes, f.received)
+		}
+		for _, task := range taskHistory(t, db) {
+			if s.RetryReason(task) == "" {
+				t.Fatal(stage, "错误放行重试")
+			}
 		}
 	}
 }

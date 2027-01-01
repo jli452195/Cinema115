@@ -75,17 +75,11 @@ func (w *fillPublisher) create(ctx context.Context, dir *fillWorkDir, parent str
 
 func (w *fillPublisher) receive(ctx context.Context) error {
 	p := &w.state
-	if err := w.create(ctx, &p.Root, "0"); err != nil {
-		return err
-	}
-	for i := range p.Seasons {
-		if err := w.create(ctx, &p.Seasons[i], p.Root.CID); err != nil {
-			return err
-		}
-	}
 	// 源核验时已将同一链接的成员排在一起。接收分组不能跨分享或季目录。
 	group := 0
-	for _, dir := range w.directories() {
+	dirs := w.directories()
+	for i := range dirs {
+		dir := dirs[i]
 		indexes := w.members(dir)
 		for len(indexes) > 0 {
 			info := w.links[p.Members[indexes[0]].Index]
@@ -101,6 +95,20 @@ func (w *fillPublisher) receive(ctx context.Context) error {
 			group++
 			if group <= p.Received {
 				continue
+			}
+			if err := checkReceiveCooldown(w.f.client, w.a.Cookie); err != nil {
+				return err
+			}
+			if err := w.create(ctx, &p.Root, "0"); err != nil {
+				return err
+			}
+			if !p.Publish.Flat {
+				if err := w.create(ctx, &dirs[i], p.Root.CID); err != nil {
+					return err
+				}
+				dir = dirs[i]
+			} else {
+				dir = p.Root
 			}
 			err := w.mutate(ctx, "精准接收", func() error {
 				if err := w.f.client.ReceiveShare(ctx, info, ids, dir.CID, w.a.Cookie); err != nil {
